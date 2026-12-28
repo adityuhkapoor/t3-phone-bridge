@@ -39,7 +39,9 @@ const BRIDGE100_FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(172, 20, 10, 1);
 
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const NET_CHANGE_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 const HOT_PROMOTE_INTERVAL: Duration = Duration::from_secs(5);
+const LOCAL_POOL_MAX_IDLE: usize = 4;
 
 #[derive(Default)]
 struct Metrics {
@@ -195,6 +197,8 @@ struct ActiveSession {
     latest_frame_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
     jwt: Arc<Mutex<String>>,
     net_notify: Arc<Notify>,
+    net_gen: Arc<AtomicU64>,
+    net_tx: watch::Sender<u64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -286,12 +290,17 @@ fn now_ms() -> u64 {
 
 fn backoff_with_jitter_ms(attempt: u32) -> u64 {
     let base: u64 = match attempt {
-        0 => 250,
-        1 => 500,
-        2 => 1000,
-        3 => 2000,
+        0 => 0,
+        1 => 100,
+        2 => 250,
+        3 => 500,
+        4 => 1000,
+        5 => 2000,
         _ => 5000,
     };
+    if base == 0 {
+        return 0;
+    }
     let span = base / 5; // +/- 20%
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -956,15 +965,49 @@ fn parse_wda_status_health(body: &[u8]) -> WdaHealth {
     }
 }
 
-async fn check_wda_health(port: u16) -> WdaHealth {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let connected = matches!(
-        tokio::time::timeout(Duration::from_millis(700), TcpStream::connect(addr)).await,
-        Ok(Ok(_))
-    );
-    if !connected {
-        return WdaHealth::default();
+struct LocalHttpPool {
+    idle: Mutex<Vec<(u16, TcpStream)>>,
+}
+
+impl LocalHttpPool {
+    fn new() -> Self {
+        Self {
+            idle: Mutex::new(Vec::with_capacity(LOCAL_POOL_MAX_IDLE)),
+        }
     }
+
+    fn take(&self, port: u16) -> Option<TcpStream> {
+        let mut guard = self.idle.lock().ok()?;
+        let pos = guard.iter().rposition(|(p, _)| *p == port)?;
+        Some(guard.swap_remove(pos).1)
+    }
+
+    fn put(&self, port: u16, stream: TcpStream) {
+        if let Ok(mut guard) = self.idle.lock() {
+            if guard.len() >= LOCAL_POOL_MAX_IDLE {
+                guard.remove(0);
+            }
+            guard.push((port, stream));
+        }
+    }
+}
+
+fn local_http_pool() -> &'static LocalHttpPool {
+    static POOL: OnceLock<LocalHttpPool> = OnceLock::new();
+    POOL.get_or_init(LocalHttpPool::new)
+}
+
+async fn connect_local_nodelay(port: u16) -> Result<TcpStream, String> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect failed: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+async fn check_wda_health(port: u16) -> WdaHealth {
     match tokio::time::timeout(
         Duration::from_millis(2500),
         forward_local_http(port, "GET", "/status", &[], &[]),
@@ -972,6 +1015,7 @@ async fn check_wda_health(port: u16) -> WdaHealth {
     .await
     {
         Ok(Ok((200, _, body))) => parse_wda_status_health(&body),
+        Ok(Err(e)) if e.starts_with("connect ") => WdaHealth::default(),
         _ => WdaHealth {
             listening: true,
             ..Default::default()
@@ -986,17 +1030,14 @@ pub async fn forward_local_http(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "connect timeout".to_string())?
-        .map_err(|e| format!("connect failed: {e}"))?;
-
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n"
+    );
     let mut has_ct = false;
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
-        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" {
+        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding"
+        {
             continue;
         }
         if lk == "content-type" {
@@ -1012,8 +1053,40 @@ pub async fn forward_local_http(
     }
     req.push_str("\r\n");
 
+    let pooled = local_http_pool().take(port);
+    let mut tried_pooled = pooled.is_some();
+    let mut stream = match pooled {
+        Some(s) => s,
+        None => connect_local_nodelay(port).await?,
+    };
+
+    loop {
+        let res = send_and_read_local_http(&mut stream, req.as_bytes(), body).await;
+        match res {
+            Ok((status, resp_headers, resp_body, keep_alive)) => {
+                if keep_alive {
+                    local_http_pool().put(port, stream);
+                }
+                return Ok((status, resp_headers, resp_body));
+            }
+            Err(ref e) if tried_pooled && e != "read timeout" => {
+                // Pooled keep-alive socket went stale/EOF; transparently open one fresh socket.
+                tried_pooled = false;
+                stream = connect_local_nodelay(port).await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn send_and_read_local_http(
+    stream: &mut TcpStream,
+    req_head: &[u8],
+    body: &[u8],
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, bool), String> {
     stream
-        .write_all(req.as_bytes())
+        .write_all(req_head)
         .await
         .map_err(|e| format!("write headers failed: {e}"))?;
     if !body.is_empty() {
@@ -1024,15 +1097,161 @@ pub async fn forward_local_http(
     }
     stream.flush().await.ok();
 
-    let mut raw = Vec::with_capacity(65536);
-    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut raw))
+    tokio::time::timeout(Duration::from_secs(20), read_http_response(stream))
         .await
         .map_err(|_| "read timeout".to_string())?
-        .map_err(|e| format!("read failed: {e}"))?;
-
-    parse_http_response(&raw)
 }
 
+async fn read_http_response(
+    stream: &mut TcpStream,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, bool), String> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    let mut raw = Vec::with_capacity(16384);
+    let mut tmp = [0u8; 8192];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err("HTTP response headers too large".to_string());
+        }
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Err("eof before HTTP response headers".to_string());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = String::from_utf8_lossy(&raw[..head_end]);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    let is_http10 = status_line.starts_with("HTTP/1.0");
+    let mut resp_headers = Vec::new();
+    let mut chunked = false;
+    let mut content_len: Option<usize> = None;
+    let mut conn_close = is_http10;
+    let mut conn_keep_alive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("transfer-encoding")
+                && vt.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if kt.eq_ignore_ascii_case("content-length") {
+                if let Ok(cl) = vt.parse::<usize>() {
+                    content_len = Some(cl);
+                }
+            } else if kt.eq_ignore_ascii_case("connection") {
+                let lv = vt.to_ascii_lowercase();
+                if lv.contains("close") {
+                    conn_close = true;
+                } else if lv.contains("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
+            if kt.eq_ignore_ascii_case("content-length")
+                || kt.eq_ignore_ascii_case("transfer-encoding")
+                || kt.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            resp_headers.push((kt.to_string(), vt.to_string()));
+        }
+    }
+    let can_keep_alive = !conn_close && (!is_http10 || conn_keep_alive);
+    let body_start = head_end + 4;
+
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        let exact = raw.len() == body_start;
+        return Ok((status, resp_headers, Vec::new(), can_keep_alive && exact));
+    }
+
+    if chunked {
+        loop {
+            if let Some((body, consumed)) = try_decode_chunked(&raw[body_start..]) {
+                let exact = body_start + consumed == raw.len();
+                return Ok((status, resp_headers, body, can_keep_alive && exact));
+            }
+            if raw.len() > MAX_BODY_BYTES {
+                return Err("chunked HTTP response too large".to_string());
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read failed: {e}"))?;
+            if n == 0 {
+                return Err("eof during chunked HTTP body".to_string());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    if let Some(cl) = content_len {
+        if cl > MAX_BODY_BYTES {
+            return Err("HTTP response body too large".to_string());
+        }
+        let target = body_start + cl;
+        while raw.len() < target {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read failed: {e}"))?;
+            if n == 0 {
+                return Err("eof during HTTP body".to_string());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        let exact = raw.len() == target;
+        let body = raw[body_start..target].to_vec();
+        return Ok((status, resp_headers, body, can_keep_alive && exact));
+    }
+
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("read failed: {e}"))?;
+    Ok((status, resp_headers, raw[body_start..].to_vec(), false))
+}
+
+fn try_decode_chunked(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let rest = &data[offset..];
+        let pos = rest.windows(2).position(|w| w == b"\r\n")?;
+        let len_str = std::str::from_utf8(&rest[..pos]).ok()?;
+        let hex = len_str.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16).ok()?;
+        offset += pos + 2;
+        if len == 0 {
+            // Expect trailing CRLF (or optional trailers ending with CRLFCRLF).
+            if data[offset..].starts_with(b"\r\n") {
+                return Some((out, offset + 2));
+            }
+            let end_pos = data[offset..].windows(4).position(|w| w == b"\r\n\r\n")?;
+            return Some((out, offset + end_pos + 4));
+        }
+        if data.len() < offset + len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&data[offset..offset + len]);
+        offset += len + 2;
+    }
+}
+
+#[cfg(test)]
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
     let sep = b"\r\n\r\n";
     let head_end = raw
@@ -1076,6 +1295,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8
     Ok((status, resp_headers, body))
 }
 
+#[cfg(test)]
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
@@ -1119,6 +1339,7 @@ async fn run_ingest_server(
             }
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
+                let _ = stream.set_nodelay(true);
                 let tx = latest_frame_tx.clone();
                 let m = metrics.clone();
                 tokio::spawn(async move {
@@ -1732,36 +1953,38 @@ async fn run_wss_once(
     syslog_rx: &mut mpsc::Receiver<String>,
     latest_frame_rx: &mut watch::Receiver<Option<Arc<Vec<u8>>>>,
     promo_rx: &mut watch::Receiver<u64>,
+    net_rx: &mut watch::Receiver<u64>,
     cancel_tx: &watch::Sender<bool>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> (bool, bool) {
     let sep = if wss_url.contains('?') { '&' } else { '?' };
     let full_url = format!("{wss_url}{sep}token={jwt}");
     let mut req = match full_url.into_client_request() {
         Ok(r) => r,
         Err(e) => {
             metrics.set_error(format!("Invalid WSS URL: {e}"));
-            return false;
+            return (false, false);
         }
     };
     if let Ok(val) = format!("Bearer {jwt}").parse() {
         req.headers_mut().insert(AUTHORIZATION, val);
     }
 
+    // disable_nagle = true sets TCP_NODELAY on the WSS TCP stream for minimum command latency.
     let ws_stream = match tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(req),
+        tokio_tungstenite::connect_async_with_config(req, None, true),
     )
     .await
     {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(e)) => {
             metrics.set_error(format!("WSS connect failed: {e}"));
-            return false;
+            return (false, false);
         }
         Err(_) => {
             metrics.set_error("WSS connect timeout");
-            return false;
+            return (false, false);
         }
     };
 
@@ -1769,8 +1992,10 @@ async fn run_wss_once(
     metrics.set_state("connected");
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // Separate control channel (ALWAYS preempts 1-slot video frame channel!)
+    // Separate priority queues: control (WDA http_resp, hello, ping/pong) ALWAYS preempts
+    // syslog batches, and both ALWAYS preempt the 1-slot ReplayKit video frame channel.
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(128);
+    let (log_tx, mut log_rx) = mpsc::channel::<Message>(32);
     let _ = ctrl_tx.send(make_hello_msg(&metrics)).await;
 
     let mut w_cancel = cancel_rx.clone();
@@ -1786,6 +2011,11 @@ async fn run_wss_once(
                 ctrl = ctrl_rx.recv() => {
                     let Some(m) = ctrl else { break };
                     if ws_tx.send(m).await.is_err() { break; }
+                }
+                log_msg = log_rx.recv() => {
+                    if let Some(m) = log_msg {
+                        if ws_tx.send(m).await.is_err() { break; }
+                    }
                 }
                 changed = w_frame_rx.changed() => {
                     if changed.is_err() { break; }
@@ -1812,7 +2042,9 @@ async fn run_wss_once(
     let mut ping_tick = tokio::time::interval(PING_INTERVAL);
     ping_tick.tick().await;
     let mut last_pong = Instant::now();
+    let mut net_probe_deadline: Option<tokio::time::Instant> = None;
     let mut remote_stop = false;
+    let mut net_triggered = false;
 
     loop {
         tokio::select! {
@@ -1822,6 +2054,29 @@ async fn run_wss_once(
             _ = promo_rx.changed() => {
                 // Re-announce updated wdaReady/transport after hot-promotion
                 let _ = ctrl_tx.try_send(make_hello_msg(&metrics));
+            }
+            Ok(()) = net_rx.changed() => {
+                // On Wi-Fi <-> Cellular transition, actively probe immediately instead of
+                // waiting 15-25s for the idle ping/pong timeout to catch a half-open zombie.
+                let ts = now_ms();
+                let ping_json = json!({ "type": "ping", "ts": ts }).to_string();
+                if ctrl_tx.try_send(Message::Ping(Vec::new().into())).is_err() {
+                    net_triggered = true;
+                    break;
+                }
+                let _ = ctrl_tx.try_send(Message::Text(ping_json.into()));
+                net_probe_deadline = Some(tokio::time::Instant::now() + NET_CHANGE_PROBE_TIMEOUT);
+            }
+            _ = async {
+                if let Some(deadline) = net_probe_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                metrics.set_error("Network path switched (immediate reconnect)");
+                net_triggered = true;
+                break;
             }
             _ = ping_tick.tick() => {
                 if last_pong.elapsed() > PONG_TIMEOUT {
@@ -1841,7 +2096,7 @@ async fn run_wss_once(
                     let batch = std::mem::take(&mut syslog_batch);
                     metrics.syslog_lines.fetch_add(count, Ordering::Relaxed);
                     let msg = json!({ "type": "syslog", "lines": batch }).to_string();
-                    let _ = ctrl_tx.try_send(Message::Text(msg.into()));
+                    let _ = log_tx.try_send(Message::Text(msg.into()));
                 }
             }
             line = syslog_rx.recv() => {
@@ -1852,7 +2107,7 @@ async fn run_wss_once(
                         let batch = std::mem::take(&mut syslog_batch);
                         metrics.syslog_lines.fetch_add(count, Ordering::Relaxed);
                         let msg = json!({ "type": "syslog", "lines": batch }).to_string();
-                        let _ = ctrl_tx.try_send(Message::Text(msg.into()));
+                        let _ = log_tx.try_send(Message::Text(msg.into()));
                     }
                 }
             }
@@ -1860,9 +2115,11 @@ async fn run_wss_once(
                 match incoming {
                     Some(Ok(Message::Pong(_))) => {
                         last_pong = Instant::now();
+                        net_probe_deadline = None;
                     }
                     Some(Ok(Message::Text(txt))) => {
                         last_pong = Instant::now();
+                        net_probe_deadline = None;
                         if let Ok(cmd) = serde_json::from_str::<GatewayMsg>(&txt) {
                             match cmd {
                                 GatewayMsg::HttpReq { id, method, path, headers, body_b64 } => {
@@ -1924,9 +2181,10 @@ async fn run_wss_once(
     }
 
     drop(ctrl_tx);
+    drop(log_tx);
     let _ = w_task.await;
     metrics.ws_connected.store(false, Ordering::Relaxed);
-    remote_stop
+    (remote_stop, net_triggered)
 }
 
 async fn run_session(
@@ -1936,6 +2194,7 @@ async fn run_session(
     latest_frame_tx: watch::Sender<Option<Arc<Vec<u8>>>>,
     mut latest_frame_rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
     net_notify: Arc<Notify>,
+    mut net_rx: watch::Receiver<u64>,
     cancel_tx: watch::Sender<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
@@ -1964,18 +2223,20 @@ async fn run_session(
         run_local_plane(lp_cfg, lp_metrics, syslog_tx, promo_tx, lp_notify, lp_cancel).await;
     });
 
-    // 3. Auto-reconnecting outbound WSS loop (250ms -> 5s w/ +/-20% jitter + instant NWPath wake)
+    // 3. Auto-reconnecting outbound WSS loop (0ms on network switch / first retry, backoff up to 5s)
     let mut attempt: u32 = 0;
     while !*cancel_rx.borrow() {
         let cur_jwt = jwt.lock().map(|g| g.clone()).unwrap_or_default();
         let connected_start = Instant::now();
-        let stop = run_wss_once(
+        let _ = net_rx.borrow_and_update();
+        let (stop, net_triggered) = run_wss_once(
             &cfg.gateway_wss_url,
             &cur_jwt,
             metrics.clone(),
             &mut syslog_rx,
             &mut latest_frame_rx,
             &mut promo_rx,
+            &mut net_rx,
             &cancel_tx,
             &mut cancel_rx,
         )
@@ -1983,18 +2244,31 @@ async fn run_session(
         if stop || *cancel_rx.borrow() {
             break;
         }
-        // Reset backoff if previous connection lasted > 10s
-        if connected_start.elapsed() > Duration::from_secs(10) {
+        let saw_net_change = net_triggered || net_rx.has_changed().unwrap_or(false);
+        if saw_net_change {
+            let _ = net_rx.borrow_and_update();
+            attempt = 0;
+        } else if connected_start.elapsed() > Duration::from_secs(10) {
             attempt = 0;
         } else {
             attempt = attempt.saturating_add(1);
         }
         metrics.reconnect_count.fetch_add(1, Ordering::Relaxed);
         metrics.set_state("reconnecting");
+        if saw_net_change {
+            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff.
+            continue;
+        }
         let wait_ms = backoff_with_jitter_ms(attempt);
+        if wait_ms == 0 {
+            continue;
+        }
         tokio::select! {
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() { break; }
+            }
+            Ok(()) = net_rx.changed() => {
+                attempt = 0;
             }
             _ = net_notify.notified() => {
                 attempt = 0;
@@ -2042,6 +2316,8 @@ pub extern "C" fn t3bridge_status_json() -> *mut c_char {
 pub extern "C" fn t3bridge_notify_network_change() {
     if let Ok(guard) = global().session.lock() {
         if let Some(ref sess) = *guard {
+            let next_gen = sess.net_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let _ = sess.net_tx.send(next_gen);
             sess.net_notify.notify_waiters();
         }
     }
@@ -2105,6 +2381,8 @@ pub extern "C" fn t3bridge_start_session(
     let (latest_frame_tx, latest_frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
     let jwt = Arc::new(Mutex::new(jwt_str));
     let net_notify = Arc::new(Notify::new());
+    let net_gen = Arc::new(AtomicU64::new(0));
+    let (net_tx, net_rx) = watch::channel(0u64);
     let metrics = global().metrics.clone();
 
     let cancel_tx_bg = cancel_tx.clone();
@@ -2132,6 +2410,7 @@ pub extern "C" fn t3bridge_start_session(
             frame_tx_bg,
             latest_frame_rx,
             notify_bg,
+            net_rx,
             cancel_tx_bg,
             cancel_rx,
         ));
@@ -2142,6 +2421,8 @@ pub extern "C" fn t3bridge_start_session(
         latest_frame_tx,
         jwt,
         net_notify,
+        net_gen,
+        net_tx,
         thread: Some(thread),
     });
     0
@@ -2369,5 +2650,56 @@ mod tests {
         assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 402);
         assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), 874);
         assert_eq!(&frame[16..], &jpeg);
+    }
+
+    #[test]
+    fn backoff_starts_at_zero_for_instant_handoff() {
+        assert_eq!(backoff_with_jitter_ms(0), 0);
+        assert!(backoff_with_jitter_ms(1) <= 120);
+        assert!(backoff_with_jitter_ms(6) <= 6000);
+    }
+
+    #[test]
+    fn try_decode_chunked_handles_partial_and_complete() {
+        assert!(try_decode_chunked(b"6\r\n{\"ok\":").is_none());
+        let full = b"6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
+        let (body, consumed) = try_decode_chunked(full).unwrap();
+        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(consumed, full.len());
+    }
+
+    #[tokio::test]
+    async fn forward_local_http_reuses_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let accepted_c = accepted.clone();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            accepted_c.fetch_add(1, Ordering::Relaxed);
+            for i in 1..=2 {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let body = format!("{{\"n\":{i}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let (s1, _, b1) = forward_local_http(port, "GET", "/status", &[], &[]).await.unwrap();
+        assert_eq!(s1, 200);
+        assert_eq!(b1, br#"{"n":1}"#);
+        let (s2, _, b2) = forward_local_http(port, "GET", "/status", &[], &[]).await.unwrap();
+        assert_eq!(s2, 200);
+        assert_eq!(b2, br#"{"n":2}"#);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
     }
 }

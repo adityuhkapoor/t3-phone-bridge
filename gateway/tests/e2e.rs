@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::serve::{Listener, ListenerExt};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -9,15 +10,30 @@ use tokio_tungstenite::tungstenite::Message;
 
 use t3_bridge_gateway::auth::AuthState;
 use t3_bridge_gateway::protocol::{
-    encode_binary_frame, GatewayToPhone, PhoneToGateway, FRAME_KIND_JPEG,
+    encode_binary_frame, GatewayToPhone, PhoneToGateway, FRAME_KIND_H264, FRAME_KIND_JPEG,
 };
 use t3_bridge_gateway::state::{AppState, GatewayConfig};
 use t3_bridge_gateway::{routes_ctl, routes_public, routes_wda};
 
 async fn spawn_gateway(dev_pin: Option<&str>) -> (String, String, String, Arc<AppState>) {
-    let pub_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let wda_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ctl_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        });
+    let wda_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        });
+    let ctl_l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        });
 
     let pub_addr = pub_l.local_addr().unwrap().to_string();
     let wda_addr = wda_l.local_addr().unwrap().to_string();
@@ -173,6 +189,17 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
     assert_eq!(frame_res.headers().get("X-Frame-Width").unwrap(), "603");
     assert_eq!(frame_res.headers().get("X-Frame-Height").unwrap(), "1311");
     assert_eq!(frame_res.bytes().await.unwrap().as_ref(), fake_jpeg.as_slice());
+
+    let frame_alias_res = client
+        .get(format!("http://{ctl_addr}/frame"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_alias_res.status(), 200);
+    assert_eq!(
+        frame_alias_res.bytes().await.unwrap().as_ref(),
+        fake_jpeg.as_slice()
+    );
 
     let log_res: serde_json::Value = client
         .get(format!("http://{ctl_addr}/syslog?tail=10"))
@@ -404,4 +431,206 @@ async fn reconnect_replaces_without_stop_wda_hold_refresh_and_setup() {
         .unwrap()
         .unwrap();
     assert_eq!(held_resp["value"]["held"], true);
+}
+
+#[tokio::test]
+async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
+    let (pub_addr, wda_addr, ctl_addr, _state) = spawn_gateway(Some("7777")).await;
+    let client = reqwest::Client::new();
+
+    let pin_resp: serde_json::Value = client
+        .post(format!("http://{pub_addr}/auth/pin"))
+        .json(&serde_json::json!({ "pin": "7777" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jwt = pin_resp["jwt"].as_str().unwrap().to_string();
+    let ws_url = format!("ws://{pub_addr}/ws/bridge?token={jwt}");
+
+    // 1. Connect ws1 (simulating Wi-Fi socket that stalls during handoff).
+    let (ws1, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut ws1_tx, mut ws1_rx) = ws1.split();
+
+    // Verify stream_mjpg skips non-JPEG (H.264) frame and emits only the next JPEG frame (no empty chunks).
+    let h264_frame = encode_binary_frame(FRAME_KIND_H264, 603, 1311, &[0x00, 0x00, 0x00, 0x01]);
+    ws1_tx
+        .send(Message::Binary(h264_frame.into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut mjpg_resp = client
+        .get(format!("http://{ctl_addr}/stream.mjpg"))
+        .send()
+        .await
+        .unwrap();
+    let jpeg_payload = vec![0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0xff, 0xd9];
+    let jpeg_frame = encode_binary_frame(FRAME_KIND_JPEG, 603, 1311, &jpeg_payload);
+    ws1_tx
+        .send(Message::Binary(jpeg_frame.into()))
+        .await
+        .unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), mjpg_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("expected non-empty mjpg chunk");
+    assert!(!chunk.is_empty(), "stream_mjpg must not yield empty chunk for non-JPEG frame");
+    let chunk_s = String::from_utf8_lossy(&chunk);
+    assert!(chunk_s.contains("Content-Type: image/jpeg"));
+    assert!(chunk
+        .windows(jpeg_payload.len())
+        .any(|w| w == jpeg_payload.as_slice()));
+    drop(mjpg_resp);
+
+    // 2. In-flight POST /session/s1/wda/tap/0 survives ReplaceClose when ws2 replaces ws1 (Wi-Fi -> 5G).
+    let client_c = client.clone();
+    let wda_addr_c = wda_addr.clone();
+    let tap_replace_task = tokio::spawn(async move {
+        client_c
+            .post(format!("http://{wda_addr_c}/session/s1/wda/tap/0"))
+            .json(&serde_json::json!({ "x": 120, "y": 240 }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    // ws1 receives the request but stalls (does not reply) as phone switches to 5G.
+    let _req_on_ws1 = tokio::time::timeout(Duration::from_secs(2), ws1_rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // ws2 connects on 5G, replacing ws1; gateway must transparently retry the in-flight tap on ws2!
+    let (ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut ws2_tx, mut ws2_rx) = ws2.split();
+
+    let req_on_ws2 = tokio::time::timeout(Duration::from_secs(2), ws2_rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let Message::Text(t) = req_on_ws2 {
+        match serde_json::from_str::<GatewayToPhone>(&t).unwrap() {
+            GatewayToPhone::HttpReq {
+                id, method, path, ..
+            } => {
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/session/s1/wda/tap/0");
+                let body = serde_json::json!({ "value": { "tapped": true, "via": "ws2" } });
+                let resp = PhoneToGateway::HttpResp {
+                    id,
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body_b64: BASE64_STD.encode(serde_json::to_vec(&body).unwrap()),
+                };
+                ws2_tx
+                    .send(Message::Text(serde_json::to_string(&resp).unwrap().into()))
+                    .await
+                    .unwrap();
+            }
+            other => panic!("expected retried HttpReq on ws2, got {other:?}"),
+        }
+    } else {
+        panic!("expected text HttpReq on ws2");
+    }
+
+    let tap_replace_resp = tokio::time::timeout(Duration::from_secs(2), tap_replace_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tap_replace_resp.status(), 200);
+    let tap_replace_json: serde_json::Value = tap_replace_resp.json().await.unwrap();
+    assert_eq!(tap_replace_json["value"]["tapped"], true);
+    assert_eq!(tap_replace_json["value"]["via"], "ws2");
+
+    // 3. In-flight POST /session/s2/wda/tap/0 survives clean ws2 drop + ws3 reconnect 150ms later.
+    let client_c2 = client.clone();
+    let wda_addr_c2 = wda_addr.clone();
+    let tap_drop_task = tokio::spawn(async move {
+        client_c2
+            .post(format!("http://{wda_addr_c2}/session/s2/wda/tap/0"))
+            .json(&serde_json::json!({ "x": 50, "y": 90 }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let _req_on_ws2_drop = tokio::time::timeout(Duration::from_secs(2), ws2_rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(ws2_tx);
+    drop(ws2_rx);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (ws3, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (mut ws3_tx, mut ws3_rx) = ws3.split();
+    let req_on_ws3 = tokio::time::timeout(Duration::from_secs(2), ws3_rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let Message::Text(t) = req_on_ws3 {
+        match serde_json::from_str::<GatewayToPhone>(&t).unwrap() {
+            GatewayToPhone::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/session/s2/wda/tap/0");
+                let body = serde_json::json!({ "value": { "tapped": true, "via": "ws3" } });
+                let resp = PhoneToGateway::HttpResp {
+                    id,
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body_b64: BASE64_STD.encode(serde_json::to_vec(&body).unwrap()),
+                };
+                ws3_tx
+                    .send(Message::Text(serde_json::to_string(&resp).unwrap().into()))
+                    .await
+                    .unwrap();
+            }
+            other => panic!("expected retried HttpReq on ws3, got {other:?}"),
+        }
+    } else {
+        panic!("expected text HttpReq on ws3");
+    }
+
+    let tap_drop_resp = tokio::time::timeout(Duration::from_secs(2), tap_drop_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tap_drop_resp.status(), 200);
+    let tap_drop_json: serde_json::Value = tap_drop_resp.json().await.unwrap();
+    assert_eq!(tap_drop_json["value"]["via"], "ws3");
+
+    // 4. If ws3 drops and never reconnects within wda_hold (800ms), returns 502 cleanly.
+    let tap_fail_task = tokio::spawn(async move {
+        client
+            .post(format!("http://{wda_addr}/session/s3/wda/tap/0"))
+            .json(&serde_json::json!({ "x": 1, "y": 2 }))
+            .send()
+            .await
+            .unwrap()
+    });
+    let _req_on_ws3_fail = tokio::time::timeout(Duration::from_secs(2), ws3_rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(ws3_tx);
+    drop(ws3_rx);
+
+    let fail_resp = tokio::time::timeout(Duration::from_secs(3), tap_fail_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_resp.status(), 502);
+    let fail_json: serde_json::Value = fail_resp.json().await.unwrap();
+    assert_eq!(fail_json["error"], "Phone bridge closed before responding");
+
+    drop(ws1_tx);
+    drop(ws1_rx);
 }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::serve::ListenerExt;
 use t3_bridge_gateway::auth::AuthState;
 use t3_bridge_gateway::state::{AppState, GatewayConfig};
 use t3_bridge_gateway::{routes_ctl, routes_public, routes_wda};
@@ -47,7 +48,7 @@ fn parse_args() -> CliArgs {
             .filter(|s| !s.is_empty()),
         jwt_ttl_sec: env_or("T3_BRIDGE_JWT_TTL_SEC", "1800").parse().unwrap_or(1800),
         wda_timeout_sec: env_or("T3_BRIDGE_WDA_TIMEOUT_SEC", "30").parse().unwrap_or(30),
-        wda_hold_sec: env_or("T3_BRIDGE_WDA_HOLD_SEC", "3").parse().unwrap_or(3),
+        wda_hold_sec: env_or("T3_BRIDGE_WDA_HOLD_SEC", "6").parse().unwrap_or(6),
     };
 
     let mut it = raw.into_iter();
@@ -115,7 +116,7 @@ fn parse_args() -> CliArgs {
                      \x20 --enroll-token <tok>    Optional token for enrolling extra passkeys\n\
                      \x20 --jwt-ttl-sec <sec>     JWT lifetime in seconds (default 1800)\n\
                      \x20 --wda-timeout-sec <sec> WDA proxy request timeout (default 30)\n\
-                     \x20 --wda-hold-sec <sec>    Wait for bridge reconnect before 503 (default 3)"
+                     \x20 --wda-hold-sec <sec>    Wait for bridge reconnect/handoff before failing (default 6)"
                 );
                 std::process::exit(0);
             }
@@ -388,13 +389,22 @@ async fn main() {
 
     let pub_listener = TcpListener::bind(&args.public_addr)
         .await
-        .unwrap_or_else(|e| panic!("bind public_addr {}: {e}", args.public_addr));
+        .unwrap_or_else(|e| panic!("bind public_addr {}: {e}", args.public_addr))
+        .tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
     let wda_listener = TcpListener::bind(&args.wda_addr)
         .await
-        .unwrap_or_else(|e| panic!("bind wda_addr {}: {e}", args.wda_addr));
+        .unwrap_or_else(|e| panic!("bind wda_addr {}: {e}", args.wda_addr))
+        .tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
     let ctl_listener = TcpListener::bind(&args.ctl_addr)
         .await
-        .unwrap_or_else(|e| panic!("bind ctl_addr {}: {e}", args.ctl_addr));
+        .unwrap_or_else(|e| panic!("bind ctl_addr {}: {e}", args.ctl_addr))
+        .tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
 
     println!(
         "t3-bridge-gateway listening: public={} wda={} ctl={} rpId={} origin={} wss={} devPin={}",

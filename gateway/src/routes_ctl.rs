@@ -19,6 +19,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/stop", post(stop))
+        .route("/frame", get(latest_frame))
         .route("/frame.jpg", get(latest_frame))
         .route("/stream.mjpg", get(stream_mjpg))
         .route("/view", get(view_page))
@@ -74,32 +75,22 @@ async fn stream_mjpg(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.frame_tx.subscribe();
 
     let stream = futures_util::stream::unfold(
-        (rx, initial, true),
-        |(mut rx, init, first)| async move {
-            let frame = if first {
-                if let Some(f) = init {
+        (rx, initial),
+        |(mut rx, mut init)| async move {
+            let frame = loop {
+                let candidate = if let Some(f) = init.take() {
                     f
                 } else {
-                    loop {
-                        match rx.recv().await {
-                            Ok(f) => break f,
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => return None,
-                        }
-                    }
-                }
-            } else {
-                loop {
                     match rx.recv().await {
-                        Ok(f) => break f,
+                        Ok(f) => f,
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => return None,
                     }
+                };
+                if candidate.kind == 1 && !candidate.bytes.is_empty() {
+                    break candidate;
                 }
             };
-            if frame.kind != 1 {
-                return Some((Ok::<_, Infallible>(axum::body::Bytes::new()), (rx, None, false)));
-            }
             let mut chunk = Vec::with_capacity(frame.bytes.len() + 96);
             let hdr = format!(
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
@@ -108,7 +99,7 @@ async fn stream_mjpg(State(state): State<Arc<AppState>>) -> Response {
             chunk.extend_from_slice(hdr.as_bytes());
             chunk.extend_from_slice(&frame.bytes);
             chunk.extend_from_slice(b"\r\n");
-            Some((Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), (rx, None, false)))
+            Some((Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), (rx, None)))
         },
     );
 

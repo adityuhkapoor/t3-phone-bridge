@@ -53,7 +53,13 @@ final class InProcessWDAServer {
 
     func start() throws {
         guard listener == nil else { return }
-        let params = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw InProcessWDAError(message: "Invalid port \(port)")
@@ -116,14 +122,23 @@ final class InProcessWDAServer {
                 if next.count - bodyStart >= contentLength || isComplete {
                     let bodyEnd = min(bodyStart + contentLength, next.count)
                     let body = Data(next[bodyStart..<bodyEnd])
+                    let remainder = bodyEnd < next.count ? Data(next[bodyEnd...]) : Data()
                     let parts = requestLine.split(separator: " ")
                     let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
                     let rawTarget = parts.count > 1 ? String(parts[1]) : "/"
                     let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+                    let connHeader = headers["connection"]?.lowercased() ?? ""
+                    let keepAlive = !isComplete && connHeader.contains("keep-alive")
 
                     Task {
                         let (statusCode, jsonObject) = await self.route(method: method, path: path, body: body)
-                        self.sendJSON(connection: connection, status: statusCode, object: jsonObject)
+                        self.sendJSON(
+                            connection: connection,
+                            status: statusCode,
+                            object: jsonObject,
+                            keepAlive: keepAlive,
+                            nextBuffer: remainder
+                        )
                     }
                     return
                 }
@@ -137,7 +152,13 @@ final class InProcessWDAServer {
         }
     }
 
-    private func sendJSON(connection: NWConnection, status: Int, object: [String: Any]) {
+    private func sendJSON(
+        connection: NWConnection,
+        status: Int,
+        object: [String: Any],
+        keepAlive: Bool,
+        nextBuffer: Data
+    ) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
         let reason: String
         switch status {
@@ -151,14 +172,18 @@ final class InProcessWDAServer {
             "HTTP/1.1 \(status) \(reason)",
             "Content-Type: application/json; charset=utf-8",
             "Content-Length: \(data.count)",
-            "Connection: close",
+            "Connection: \(keepAlive ? "keep-alive" : "close")",
             "",
             ""
         ].joined(separator: "\r\n")
         var payload = Data(header.utf8)
         payload.append(data)
-        connection.send(content: payload, completion: .contentProcessed { _ in
-            connection.cancel()
+        connection.send(content: payload, completion: .contentProcessed { [weak self] sendError in
+            if keepAlive && sendError == nil, let self {
+                self.readRequest(connection: connection, buffer: nextBuffer)
+            } else {
+                connection.cancel()
+            }
         })
     }
 

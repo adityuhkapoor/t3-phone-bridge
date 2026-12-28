@@ -42,8 +42,7 @@ final class BridgeController: ObservableObject {
     private let core: BridgeCoreProtocol
 
     private var pathMonitor: NWPathMonitor?
-    private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .utility)
-    private var lastPathSignature = ""
+    private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .userInitiated)
     private var statusTimer: Timer?
     private var expiryDate: Date?
     private var isRefreshingToken = false
@@ -381,25 +380,36 @@ final class BridgeController: ObservableObject {
     private func startPathMonitor() {
         stopPathMonitor()
         let monitor = NWPathMonitor()
-        lastPathSignature = ""
+        let coreRef = self.core
+        // Serial-queue-confined state: avoids MainActor hop so Wi-Fi <-> Cellular
+        // handoffs trigger immediate 0ms active probe + reconnect even while backgrounded.
+        var lastPathSig = ""
+        var lastIfaceSig = ""
         monitor.pathUpdateHandler = { [weak self] path in
             let ifaceList = path.availableInterfaces
                 .filter { path.usesInterfaceType($0.type) }
                 .map(\.name)
                 .sorted()
                 .joined(separator: ",")
-            let sig = "\(path.status)|\(ifaceList)|\(path.isExpensive)|\(path.isConstrained)"
+            var activeTypes: [String] = []
+            if path.usesInterfaceType(.wifi) { activeTypes.append("wifi") }
+            if path.usesInterfaceType(.cellular) { activeTypes.append("cellular") }
+            if path.usesInterfaceType(.wiredEthernet) { activeTypes.append("wired") }
+            if path.usesInterfaceType(.other) { activeTypes.append("other") }
+            let ifaceSig = "\(activeTypes.joined(separator: ","))|\(ifaceList)"
+            let sig = "\(path.status)|\(ifaceSig)|\(path.isExpensive)|\(path.isConstrained)"
             let label = Self.describePath(path)
+
+            let hadPrevious = !lastPathSig.isEmpty
+            let changed = lastPathSig != sig || lastIfaceSig != ifaceSig
+            lastPathSig = sig
+            lastIfaceSig = ifaceSig
+            if hadPrevious && changed && path.status == .satisfied {
+                coreRef.notifyNetworkChange()
+            }
+
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.networkSummary = label
-                if self.lastPathSignature != sig {
-                    let shouldNotify = !self.lastPathSignature.isEmpty
-                    self.lastPathSignature = sig
-                    if shouldNotify {
-                        self.core.notifyNetworkChange()
-                    }
-                }
+                self?.networkSummary = label
             }
         }
         monitor.start(queue: pathQueue)
@@ -409,7 +419,6 @@ final class BridgeController: ObservableObject {
     private func stopPathMonitor() {
         pathMonitor?.cancel()
         pathMonitor = nil
-        lastPathSignature = ""
     }
 
     nonisolated private static func describePath(_ path: NWPath) -> String {
