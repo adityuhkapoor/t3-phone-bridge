@@ -1,0 +1,276 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
+
+use crate::auth::AuthState;
+use crate::protocol::{GatewayToPhone, HttpRespData};
+
+pub const SYSLOG_RING_CAP: usize = 2000;
+
+#[derive(Clone)]
+pub struct FrameSnapshot {
+    pub seq: u64,
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+    pub ts_ms: u64,
+    pub received_at: Instant,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+pub struct BridgeMeta {
+    pub session_id: u64,
+    pub device: String,
+    pub ios: String,
+    pub transport: String,
+    pub wda_ready: bool,
+    pub connected_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SocketCommand {
+    Send(GatewayToPhone),
+    ReplaceClose,
+}
+
+pub struct ActiveBridge {
+    pub session_id: u64,
+    pub tx: mpsc::Sender<SocketCommand>,
+}
+
+#[derive(Clone)]
+pub struct GatewayConfig {
+    pub public_addr: String,
+    pub wda_addr: String,
+    pub ctl_addr: String,
+    pub public_url: String,
+    pub gateway_wss_url: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub wda_timeout: Duration,
+    pub wda_hold: Duration,
+    pub jwt_ttl_sec: u64,
+    pub dev_pin_enabled: bool,
+}
+
+pub const RTT_UNKNOWN: u64 = u64::MAX;
+
+pub struct AppState {
+    pub config: GatewayConfig,
+    pub auth: Arc<AuthState>,
+    pub started_at: Instant,
+    next_session_id: AtomicU64,
+    next_req_id: AtomicU64,
+    next_frame_seq: AtomicU64,
+    pub frames_received: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub syslog_total: AtomicU64,
+    pub http_proxied: AtomicU64,
+    pub rtt_ms: AtomicU64,
+
+    pub bridge: RwLock<Option<ActiveBridge>>,
+    pub bridge_notify: Arc<Notify>,
+    pub meta: RwLock<BridgeMeta>,
+    pub pending: Mutex<HashMap<String, oneshot::Sender<HttpRespData>>>,
+
+    pub latest_frame: RwLock<Option<FrameSnapshot>>,
+    pub frame_tx: broadcast::Sender<FrameSnapshot>,
+
+    pub syslog: RwLock<VecDeque<String>>,
+    pub syslog_tx: broadcast::Sender<String>,
+}
+
+impl AppState {
+    pub fn new(config: GatewayConfig, auth: Arc<AuthState>) -> Arc<Self> {
+        let (frame_tx, _) = broadcast::channel(16);
+        let (syslog_tx, _) = broadcast::channel(512);
+        Arc::new(Self {
+            config,
+            auth,
+            started_at: Instant::now(),
+            next_session_id: AtomicU64::new(1),
+            next_req_id: AtomicU64::new(1),
+            next_frame_seq: AtomicU64::new(1),
+            frames_received: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            syslog_total: AtomicU64::new(0),
+            http_proxied: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(RTT_UNKNOWN),
+            bridge: RwLock::new(None),
+            bridge_notify: Arc::new(Notify::new()),
+            meta: RwLock::new(BridgeMeta::default()),
+            pending: Mutex::new(HashMap::new()),
+            latest_frame: RwLock::new(None),
+            frame_tx,
+            syslog: RwLock::new(VecDeque::with_capacity(SYSLOG_RING_CAP)),
+            syslog_tx,
+        })
+    }
+
+    pub async fn register_bridge(&self, tx: mpsc::Sender<SocketCommand>) -> u64 {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let old = {
+            let mut slot = self.bridge.write().await;
+            slot.replace(ActiveBridge { session_id, tx })
+        };
+        if let Some(prev) = old {
+            // Never send Stop on reconnect replacement; the old socket may simply be stale on LTE.
+            let _ = prev.tx.try_send(SocketCommand::ReplaceClose);
+            self.fail_all_pending().await;
+        }
+        self.rtt_ms.store(RTT_UNKNOWN, Ordering::Relaxed);
+        {
+            let mut meta = self.meta.write().await;
+            *meta = BridgeMeta {
+                session_id,
+                connected_at: Some(Instant::now()),
+                ..Default::default()
+            };
+        }
+        self.bridge_notify.notify_waiters();
+        session_id
+    }
+
+    pub async fn unregister_bridge(&self, session_id: u64) {
+        let removed = {
+            let mut slot = self.bridge.write().await;
+            if slot.as_ref().map(|b| b.session_id) == Some(session_id) {
+                slot.take();
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.rtt_ms.store(RTT_UNKNOWN, Ordering::Relaxed);
+            let mut meta = self.meta.write().await;
+            if meta.session_id == session_id {
+                *meta = BridgeMeta::default();
+            }
+            drop(meta);
+            self.fail_all_pending().await;
+        }
+    }
+
+    pub fn set_rtt_ms(&self, rtt: u64) {
+        self.rtt_ms.store(rtt, Ordering::Relaxed);
+    }
+
+    pub fn get_rtt_ms(&self) -> Option<u64> {
+        let v = self.rtt_ms.load(Ordering::Relaxed);
+        if v == RTT_UNKNOWN { None } else { Some(v) }
+    }
+
+    async fn fail_all_pending(&self) {
+        let mut pending = self.pending.lock().await;
+        pending.clear();
+    }
+
+    pub async fn set_hello(&self, session_id: u64, device: String, ios: String, wda_ready: bool, transport: String) {
+        let mut meta = self.meta.write().await;
+        if meta.session_id == session_id {
+            meta.device = device;
+            meta.ios = ios;
+            meta.wda_ready = wda_ready;
+            meta.transport = transport;
+        }
+    }
+
+    pub fn alloc_req_id(&self) -> String {
+        self.next_req_id.fetch_add(1, Ordering::Relaxed).to_string()
+    }
+
+    pub async fn push_frame(&self, kind: u8, width: u32, height: u32, payload: Vec<u8>) {
+        let seq = self.next_frame_seq.fetch_add(1, Ordering::Relaxed);
+        let len = payload.len() as u64;
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+        self.bytes_received.fetch_add(len, Ordering::Relaxed);
+        let snap = FrameSnapshot {
+            seq,
+            kind,
+            width,
+            height,
+            ts_ms: unix_ms(),
+            received_at: Instant::now(),
+            bytes: Arc::new(payload),
+        };
+        *self.latest_frame.write().await = Some(snap.clone());
+        let _ = self.frame_tx.send(snap);
+    }
+
+    pub async fn push_syslog(&self, lines: Vec<String>) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut ring = self.syslog.write().await;
+        for line in lines {
+            if ring.len() >= SYSLOG_RING_CAP {
+                ring.pop_front();
+            }
+            let _ = self.syslog_tx.send(line.clone());
+            ring.push_back(line);
+            self.syslog_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn stop_active_bridge(&self) -> bool {
+        let tx = {
+            let slot = self.bridge.read().await;
+            slot.as_ref().map(|b| b.tx.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(SocketCommand::Send(GatewayToPhone::Stop {})).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn status_json(&self) -> serde_json::Value {
+        let connected = self.bridge.read().await.is_some();
+        let meta = self.meta.read().await.clone();
+        let frame = self.latest_frame.read().await.clone();
+        let syslog_buf_len = self.syslog.read().await.len();
+        let passkeys = self.auth.passkey_count().await;
+
+        serde_json::json!({
+            "bridgeConnected": connected,
+            "device": meta.device,
+            "ios": meta.ios,
+            "transport": meta.transport,
+            "wdaReady": meta.wda_ready,
+            "rttMs": self.get_rtt_ms(),
+            "bridgeUptimeSec": meta.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+            "framesReceived": self.frames_received.load(Ordering::Relaxed),
+            "bytesReceived": self.bytes_received.load(Ordering::Relaxed),
+            "frameWidth": frame.as_ref().map(|f| f.width).unwrap_or(0),
+            "frameHeight": frame.as_ref().map(|f| f.height).unwrap_or(0),
+            "frameSeq": frame.as_ref().map(|f| f.seq).unwrap_or(0),
+            "lastFrameAgeMs": frame.as_ref().map(|f| f.received_at.elapsed().as_millis() as u64),
+            "syslogLines": self.syslog_total.load(Ordering::Relaxed),
+            "syslogBuffered": syslog_buf_len,
+            "httpProxied": self.http_proxied.load(Ordering::Relaxed),
+            "passkeysRegistered": passkeys,
+            "devPinEnabled": self.config.dev_pin_enabled,
+            "uptimeSec": self.started_at.elapsed().as_secs(),
+        })
+    }
+}
+
+pub fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

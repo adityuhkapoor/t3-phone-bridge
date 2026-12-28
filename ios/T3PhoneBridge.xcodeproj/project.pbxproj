@@ -1,0 +1,551 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B10000000000000000000001 /* T3PhoneBridgeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* T3PhoneBridgeApp.swift */; };
+		B10000000000000000000002 /* StartT3DebugIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000002 /* StartT3DebugIntent.swift */; };
+		B10000000000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* ContentView.swift */; };
+		B10000000000000000000004 /* BridgeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* BridgeModels.swift */; };
+		B10000000000000000000005 /* BridgeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* BridgeController.swift */; };
+		B10000000000000000000006 /* PasskeyAuthManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* PasskeyAuthManager.swift */; };
+		B10000000000000000000007 /* KeychainPairingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* KeychainPairingStore.swift */; };
+		B10000000000000000000008 /* NetworkProbeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* NetworkProbeService.swift */; };
+		B10000000000000000000009 /* SilentAudioKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* SilentAudioKeepAlive.swift */; };
+		B1000000000000000000000A /* FrameIngestServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000A /* FrameIngestServer.swift */; };
+		B1000000000000000000000B /* BridgeCoreClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* BridgeCoreClient.swift */; };
+		B1000000000000000000000E /* InProcessWDAServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000F /* InProcessWDAServer.swift */; };
+		B1000000000000000000000F /* T3InProcessAutomationDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000010 /* T3InProcessAutomationDriver.swift */; };
+		B10000000000000000000010 /* T3InProcessAutomation.m in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* T3InProcessAutomation.m */; };
+		B1000000000000000000000C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000C /* Assets.xcassets */; };
+		B1000000000000000000000D /* T3ScreenBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = P10000000000000000000002 /* T3ScreenBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B20000000000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000001 /* SampleHandler.swift */; };
+		B20000000000000000000002 /* FrameEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* FrameEncoder.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		D10000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = T10000000000000000000002;
+			remoteInfo = T3ScreenBroadcast;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		E10000000000000000000001 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B1000000000000000000000D /* T3ScreenBroadcast.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		F10000000000000000000001 /* T3PhoneBridgeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3PhoneBridgeApp.swift; sourceTree = "<group>"; };
+		F10000000000000000000002 /* StartT3DebugIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartT3DebugIntent.swift; sourceTree = "<group>"; };
+		F10000000000000000000003 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		F10000000000000000000004 /* BridgeModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeModels.swift; sourceTree = "<group>"; };
+		F10000000000000000000005 /* BridgeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeController.swift; sourceTree = "<group>"; };
+		F10000000000000000000006 /* PasskeyAuthManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasskeyAuthManager.swift; sourceTree = "<group>"; };
+		F10000000000000000000007 /* KeychainPairingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainPairingStore.swift; sourceTree = "<group>"; };
+		F10000000000000000000008 /* NetworkProbeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProbeService.swift; sourceTree = "<group>"; };
+		F10000000000000000000009 /* SilentAudioKeepAlive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilentAudioKeepAlive.swift; sourceTree = "<group>"; };
+		F1000000000000000000000A /* FrameIngestServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameIngestServer.swift; sourceTree = "<group>"; };
+		F1000000000000000000000B /* BridgeCoreClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeCoreClient.swift; sourceTree = "<group>"; };
+		F1000000000000000000000F /* InProcessWDAServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InProcessWDAServer.swift; sourceTree = "<group>"; };
+		F10000000000000000000010 /* T3InProcessAutomationDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3InProcessAutomationDriver.swift; sourceTree = "<group>"; };
+		F10000000000000000000011 /* T3InProcessAutomation.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = T3InProcessAutomation.h; sourceTree = "<group>"; };
+		F10000000000000000000012 /* T3InProcessAutomation.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = T3InProcessAutomation.m; sourceTree = "<group>"; };
+		F1000000000000000000000C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F1000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F1000000000000000000000E /* T3PhoneBridge-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "T3PhoneBridge-Bridging-Header.h"; sourceTree = "<group>"; };
+		F20000000000000000000001 /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		F20000000000000000000002 /* FrameEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameEncoder.swift; sourceTree = "<group>"; };
+		F20000000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F30000000000000000000001 /* t3bridge_core.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = t3bridge_core.h; sourceTree = "<group>"; };
+		F40000000000000000000001 /* Local.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig; sourceTree = "<group>"; };
+		F40000000000000000000002 /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig.example; sourceTree = "<group>"; };
+		P10000000000000000000001 /* T3PhoneBridge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = T3PhoneBridge.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		P10000000000000000000002 /* T3ScreenBroadcast.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = T3ScreenBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		FR1000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FR1000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		G00000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				G40000000000000000000001 /* Config */,
+				G10000000000000000000001 /* T3PhoneBridge */,
+				G20000000000000000000001 /* T3ScreenBroadcast */,
+				G30000000000000000000001 /* Vendor */,
+				G90000000000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		G40000000000000000000001 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				F40000000000000000000001 /* Local.xcconfig */,
+				F40000000000000000000002 /* Local.xcconfig.example */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		G10000000000000000000001 /* T3PhoneBridge */ = {
+			isa = PBXGroup;
+			children = (
+				G10000000000000000000002 /* App */,
+				G10000000000000000000003 /* Models */,
+				G10000000000000000000004 /* Services */,
+				F1000000000000000000000C /* Assets.xcassets */,
+				F1000000000000000000000D /* Info.plist */,
+				F1000000000000000000000E /* T3PhoneBridge-Bridging-Header.h */,
+			);
+			path = T3PhoneBridge;
+			sourceTree = "<group>";
+		};
+		G10000000000000000000002 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000001 /* T3PhoneBridgeApp.swift */,
+				F10000000000000000000002 /* StartT3DebugIntent.swift */,
+				F10000000000000000000003 /* ContentView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		G10000000000000000000003 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000004 /* BridgeModels.swift */,
+				F10000000000000000000005 /* BridgeController.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		G10000000000000000000004 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000006 /* PasskeyAuthManager.swift */,
+				F10000000000000000000007 /* KeychainPairingStore.swift */,
+				F10000000000000000000008 /* NetworkProbeService.swift */,
+				F10000000000000000000009 /* SilentAudioKeepAlive.swift */,
+				F1000000000000000000000A /* FrameIngestServer.swift */,
+				F1000000000000000000000B /* BridgeCoreClient.swift */,
+				F1000000000000000000000F /* InProcessWDAServer.swift */,
+				F10000000000000000000010 /* T3InProcessAutomationDriver.swift */,
+				F10000000000000000000011 /* T3InProcessAutomation.h */,
+				F10000000000000000000012 /* T3InProcessAutomation.m */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		G20000000000000000000001 /* T3ScreenBroadcast */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000001 /* SampleHandler.swift */,
+				F20000000000000000000002 /* FrameEncoder.swift */,
+				F20000000000000000000003 /* Info.plist */,
+			);
+			path = T3ScreenBroadcast;
+			sourceTree = "<group>";
+		};
+		G30000000000000000000001 /* Vendor */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000001 /* t3bridge_core.h */,
+			);
+			path = Vendor;
+			sourceTree = "<group>";
+		};
+		G90000000000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				P10000000000000000000001 /* T3PhoneBridge.app */,
+				P10000000000000000000002 /* T3ScreenBroadcast.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		T10000000000000000000001 /* T3PhoneBridge */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL1000000000000000000002 /* Build configuration list for PBXNativeTarget "T3PhoneBridge" */;
+			buildPhases = (
+				S10000000000000000000001 /* Sources */,
+				FR1000000000000000000001 /* Frameworks */,
+				R10000000000000000000001 /* Resources */,
+				E10000000000000000000001 /* Embed Foundation Extensions */,
+				SH1000000000000000000001 /* Embed XCTest Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				TD1000000000000000000001 /* PBXTargetDependency */,
+			);
+			name = T3PhoneBridge;
+			productName = T3PhoneBridge;
+			productReference = P10000000000000000000001 /* T3PhoneBridge.app */;
+			productType = "com.apple.product-type.application";
+		};
+		T10000000000000000000002 /* T3ScreenBroadcast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL1000000000000000000003 /* Build configuration list for PBXNativeTarget "T3ScreenBroadcast" */;
+			buildPhases = (
+				S10000000000000000000002 /* Sources */,
+				FR1000000000000000000002 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = T3ScreenBroadcast;
+			productName = T3ScreenBroadcast;
+			productReference = P10000000000000000000002 /* T3ScreenBroadcast.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2650;
+				LastUpgradeCheck = 2650;
+				TargetAttributes = {
+					T10000000000000000000001 = {
+						CreatedOnToolsVersion = 26.5;
+					};
+					T10000000000000000000002 = {
+						CreatedOnToolsVersion = 26.5;
+					};
+				};
+			};
+			buildConfigurationList = CL1000000000000000000001 /* Build configuration list for PBXProject "T3PhoneBridge" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = G00000000000000000000001;
+			productRefGroup = G90000000000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				T10000000000000000000001 /* T3PhoneBridge */,
+				T10000000000000000000002 /* T3ScreenBroadcast */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		R10000000000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B1000000000000000000000C /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		SH1000000000000000000001 /* Embed XCTest Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Embed XCTest Frameworks";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/scripts/embed_xctest_frameworks.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		S10000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000001 /* T3PhoneBridgeApp.swift in Sources */,
+				B10000000000000000000002 /* StartT3DebugIntent.swift in Sources */,
+				B10000000000000000000003 /* ContentView.swift in Sources */,
+				B10000000000000000000004 /* BridgeModels.swift in Sources */,
+				B10000000000000000000005 /* BridgeController.swift in Sources */,
+				B10000000000000000000006 /* PasskeyAuthManager.swift in Sources */,
+				B10000000000000000000007 /* KeychainPairingStore.swift in Sources */,
+				B10000000000000000000008 /* NetworkProbeService.swift in Sources */,
+				B10000000000000000000009 /* SilentAudioKeepAlive.swift in Sources */,
+				B1000000000000000000000A /* FrameIngestServer.swift in Sources */,
+				B1000000000000000000000B /* BridgeCoreClient.swift in Sources */,
+				B1000000000000000000000E /* InProcessWDAServer.swift in Sources */,
+				B1000000000000000000000F /* T3InProcessAutomationDriver.swift in Sources */,
+				B10000000000000000000010 /* T3InProcessAutomation.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		S10000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000000000000000000001 /* SampleHandler.swift in Sources */,
+				B20000000000000000000002 /* FrameEncoder.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		TD1000000000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = T10000000000000000000002 /* T3ScreenBroadcast */;
+			targetProxy = D10000000000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		BC1000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		BC1000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		BC2000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor",
+				);
+				INFOPLIST_FILE = T3PhoneBridge/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lt3bridge_core",
+					"-lresolv",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) T3BRIDGE_HAS_CORE";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "T3PhoneBridge/T3PhoneBridge-Bridging-Header.h";
+			};
+			name = Debug;
+		};
+		BC2000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor",
+				);
+				INFOPLIST_FILE = T3PhoneBridge/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Vendor",
+				);
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lt3bridge_core",
+					"-lresolv",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) T3BRIDGE_HAS_CORE";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "T3PhoneBridge/T3PhoneBridge-Bridging-Header.h";
+			};
+			name = Release;
+		};
+		BC3000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = T3ScreenBroadcast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app.broadcast";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Debug;
+		};
+		BC3000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = T3ScreenBroadcast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app.broadcast";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CL1000000000000000000001 /* Build configuration list for PBXProject "T3PhoneBridge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC1000000000000000000001 /* Debug */,
+				BC1000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CL1000000000000000000002 /* Build configuration list for PBXNativeTarget "T3PhoneBridge" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC2000000000000000000001 /* Debug */,
+				BC2000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CL1000000000000000000003 /* Build configuration list for PBXNativeTarget "T3ScreenBroadcast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC3000000000000000000001 /* Debug */,
+				BC3000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+	};
+	rootObject = A00000000000000000000001 /* Project object */;
+}

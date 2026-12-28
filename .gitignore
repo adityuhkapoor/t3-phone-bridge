@@ -1,0 +1,37 @@
+# Build artifacts
+target/
+**/target/
+build/
+**/build/
+DerivedData/
+*.a
+*.o
+*.exe
+*.dylib
+
+# Xcode user state
+*.xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Secrets, pairing records & runtime data (NEVER COMMIT)
+*.mobiledevicepairing
+*.pairing
+*.p12
+*.mobileprovision
+*.pem
+*.key
+jwt_secret.key
+passkeys.json
+data/
+**/data/
+.env
+.env.*
+
+# macOS
+.DS_Store

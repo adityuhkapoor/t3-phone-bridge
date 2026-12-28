@@ -1,0 +1,20 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  loopback-address:
+    - 10.7.0.1
+
+dns:
+  enable: false
+
+rules:
+  - IP-CIDR,10.7.0.1/32,DIRECT,no-resolve
+  - MATCH,DIRECT

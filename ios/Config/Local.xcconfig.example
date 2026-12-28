@@ -1,0 +1,7 @@
+// Copy to ios/Config/Local.xcconfig (gitignored) and fill in your values.
+// Note: use https:/$()/ so Xcode .xcconfig does not treat // as a comment.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+APP_BUNDLE_PREFIX = com.example.t3bridge
+WDA_RUNNER_BUNDLE_ID = com.example.WebDriverAgentRunner.xctrunner
+T3_DEFAULT_GATEWAY_URL =
