@@ -28,6 +28,7 @@ pub struct BridgeMeta {
     pub ios: String,
     pub transport: String,
     pub wda_ready: bool,
+    pub wda_authorized: bool,
     pub connected_at: Option<Instant>,
 }
 
@@ -170,12 +171,21 @@ impl AppState {
         pending.clear();
     }
 
-    pub async fn set_hello(&self, session_id: u64, device: String, ios: String, wda_ready: bool, transport: String) {
+    pub async fn set_hello(
+        &self,
+        session_id: u64,
+        device: String,
+        ios: String,
+        wda_ready: bool,
+        wda_authorized: bool,
+        transport: String,
+    ) {
         let mut meta = self.meta.write().await;
         if meta.session_id == session_id {
             meta.device = device;
             meta.ios = ios;
             meta.wda_ready = wda_ready;
+            meta.wda_authorized = wda_authorized;
             meta.transport = transport;
         }
     }
@@ -243,6 +253,7 @@ impl AppState {
             "ios": meta.ios,
             "transport": meta.transport,
             "wdaReady": meta.wda_ready,
+            "wdaAuthorized": meta.wda_authorized,
             "rttMs": self.get_rtt_ms(),
             "bridgeUptimeSec": meta.connected_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             "framesReceived": self.frames_received.load(Ordering::Relaxed),

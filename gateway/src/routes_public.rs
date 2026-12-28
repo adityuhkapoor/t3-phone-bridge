@@ -423,9 +423,19 @@ async fn handle_bridge_socket(state: Arc<AppState>, socket: WebSocket) {
                                 device,
                                 ios,
                                 wda_ready,
+                                wda_authorized,
                                 transport,
                             } => {
-                                state.set_hello(session_id, device, ios, wda_ready, transport).await;
+                                state
+                                    .set_hello(
+                                        session_id,
+                                        device,
+                                        ios,
+                                        wda_ready,
+                                        wda_authorized.unwrap_or(wda_ready),
+                                        transport,
+                                    )
+                                    .await;
                             }
                             PhoneToGateway::HttpResp {
                                 id,

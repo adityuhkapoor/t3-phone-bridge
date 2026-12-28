@@ -88,6 +88,8 @@ pub enum PhoneToGateway {
         ios: String,
         #[serde(rename = "wdaReady", default)]
         wda_ready: bool,
+        #[serde(rename = "wdaAuthorized", default)]
+        wda_authorized: Option<bool>,
         #[serde(default)]
         transport: String,
     },
@@ -189,12 +191,32 @@ mod tests {
                 device,
                 ios,
                 wda_ready,
+                wda_authorized,
                 transport,
             } => {
                 assert_eq!(device, "iPhone");
                 assert_eq!(ios, "18.7.8");
                 assert!(wda_ready);
+                assert_eq!(wda_authorized, None);
                 assert_eq!(transport, "loopback");
+            }
+            _ => panic!("expected hello"),
+        }
+
+        let hello_unauth: PhoneToGateway = serde_json::from_str(
+            r#"{"type":"hello","device":"iPhone","ios":"18.7.8","wdaReady":false,"wdaAuthorized":false,"transport":"inproc_unauth"}"#,
+        )
+        .unwrap();
+        match hello_unauth {
+            PhoneToGateway::Hello {
+                wda_ready,
+                wda_authorized,
+                transport,
+                ..
+            } => {
+                assert!(!wda_ready);
+                assert_eq!(wda_authorized, Some(false));
+                assert_eq!(transport, "inproc_unauth");
             }
             _ => panic!("expected hello"),
         }

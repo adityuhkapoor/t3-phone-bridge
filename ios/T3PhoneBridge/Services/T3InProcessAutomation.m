@@ -1,6 +1,7 @@
 #import "T3InProcessAutomation.h"
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <unistd.h>
 
 // Clean-room runtime forward declarations for Xcode's embedded/DDI XCTest classes.
 @interface NSObject (T3XCTRuntime)
@@ -67,9 +68,42 @@
 static id gRetainedSession = nil;
 static id gRetainedProxy = nil;
 static BOOL gFrameworksLoaded = NO;
+static BOOL gAuthProbed = NO;
+static BOOL gIsAuthorized = NO;
+static NSString *gLastAuthError = @"";
 static NSString *gSessionUUID = @"";
 static NSString *gLastDetail = @"uninitialized";
 static NSLock *gStateLock = nil;
+
+static BOOL T3IsNotAuthorizedError(NSError * _Nullable error) {
+    return (error != nil &&
+            [error.domain isEqualToString:@"XCTDaemonErrorDomain"] &&
+            error.code == 41);
+}
+
+static void T3RecordAuthorizedOK(void) {
+    [gStateLock lock];
+    gAuthProbed = YES;
+    gIsAuthorized = YES;
+    gLastAuthError = @"";
+    [gStateLock unlock];
+}
+
+static void T3RecordDaemonError(NSError * _Nullable error) {
+    if (!error) return;
+    if (T3IsNotAuthorizedError(error)) {
+        NSString *desc = [NSString stringWithFormat:@"%@(%ld): %@",
+                          error.domain, (long)error.code, error.localizedDescription ?: @"Not authorized"];
+        [gStateLock lock];
+        gAuthProbed = YES;
+        gIsAuthorized = NO;
+        gLastAuthError = desc;
+        if (![gLastDetail containsString:@"auth=DENIED(41)"]) {
+            gLastDetail = [NSString stringWithFormat:@"%@ auth=DENIED(41)", gLastDetail ?: @""];
+        }
+        [gStateLock unlock];
+    }
+}
 
 static NSError *T3MakeError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"dev.t3bridge.inprocess"
@@ -172,6 +206,39 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
     BOOL open = (gRetainedSession != nil && gRetainedProxy != nil);
     [gStateLock unlock];
     return open;
+}
+
++ (BOOL)isAuthorized {
+    [gStateLock lock];
+    BOOL ok = (gRetainedSession != nil && gRetainedProxy != nil && gAuthProbed && gIsAuthorized);
+    [gStateLock unlock];
+    return ok;
+}
+
++ (BOOL)hasProbedAuthorization {
+    [gStateLock lock];
+    BOOL probed = gAuthProbed;
+    [gStateLock unlock];
+    return probed;
+}
+
++ (NSString *)lastAuthError {
+    [gStateLock lock];
+    NSString *err = gLastAuthError ?: @"";
+    [gStateLock unlock];
+    return err;
+}
+
++ (int)currentPID {
+    return (int)getpid();
+}
+
++ (void)resetAuthorizationState {
+    [gStateLock lock];
+    gAuthProbed = NO;
+    gIsAuthorized = NO;
+    gLastAuthError = @"";
+    [gStateLock unlock];
 }
 
 + (NSString *)sessionIdentifier {
@@ -290,10 +357,26 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
             }
 
             // Try official XCUIDevice.automationModeInterface.enableAutomationModeWithError:
+            // Note: on iOS 17/18, enableAutomationModeWithError: only toggles global UI Automation
+            // mode — it does NOT authorize this PID in testmanagerd. That requires an IDE control
+            // channel calling _IDE_authorizeTestSessionWithProcessID: (or privileged entitlement).
+            // Run on a background queue before invoking completion to avoid blocking XPC callback locks.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSError *autoErr = nil;
                 [self enableAutomationMode:&autoErr];
+                [onceLock lock];
+                BOOL shouldCall = !finished;
+                finished = YES;
+                [onceLock unlock];
+                if (shouldCall) {
+                    if (gRetainedProxy) {
+                        completion(nil);
+                    } else {
+                        completion(T3MakeError(-3, @"daemonProxy missing"));
+                    }
+                }
             });
+            return;
         } else if (error) {
             [gStateLock lock];
             gLastDetail = [NSString stringWithFormat:@"SESSION=DENIED %@(%ld): %@",
@@ -324,6 +407,43 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
             completion(T3MakeError(-4, @"testmanagerd session timeout"));
         }
     });
+}
+
++ (void)probeAuthorizationWithTimeout:(NSTimeInterval)timeout completion:(T3AutoVoidCompletion)completion {
+    [self ensureSessionWithTimeout:timeout completion:^(NSError * _Nullable sessionErr) {
+        if (sessionErr) {
+            completion(sessionErr);
+            return;
+        }
+        __block BOOL finished = NO;
+        NSLock *onceLock = [[NSLock alloc] init];
+        [self captureScreenshotPNG:CGRectNull completion:^(NSData * _Nullable data, NSError * _Nullable shotErr) {
+            [onceLock lock];
+            BOOL shouldCall = !finished;
+            finished = YES;
+            [onceLock unlock];
+            if (!shouldCall) return;
+            if (shotErr) {
+                T3RecordDaemonError(shotErr);
+                completion(shotErr);
+            } else if (data.length > 0) {
+                T3RecordAuthorizedOK();
+                completion(nil);
+            } else {
+                completion(T3MakeError(-12, @"Authorization probe returned empty screenshot"));
+            }
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(1.0, timeout) * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [onceLock lock];
+            BOOL shouldCall = !finished;
+            finished = YES;
+            [onceLock unlock];
+            if (shouldCall) {
+                completion(T3MakeError(-16, @"Authorization probe timeout"));
+            }
+        });
+    }];
 }
 
 + (id _Nullable)currentProxy {
@@ -361,6 +481,7 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
         id request = [[reqCls alloc] initWithScreenID:(NSInteger)screenID rect:targetRect encoding:encoding];
         [proxy _XCT_requestScreenshot:request withReply:^(id _Nullable image, NSError * _Nullable error) {
             if (error || !image) {
+                T3RecordDaemonError(error);
                 completion(nil, error ?: T3MakeError(-11, @"Empty screenshot image"));
                 return;
             }
@@ -371,6 +492,7 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
                 data = [image data];
             }
             if (data.length > 0) {
+                T3RecordAuthorizedOK();
                 completion(data, nil);
             } else {
                 completion(nil, T3MakeError(-12, @"Screenshot data empty"));
@@ -385,6 +507,11 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
                                                 uti:@"public.png"
                                  compressionQuality:1.0
                                           withReply:^(NSData * _Nullable data, NSError * _Nullable error) {
+            if (error) {
+                T3RecordDaemonError(error);
+            } else if (data.length > 0) {
+                T3RecordAuthorizedOK();
+            }
             completion(data, error ?: (data.length > 0 ? nil : T3MakeError(-13, @"Screenshot data empty")));
         }];
         return;
@@ -392,6 +519,11 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
 
     if ([proxy respondsToSelector:@selector(_XCT_requestScreenshotWithReply:)]) {
         [proxy _XCT_requestScreenshotWithReply:^(NSData * _Nullable data, NSError * _Nullable error) {
+            if (error) {
+                T3RecordDaemonError(error);
+            } else if (data.length > 0) {
+                T3RecordAuthorizedOK();
+            }
             completion(data, error ?: (data.length > 0 ? nil : T3MakeError(-14, @"Screenshot data empty")));
         }];
         return;
@@ -424,12 +556,14 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             NSError *err = nil;
             BOOL ok = [record synthesizeWithError:&err];
+            if (ok) { T3RecordAuthorizedOK(); } else { T3RecordDaemonError(err); }
             completion(ok ? nil : (err ?: T3MakeError(-22, @"synthesizeWithError returned NO")));
         });
         return;
     }
 
     [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
+        if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
     }];
 }
@@ -459,12 +593,14 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             NSError *err = nil;
             BOOL ok = [record synthesizeWithError:&err];
+            if (ok) { T3RecordAuthorizedOK(); } else { T3RecordDaemonError(err); }
             completion(ok ? nil : (err ?: T3MakeError(-23, @"synthesizeWithError returned NO")));
         });
         return;
     }
 
     [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
+        if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
     }];
 }
@@ -482,6 +618,7 @@ static NSInteger T3CurrentInterfaceOrientation(void) {
 
     id event = [evtCls deviceEventWithPage:page usage:usage duration:MAX(0.02, duration)];
     [proxy _XCT_performDeviceEvent:event completion:^(NSError * _Nullable error) {
+        if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
     }];
 }
@@ -495,6 +632,7 @@ maximumFrequency:(NSUInteger)frequency
         return;
     }
     [proxy _XCT_sendString:text maximumFrequency:MAX(1, frequency) completion:^(NSError * _Nullable error) {
+        if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
     }];
 }
@@ -511,6 +649,7 @@ maximumFrequency:(NSUInteger)frequency
                                  arguments:@[]
                                environment:@{}
                                 completion:^(BOOL ok, NSError * _Nullable error) {
+            if (ok) { T3RecordAuthorizedOK(); } else { T3RecordDaemonError(error); }
             completion(ok ? nil : (error ?: T3MakeError(-51, @"launchApplicationWithPath returned NO")));
         }];
         return;
@@ -524,6 +663,7 @@ maximumFrequency:(NSUInteger)frequency
                                     arguments:@[]
                                   environment:@{}
                                    completion:^(NSError * _Nullable error) {
+        if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
     }];
 }
@@ -672,9 +812,15 @@ static id _Nullable T3SafeKVC(id obj, NSString *key) {
                     NSError *axErr = nil;
                     id snapshot = [axClient requestSnapshotForElement:rootElem attributes:attrs parameters:params error:&axErr];
                     if (snapshot) {
+                        T3RecordAuthorizedOK();
                         NSMutableString *xml = [NSMutableString stringWithString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
                         [self serializeSnapshotNode:snapshot into:xml depth:0];
                         completion(xml, nil);
+                        return;
+                    }
+                    if (T3IsNotAuthorizedError(axErr)) {
+                        T3RecordDaemonError(axErr);
+                        completion(nil, axErr);
                         return;
                     }
                 }
@@ -699,16 +845,23 @@ static id _Nullable T3SafeKVC(id obj, NSString *key) {
         [proxy respondsToSelector:@selector(_XCT_fetchSnapshotForElement:attributes:parameters:reply:)]) {
         [proxy _XCT_requestElementAtPoint:probePoint reply:^(id _Nullable element, NSError * _Nullable err) {
             if (err || !element) {
-                completion(@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><App/>", err);
+                T3RecordDaemonError(err);
+                completion(err ? nil : @"<?xml version=\"1.0\" encoding=\"UTF-8\"?><App/>", err);
                 return;
             }
             [proxy _XCT_fetchSnapshotForElement:element attributes:attrs parameters:@{} reply:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
                 if (snapErr || !snapshot) {
+                    if (T3IsNotAuthorizedError(snapErr)) {
+                        T3RecordDaemonError(snapErr);
+                        completion(nil, snapErr);
+                        return;
+                    }
                     NSString *fallback = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Element desc=\"%@\"/>",
                                           T3XMLEscape([element description])];
                     completion(fallback, nil);
                     return;
                 }
+                T3RecordAuthorizedOK();
                 NSMutableString *xml = [NSMutableString stringWithString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"];
                 [self serializeSnapshotNode:snapshot into:xml depth:0];
                 completion(xml, nil);

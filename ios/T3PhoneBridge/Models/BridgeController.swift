@@ -312,9 +312,10 @@ final class BridgeController: ObservableObject {
                 pairingPath = pairingURL.path
             }
 
-            // Start in-process WDA server on 127.0.0.1:8100 (zero Clash Mi / VPN / Hotspot needed!).
-            // `libt3bridge_core.a` L0 immediately attaches to 127.0.0.1:8100 with 0 ms latency.
+            // Start in-process WDA server on 127.0.0.1:8100 and probe actual UI testing auth
+            // so /status reports truthful ready/authorized state (never masking error 41).
             try? await inProcessDriver.ensureSession()
+            _ = try? await inProcessDriver.verifyAuthorization()
             try? inProcessWDA.start()
 
             // Start silent audio keepalive ONLY during active debug sessions -> 0% idle drain.

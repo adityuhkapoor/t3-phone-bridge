@@ -127,6 +127,7 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
         device: "TestPhone".into(),
         ios: "18.7.8".into(),
         wda_ready: true,
+        wda_authorized: Some(true),
         transport: "loopback".into(),
     })
     .unwrap();
@@ -158,6 +159,8 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
         .unwrap();
     assert_eq!(st["bridgeConnected"], true);
     assert_eq!(st["device"], "TestPhone");
+    assert_eq!(st["wdaReady"], true);
+    assert_eq!(st["wdaAuthorized"], true);
     assert_eq!(st["framesReceived"], 1);
     assert_eq!(st["syslogLines"], 2);
 

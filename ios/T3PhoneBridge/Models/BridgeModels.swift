@@ -184,14 +184,22 @@ struct DDIAutomationProbe: Codable, Equatable {
     let xcaxSharedNonNil: Bool
     let xctSessionPresent: Bool
     let xctSharedNonNil: Bool
+    let authorized: Bool?
+    let authError: String?
     let detail: String
 
     var isUsable: Bool {
-        dlopenOK && (xcaxSharedNonNil || xctSharedNonNil)
+        dlopenOK && (xcaxSharedNonNil || xctSharedNonNil) && (authorized == true)
     }
 
     var badgeText: String {
         if isUsable { return "OPEN" }
+        if dlopenOK && (xcaxSharedNonNil || xctSharedNonNil) && authorized == false {
+            if let authError, authError.contains("41") {
+                return "UNAUTH (41)"
+            }
+            return "UNAUTH"
+        }
         if dlopenOK && (xcaxClientPresent || xctSessionPresent) { return "loaded" }
         if dlopenOK { return "no classes" }
         return "blocked"
@@ -263,7 +271,10 @@ struct Gate0ProbeReport: Equatable {
             return "PASS \(winner.iface) (\(winner.mode)) RPPairing OK"
         }
         if ddiAutomation.isUsable {
-            return "DDI XCTAutomationSupport OPEN (test in-process!)"
+            return "DDI XCTAutomationSupport OPEN & authorized"
+        }
+        if ddiAutomation.xcaxSharedNonNil && ddiAutomation.authorized == false {
+            return "DDI session open, PID unauthorized (41) — needs RSD pairing"
         }
         if endpoints.contains(where: { $0.isLocalRejected }) {
             return "Self-IPs rejected by isLocal — turn ON Clash Mi (10.7.0.1)"

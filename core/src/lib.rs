@@ -5,7 +5,7 @@ use idevice::provider::RsdProvider;
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
 use idevice::services::dvt::xctest::listener::XCUITestListener;
-use idevice::services::dvt::xctest::{TestConfig, XCUITestService};
+use idevice::services::dvt::xctest::{AuthorizedPidGuard, TestConfig, XCUITestService};
 use idevice::services::installation_proxy::InstallationProxyClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
 use idevice::services::rsd::RsdHandshake;
@@ -906,12 +906,77 @@ fn probe_all_json() -> String {
 // Local HTTP/1.1 client (proxies WDA requests to 127.0.0.1:8100)
 // ============================================================================
 
-async fn check_wda_ready(port: u16) -> bool {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WdaHealth {
+    listening: bool,
+    ready: bool,
+    authorized: bool,
+    in_process: bool,
+    pid: Option<u64>,
+    auth_error: String,
+}
+
+fn parse_wda_status_health(body: &[u8]) -> WdaHealth {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return WdaHealth {
+            listening: true,
+            ..Default::default()
+        };
+    };
+    let v = val.get("value").unwrap_or(&val);
+    let in_process = v
+        .get("inProcess")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let raw_ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
+    let authorized = if in_process {
+        // Fail closed for in-process WDA: older builds hardcoded ready=true without
+        // verifying testmanagerd PID authorization (XCTDaemonErrorDomain 41).
+        v.get("authorized")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+    } else {
+        v.get("authorized")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(raw_ready)
+    };
+    let pid = v.get("pid").and_then(|x| x.as_u64());
+    let auth_error = v
+        .get("authError")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    WdaHealth {
+        listening: true,
+        ready: raw_ready && authorized,
+        authorized,
+        in_process,
+        pid,
+        auth_error,
+    }
+}
+
+async fn check_wda_health(port: u16) -> WdaHealth {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    matches!(
+    let connected = matches!(
         tokio::time::timeout(Duration::from_millis(700), TcpStream::connect(addr)).await,
         Ok(Ok(_))
+    );
+    if !connected {
+        return WdaHealth::default();
+    }
+    match tokio::time::timeout(
+        Duration::from_millis(2500),
+        forward_local_http(port, "GET", "/status", &[], &[]),
     )
+    .await
+    {
+        Ok(Ok((200, _, body))) => parse_wda_status_health(&body),
+        _ => WdaHealth {
+            listening: true,
+            ..Default::default()
+        },
+    }
 }
 
 pub async fn forward_local_http(
@@ -1425,28 +1490,127 @@ async fn run_local_plane(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut rsd_conn: Option<(AdapterHandle, RsdHandshake)> = None;
+    let mut pid_auth_guard: Option<(AdapterHandle, RsdHandshake, AuthorizedPidGuard)> = None;
     let mut wda_launched = false;
 
     loop {
         if *cancel_rx.borrow() {
             break;
         }
-        // L0 (primary zero-VPN / zero-Clash-Mi path):
-        // In-process T3InProcessAutomation HTTP server on 127.0.0.1:8100 (autoMode=OK).
-        // Per testmanagerd binary behavior, DO NOT open/close a :49152 ctrl DTX channel
-        // when in-process WDA is already live (disconnecting ctrl triggers _queue_closeTestSession:).
-        let wda_now = check_wda_ready(DEFAULT_WDA_PORT).await;
-        let prev_wda = metrics.wda_ready.swap(wda_now, Ordering::Relaxed);
-        if wda_now {
-            let prev_auth = metrics.wda_authorized.swap(true, Ordering::Relaxed);
-            if !prev_wda || !prev_auth {
-                metrics.set_transport("inproc_wda");
-                metrics.set_error("");
-                if metrics.ws_connected.load(Ordering::Relaxed) {
-                    metrics.set_state("connected");
+        // Inspect GET /status truthfully instead of trusting raw TCP accept().
+        // Never mark wda_ready/wda_authorized true when in-process WDA hits
+        // XCTDaemonErrorDomain(41): Not authorized for performing UI testing actions.
+        let health = check_wda_health(DEFAULT_WDA_PORT).await;
+        if health.listening {
+            if health.in_process {
+                if health.ready && health.authorized {
+                    let prev_wda = metrics.wda_ready.swap(true, Ordering::Relaxed);
+                    let prev_auth = metrics.wda_authorized.swap(true, Ordering::Relaxed);
+                    if !prev_wda || !prev_auth {
+                        metrics.set_transport("inproc_wda");
+                        metrics.set_error("");
+                        if metrics.ws_connected.load(Ordering::Relaxed) {
+                            metrics.set_state("connected");
+                        }
+                        let _ = promo_tx.send(now_ms());
+                    }
+                } else {
+                    let prev_wda = metrics.wda_ready.swap(false, Ordering::Relaxed);
+                    let prev_auth = metrics.wda_authorized.swap(false, Ordering::Relaxed);
+                    let prev_transport = metrics
+                        .transport
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    metrics.set_transport("inproc_unauth");
+                    let err_msg = if !health.auth_error.is_empty() {
+                        health.auth_error.clone()
+                    } else {
+                        "in-process WDA not authorized (XCTDaemonErrorDomain 41)".to_string()
+                    };
+                    metrics.set_error(err_msg);
+
+                    // Hold a long-lived RSD testmanagerd ctrl channel authorizing this PID
+                    // via _IDE_authorizeTestSessionWithProcessID: whenever pairing is present.
+                    // Never drop AuthorizedPidGuard while the session runs (dropping revokes auth).
+                    if pid_auth_guard.is_none() {
+                        if let Some(ref pairing_path) = cfg.pairing_path {
+                            let target_pid =
+                                health.pid.unwrap_or_else(|| std::process::id() as u64);
+                            match connect_rppairing_tunnel(pairing_path, &metrics).await {
+                                Ok((mut handle, handshake, _transport)) => {
+                                    match XCUITestService::authorize_pid_rsd(
+                                        &mut handle,
+                                        &handshake,
+                                        18,
+                                        target_pid,
+                                    )
+                                    .await
+                                    {
+                                        Ok(guard) => {
+                                            pid_auth_guard = Some((handle, handshake, guard));
+                                            // Re-probe /wda/authorize immediately after PID auth.
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(4),
+                                                forward_local_http(
+                                                    DEFAULT_WDA_PORT,
+                                                    "POST",
+                                                    "/wda/authorize",
+                                                    &[],
+                                                    b"{}",
+                                                ),
+                                            )
+                                            .await;
+                                            let recheck = check_wda_health(DEFAULT_WDA_PORT).await;
+                                            if recheck.ready && recheck.authorized {
+                                                metrics.wda_ready.store(true, Ordering::Relaxed);
+                                                metrics
+                                                    .wda_authorized
+                                                    .store(true, Ordering::Relaxed);
+                                                metrics.set_transport("inproc_wda");
+                                                metrics.set_error("");
+                                            }
+                                            let _ = promo_tx.send(now_ms());
+                                        }
+                                        Err(e) => {
+                                            metrics.set_error(format!(
+                                                "RSD authorize_pid({target_pid}) failed: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    metrics.set_transport("inproc_unauth");
+                                    metrics.set_error(format!(
+                                        "inproc WDA unauthorized (41); RSD unavailable: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    if prev_wda || prev_auth || prev_transport != "inproc_unauth" {
+                        let _ = promo_tx.send(now_ms());
+                    }
                 }
-                let _ = promo_tx.send(now_ms());
+            } else {
+                // External WDA runner (e.g. launched via xcodebuild/DVT).
+                let prev_wda = metrics.wda_ready.swap(health.ready, Ordering::Relaxed);
+                let prev_auth = metrics
+                    .wda_authorized
+                    .swap(health.authorized, Ordering::Relaxed);
+                if prev_wda != health.ready || prev_auth != health.authorized {
+                    metrics.set_transport("existing_wda");
+                    if health.ready {
+                        metrics.set_error("");
+                    }
+                    if metrics.ws_connected.load(Ordering::Relaxed) {
+                        metrics.set_state("connected");
+                    }
+                    let _ = promo_tx.send(now_ms());
+                }
             }
+
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() { break; }
@@ -1458,6 +1622,8 @@ async fn run_local_plane(
         }
 
         // Legacy fallback ONLY when 127.0.0.1:8100 is NOT listening (external WDA runner over RSD)
+        pid_auth_guard = None;
+        metrics.wda_ready.store(false, Ordering::Relaxed);
         metrics.wda_authorized.store(false, Ordering::Relaxed);
         if rsd_conn.is_none() {
             if let Some(ref pairing_path) = cfg.pairing_path {
@@ -2001,6 +2167,41 @@ pub extern "C" fn t3bridge_stop_session() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_wda_status_health_distinguishes_unauthorized_inproc_from_ready() {
+        let unauth = br#"{"value":{"ready":false,"inProcess":true,"authorized":false,"pid":4321,"authError":"XCTDaemonErrorDomain(41): Not authorized for performing UI testing actions."}}"#;
+        let h = parse_wda_status_health(unauth);
+        assert!(h.listening);
+        assert!(h.in_process);
+        assert!(!h.ready);
+        assert!(!h.authorized);
+        assert_eq!(h.pid, Some(4321));
+        assert!(h.auth_error.contains("41"));
+
+        // Older in-process build hardcoded ready=true without authorized -> must fail closed.
+        let legacy_inproc = br#"{"value":{"ready":true,"inProcess":true}}"#;
+        let h2 = parse_wda_status_health(legacy_inproc);
+        assert!(h2.listening);
+        assert!(h2.in_process);
+        assert!(!h2.ready);
+        assert!(!h2.authorized);
+
+        // Authorized in-process build.
+        let ok_inproc = br#"{"value":{"ready":true,"inProcess":true,"authorized":true,"pid":4321}}"#;
+        let h3 = parse_wda_status_health(ok_inproc);
+        assert!(h3.ready);
+        assert!(h3.authorized);
+        assert_eq!(h3.pid, Some(4321));
+
+        // External WDA runner without inProcess/authorized keys.
+        let ext = br#"{"value":{"ready":true,"state":"success"}}"#;
+        let h4 = parse_wda_status_health(ext);
+        assert!(h4.listening);
+        assert!(!h4.in_process);
+        assert!(h4.ready);
+        assert!(h4.authorized);
+    }
 
     #[test]
     fn binary_frame_header_matches_contract() {
