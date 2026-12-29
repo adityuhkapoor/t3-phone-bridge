@@ -1,8 +1,8 @@
 # Third-Party Notices
 
-This project includes or builds against the following third-party open-source components:
+This project builds with the following open-source components:
 
-- **`jkcoxson/idevice`** (MIT License) — Vendored under `core/vendor/idevice/` with local extensions (`XCUITestService::run_with_rsd` and `XCUITestService::authorize_pid_rsd`) for optional RemotePairing / RSD fallback and syslog streaming.
-- **Rust crate ecosystem** (`tokio`, `tokio-tungstenite`, `axum`, `rustls`, `ring`, `ciborium`, `p256`, `serde`, `serde_json`, `base64`, `libc`) — Used under their respective MIT / Apache-2.0 / ISC licenses as declared in `core/Cargo.toml` and `gateway/Cargo.toml`.
+- **Blood standard library & official packages** (`std`, `http`, `tls`, `cbor`) — Used under their respective permissive open-source licenses as declared in `blood/*/package.blood`.
+- **Mozilla / WebPKI Root CA bundle** (`blood/core/src/roots.blood`) — Standard public WebPKI root certificates embedded for sandboxed iOS TLS 1.3 verification.
 
-All network interface enumeration (`getifaddrs` / `IPV6_BOUND_IF`) and in-process `XCTRunnerDaemonSession` / `XCUIDevice.automationModeInterface` bindings in `core/` and `ios/` are implemented clean-room against documented POSIX APIs and public Apple runtime introspection. No AGPL-licensed source code is included.
+All network interface enumeration (`getifaddrs` / `IPV6_BOUND_IF`), in-process `XCTRunnerDaemonSession` / `XCUIDevice.automationModeInterface` bindings, WebSocket/HTTP wire engines, and WebAuthn ES256 verification in `blood/` and `ios/` are implemented clean-room against documented POSIX/RFC/W3C APIs and public Apple runtime introspection. No AGPL-licensed source code is included.

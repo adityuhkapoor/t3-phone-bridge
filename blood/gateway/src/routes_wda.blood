@@ -1,0 +1,108 @@
+namespace t3_bridge_gateway.routes_wda
+
+pub const MAX_PROXY_BODY: u64 = 8_388_608u64 // 8 MiB
+pub const MAX_HANDOFF_RETRIES: u64 = 2u64
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+pub fn infer_action(path: str) -> Option<str> {
+    let p = trim_trailing_slashes(path)
+    if p.ends_with("/status") || p.ends_with("/window/size") {
+        return .None
+    }
+    if p.ends_with("/apps/launch") || p.ends_with("/apps/activate") {
+        return .Some("launch")
+    }
+    let segs = p.split("/")
+    let i = segs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let seg = segs[i]
+        if seg == "screenshot" || seg == "screenshot.jpg" {
+            return .Some("screenshot")
+        }
+        if seg == "source" || seg == "elements" || seg == "screen" {
+            return .Some("source")
+        }
+        if seg == "tap" || seg == "actions" || seg == "batch" {
+            return .Some("tap")
+        }
+        if seg == "drag" || seg == "dragfromtoforduration" {
+            return .Some("swipe")
+        }
+        if seg == "keys" {
+            return .Some("type")
+        }
+        if seg == "homescreen" || seg == "pressButton" {
+            return .Some("home")
+        }
+    }
+    .None
+}
+
+pub fn filter_proxy_headers(headers: Vec<t3_bridge_gateway.protocol.HeaderPair>) -> Vec<t3_bridge_gateway.protocol.HeaderPair> {
+    let out: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.with_capacity(headers.len())
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let h = headers[i]
+        if !t3_bridge_gateway.http_wire.is_hop_by_hop(h.name) {
+            out.push(h.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn write_wda_proxy_response(
+    mut out: std.bytes.Bytes,
+    resp: t3_bridge_gateway.protocol.HttpRespData,
+    keep_alive: bool,
+) {
+    let decoded_body: Vec<u8> = if resp.body_b64.is_empty() {
+        Vec.new()
+    } else {
+        let dec_opt: Option<Vec<u8>> = try {
+            .Some(std.enc.base64_decode_vec(std.bytes.of_str(resp.body_b64), .Standard)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match dec_opt {
+            .Some(b) => b,
+            .None => {
+                t3_bridge_gateway.http_wire.write_json_response(
+                    mut out,
+                    502u16,
+                    "{\"error\":\"Invalid base64 body from phone\"}",
+                    Vec.new(),
+                    keep_alive,
+                )
+                return
+            }
+        }
+    }
+
+    let status = if resp.status >= 100u16 && resp.status <= 599u16 { resp.status } else { 502u16 }
+    let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.with_capacity(resp.headers.len() + 1u64)
+    let has_ct = false
+    let i: u64 = 0u64
+    while i < resp.headers.len() {
+        let h = resp.headers[i]
+        if !t3_bridge_gateway.http_wire.is_hop_by_hop(h.name) {
+            if t3_bridge_gateway.http_wire.eq_ignore_ascii_case(h.name, "content-type") {
+                has_ct = true
+            }
+            hdrs.push(h.clone())
+        }
+        i = i + 1u64
+    }
+    if !has_ct && !decoded_body.is_empty() {
+        hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "Content-Type", value: "application/json" })
+    }
+    t3_bridge_gateway.http_wire.write_http_response(mut out, status, hdrs, decoded_body, keep_alive)
+}

@@ -12,47 +12,63 @@ enum BridgePhase: String, Codable, Hashable, CaseIterable {
     case acting
     case needsUser = "needs_user"
     case done
-    /// The app stopped reporting (killed or suspended), so nothing older can be trusted.
+    /// "My Turn": connected, but the agent cannot touch anything until the person resumes.
     case paused
+    /// The phone is locked. Same guarantee as `paused`, and it ends by itself.
+    case sleeping
+
+    /// The agent is locked out, by the person or by the lock screen.
+    var isHeld: Bool { self == .paused || self == .sleeping }
+
+    /// Whether Pause or Resume means anything right now.
+    var canTogglePause: Bool {
+        switch self {
+        case .offline, .authExpired, .sleeping: return false
+        default: return true
+        }
+    }
 
     var label: String {
         switch self {
-        case .offline: return "Idle"
+        case .offline: return "Off"
         case .connecting: return "Connecting"
         case .reconnecting: return "Reconnecting"
         case .authExpired: return "Sign in"
-        case .ready: return "Ready"
+        case .ready: return "Live"
         case .cooking: return "Cooking"
         case .acting: return "Acting"
         case .needsUser: return "Check T3"
         case .done: return "Your turn"
         case .paused: return "Paused"
+        case .sleeping: return "Sleeping"
         }
     }
 
     var tint: Color {
         switch self {
-        case .offline, .connecting, .ready, .paused: return T3Palette.slate
+        case .offline, .connecting, .sleeping: return T3Palette.slate
         case .reconnecting: return T3Palette.orange
-        case .authExpired: return T3Palette.coral
+        // Amber belongs to Paused alone, so a glance never mistakes a request for a pause.
+        case .authExpired, .needsUser: return T3Palette.coral
         case .cooking: return T3Palette.cyan
-        case .acting, .done: return T3Palette.emerald
-        case .needsUser: return T3Palette.amber
+        case .ready, .acting, .done: return T3Palette.emerald
+        case .paused: return T3Palette.amber
         }
     }
 
     func symbol(action: String = "") -> String {
         switch self {
         case .offline: return "power"
-        case .connecting: return "antenna.radiowaves.left.and.right"
+        case .connecting: return "ellipsis"
         case .reconnecting: return "wifi.slash"
         case .authExpired: return "key.fill"
-        case .ready: return "circle.fill"
+        case .ready: return "dot.radiowaves.left.and.right"
         case .cooking: return "waveform"
         case .acting: return Self.actionSymbol(action)
         case .needsUser: return "exclamationmark.bubble.fill"
         case .done: return "checkmark"
         case .paused: return "pause.fill"
+        case .sleeping: return "moon.fill"
         }
     }
 
@@ -93,7 +109,7 @@ enum T3Palette {
     static let slate = Color(red: 0.60, green: 0.64, blue: 0.71)
 }
 
-/// State glyph sized by its box. `ready` is deliberately a small quiet dot.
+/// State glyph sized by its box.
 struct PhaseGlyph: View {
     let phase: BridgePhase
     var action: String = ""
@@ -101,7 +117,7 @@ struct PhaseGlyph: View {
 
     var body: some View {
         Image(systemName: phase.symbol(action: action))
-            .font(.system(size: phase == .ready ? size * 0.44 : size, weight: .semibold))
+            .font(.system(size: size, weight: .semibold))
             .foregroundStyle(phase.tint.gradient)
             .shadow(color: glow, radius: size * 0.28)
             .contentTransition(.symbolEffect(.replace))

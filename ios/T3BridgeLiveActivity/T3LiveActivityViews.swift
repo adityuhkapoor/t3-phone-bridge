@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 
 typealias LiveState = T3BridgeActivityAttributes.ContentState
@@ -9,26 +10,44 @@ struct LockScreenView: View {
         HStack(spacing: 14) {
             PhaseBadge(state: state, diameter: 54)
             PhaseText(state: state)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            SessionMeter(state: state)
+            SessionControls(phase: state.phase)
         }
         .padding(16)
         .foregroundStyle(.white)
-        .accessibilityElement(children: .combine)
     }
 }
 
+/// What is happening, ringed by how long the session has left.
 struct PhaseBadge: View {
     let state: LiveState
     let diameter: CGFloat
 
     var body: some View {
         ZStack {
-            Circle().fill(state.phase.tint.opacity(0.20))
-            PhaseGlyph(phase: state.phase, action: state.action, size: diameter * 0.44)
+            Circle().fill(state.phase.tint.opacity(0.16))
+            CountdownRing(state: state)
+            PhaseGlyph(phase: state.phase, action: state.action, size: diameter * 0.38)
                 .accessibilityHidden(true)
         }
         .frame(width: diameter, height: diameter)
+    }
+}
+
+/// Drained by iOS itself from two dates, with no updates from the app.
+struct CountdownRing: View {
+    let state: LiveState
+
+    var body: some View {
+        if let span = state.countdown {
+            ProgressView(timerInterval: span, countsDown: true) {
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .progressViewStyle(.circular)
+            .tint(state.phase.tint)
+            .accessibilityHidden(true)
+        }
     }
 }
 
@@ -42,69 +61,66 @@ struct PhaseText: View {
                 .foregroundStyle(.white)
                 .lineLimit(state.phase == .needsUser ? 2 : 1)
                 .minimumScaleFactor(0.8)
-            if let detail = state.phase.detail(summary: state.summary) {
-                Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.62))
-                    .lineLimit(1)
+            HStack(spacing: 5) {
+                // Control is the norm; only its absence earns a mark.
+                if !state.wdaReady && state.phase.canTogglePause {
+                    Image(systemName: "hand.raised.slash.fill")
+                        .foregroundStyle(T3Palette.coral)
+                        .accessibilityLabel("View only")
+                }
+                if let detail = state.phase.detail(summary: state.summary) {
+                    Text(detail)
+                } else if state.phase != .needsUser, let span = state.countdown {
+                    Text(timerInterval: span, countsDown: true)
+                        .monospacedDigit()
+                }
             }
+            .font(.subheadline)
+            .foregroundStyle(.white.opacity(0.62))
+            .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
-struct CompactLabel: View {
+/// Works without opening the app. Glyphs only: everyone knows what pause and stop look like.
+struct SessionControls: View {
     let phase: BridgePhase
 
     var body: some View {
-        Text(phase.label)
-            .font(.system(size: 14, weight: .semibold, design: .rounded))
-            .foregroundStyle(phase.tint)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .padding(.trailing, 2)
+        if phase != .offline {
+            HStack(spacing: 8) {
+                if phase.canTogglePause {
+                    let paused = phase == .paused
+                    Button(intent: TogglePauseBridgeIntent()) {
+                        ControlDisc(
+                            symbol: paused ? "play.fill" : "pause.fill",
+                            tint: paused ? T3Palette.emerald : T3Palette.amber
+                        )
+                    }
+                    .accessibilityLabel(paused ? "Resume" : "Pause")
+                }
+                Button(intent: StopBridgeIntent()) {
+                    ControlDisc(symbol: "stop.fill", tint: T3Palette.coral)
+                }
+                .accessibilityLabel("Stop")
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 
-/// Time left, link quality, and a mark when the agent can only watch.
-struct SessionMeter: View {
-    let state: LiveState
+private struct ControlDisc: View {
+    let symbol: String
+    let tint: Color
 
     var body: some View {
-        if let end = state.sessionEndsAt, end > .now {
-            VStack(alignment: .trailing, spacing: 5) {
-                Text(timerInterval: Date.now...end, countsDown: true)
-                    .font(.system(.subheadline, design: .rounded).weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                HStack(spacing: 7) {
-                    // Control ready is the norm; only its absence earns a mark.
-                    if !state.wdaReady && quality != nil {
-                        Image(systemName: "hand.raised.slash.fill")
-                            .foregroundStyle(T3Palette.amber)
-                            .accessibilityLabel("View only")
-                    }
-                    if let quality {
-                        Image(systemName: "cellularbars", variableValue: quality)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .accessibilityLabel("Link quality")
-                    }
-                }
-                .font(.caption2)
-            }
-            .frame(width: 58, alignment: .trailing)
-        }
-    }
-
-    private var quality: Double? {
-        guard let rtt = state.rttMs else { return nil }
-        switch rtt {
-        case ..<80: return 1
-        case ..<200: return 0.75
-        case ..<500: return 0.5
-        default: return 0.25
-        }
+        Image(systemName: symbol)
+            .font(.system(size: 17, weight: .bold))
+            .foregroundStyle(tint)
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 44, height: 44)
+            .background(tint.opacity(0.20), in: Circle())
     }
 }

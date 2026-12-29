@@ -23,20 +23,24 @@ Remote live screen + full UI automation for a **stock, non-jailbroken iPhone (iO
 
 | Component | Path | Stack | Role |
 |---|---|---|---|
-| **Core Library** | `core/` | Rust (`libt3bridge_core.a` + `t3bridge_core.h`) | `TCP_NODELAY` HTTP/1.1 keep-alive WDA client, local ReplayKit ingest (`127.0.0.1:18101`) with adaptive backpressure headers (`X-Bridge-*`), instant-handoff WSS client, live `agent_state` receiver, and 401 auth pause. |
-| **Gateway Daemon** | `gateway/` | Rust (`t3-bridge-gateway` / `.exe`) | ES256 WebAuthn Passkey auth + 7-day sliding refresh (`/auth/passkey`, `/auth/refresh`, `/auth/setup`), 6s zero-drop WDA proxy (`127.0.0.1:8100`), live viewer/vision/syslog/agent-state/heal (`127.0.0.1:8101`), automatic WDA activity inference, and `install-service` / `uninstall-service`. |
-| **iOS App + Extensions** | `ios/` | SwiftUI + ObjC + `ActivityKit` + `ReplayKit` | `T3PhoneBridge.app` (`InProcessWDAServer`, `T3InProcessAutomation`, `FeedbackCoordinator`, route/reset-resilient `SilentAudioKeepAlive`, Keychain 7-day refresh) + `T3ScreenBroadcast.appex` + `T3BridgeLiveActivity.appex`. |
-| **Zero-Mac Cloud OTA** | `.github/workflows/build-release.yml` | GitHub Actions (`macos-15` + `windows-latest`) | Compiles thinned arm64 `T3PhoneBridge.ipa`, `icon.png`, AltStore/SideStore v2 `apps.json` feed, and macOS/Windows gateway binaries automatically on every push to `main`. |
-| **Cross-Subnet Relay** | `scripts/coredevice-subnet-relay.sh` | macOS `zsh` + Swift (`dns-sd`, `log`) | Bridges Wi-Fi CoreDevice (`devicectl` / Xcode) across separate L3 subnets/VLANs via unicast mDNS, local Bonjour proxy, and dynamic tunnel TCP forwarding. |
+| **Core Library** | `blood/core/` | Blood (`libt3bridge_core.a` + `t3bridge_core.h`) | `TCP_NODELAY` HTTP/1.1 keep-alive WDA client, local ReplayKit ingest (`127.0.0.1:18101`) with adaptive backpressure headers (`X-Bridge-*`), single-loop `kqueue` TLS 1.3 WSS client (45s idle ping, instant 450ms handoff probe), live `agent_state` callback push, diff-only health + pause/lock sync, and 401 auth pause. |
+| **Gateway Daemon** | `blood/gateway/` | Blood (`t3-bridge-gateway` / `.exe`) | ES256 WebAuthn Passkey auth + 7-day sliding refresh (`/auth/passkey`, `/auth/refresh`, `/auth/setup`), zero-drop WDA proxy (`127.0.0.1:8100`), pause/lock `423 Locked` privacy shield, live viewer/vision/syslog/agent-state/heal (`127.0.0.1:8101`), automatic WDA activity inference, and `install-service` / `uninstall-service`. |
+| **MCP Server** | `blood/t3-phone-mcp/` | Blood (`t3-phone-mcp` / `.exe`) | Compact 5-tool MCP server (`phone_observe`, `phone_act`, `phone_batch`, `phone_status`, `phone_heal`) with keep-alive HTTP/1.1, native JPEG + `/elements` + `/wda/batch`, and fail-fast `423 Locked` privacy handling. |
+| **iOS App + Extensions** | `ios/` | SwiftUI + ObjC + `ActivityKit` + `ReplayKit` | `T3PhoneBridge.app` (`InProcessWDAServer`, `T3InProcessAutomation`, `FeedbackCoordinator`, 8 kHz `AVAudioPlayer` keep-alive, Live / Paused / Sleeping cruise-control + `423 Locked` privacy shield, Keychain 7-day refresh) + `T3ScreenBroadcast.appex` + interactive `T3BridgeLiveActivity.appex`. |
+| **Zero-Mac Cloud OTA** | `.github/workflows/build-release.yml` | GitHub Actions (`macos-15` + `windows-latest`) | Compiles thinned arm64 `T3PhoneBridge.ipa`, `icon.png`, AltStore/SideStore v2 `apps.json` feed, and pure-Blood macOS/Windows gateway & MCP binaries automatically on every push to `main`. |
+| **Cross-Subnet Relay** | `blood/coredevice-relay/` | Blood (`t3-coredevice-relay`) | Bridges Wi-Fi CoreDevice (`devicectl` / Xcode) across separate L3 subnets/VLANs via unicast mDNS, local Bonjour proxy, and dynamic tunnel TCP forwarding. |
 
 ## Setup & Build
 
-### 1. Gateway (`gateway/`)
+### 1. Gateway (`blood/gateway/`) & MCP (`blood/t3-phone-mcp/`)
 ```sh
-cd gateway
-cargo test
-cargo build --release                                  # macOS / Linux
-cargo build --release --target x86_64-pc-windows-gnu   # Windows x86_64
+cd blood/gateway
+blood test
+blood build --release -o t3-bridge-gateway
+
+cd ../t3-phone-mcp
+blood test
+blood build --release -o t3-phone-mcp
 
 t3-bridge-gateway \
   --public-addr 127.0.0.1:8443 \
@@ -50,11 +54,12 @@ t3-bridge-gateway \
 t3-bridge-gateway install-service
 ```
 
-### 2. Core Static Library (`core/`)
+### 2. Core Static Library (`blood/core/`)
 ```sh
-cd core
-cargo test --lib
-IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build --release --lib --target aarch64-apple-ios
+cd blood/core
+blood test
+cd ../../ios
+./scripts/link_core.sh
 ```
 
 ### 3. iOS App (`ios/`) — Local Xcode OR SideStore OTA

@@ -229,6 +229,8 @@ priv fn find_crlf_from(v: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+priv const MAX_HTTP_BODY_BYTES: u64 = 16_777_216u64
+
 priv fn parse_hex_u64(s: str) -> Option<u64> {
     let trimmed = s.trim()
     if trimmed.is_empty() {
@@ -249,6 +251,9 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
         } else if b >= 97u8 && b <= 102u8 {
             (b - 87u8).to_u64()
         } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 {
             return .None
         }
         acc = acc * 16u64 + d
@@ -272,35 +277,51 @@ priv fn parse_status_code(status_line: str) -> u16 {
     }
 }
 
-priv fn try_decode_chunked(buf: [u8]) -> Option<(std.bytes.Bytes, u64)> {
-    let out = std.bytes.Bytes.with_capacity(buf.len)
+pub enum ChunkDecodeResult {
+    NeedMore
+    Done { body: std.bytes.Bytes, consumed: u64 }
+    Bad
+}
+
+pub fn try_decode_chunked(buf: [u8]) -> ChunkDecodeResult {
+    let out = std.bytes.Bytes.with_capacity(if buf.len > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { buf.len })
     let pos: u64 = 0u64
     while true {
         let .Some(line_end) = find_crlf_from(buf, pos) else {
-            return .None
+            return .NeedMore
         }
         let sz_bytes = std.bytes.Bytes.with_capacity(line_end - pos)
         if line_end > pos {
             sz_bytes.push_bytes(buf[pos..line_end])
         }
-        let sz_str = try { sz_bytes.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        let sz_str = try { sz_bytes.to_str()? } catch { std.Malformed { .. } => { return .Bad } }
         let .Some(chunk_len) = parse_hex_u64(sz_str) else {
-            return .None
+            return .Bad
         }
         let data_start = line_end + 2u64
         if chunk_len == 0u64 {
             if data_start + 2u64 > buf.len {
-                return .None
+                return .NeedMore
             }
-            return .Some((out, data_start + 2u64))
+            if buf[data_start] == 13u8 && buf[data_start + 1u64] == 10u8 {
+                return .Done { body: out, consumed: data_start + 2u64 }
+            }
+            return .Bad
         }
-        if data_start + chunk_len + 2u64 > buf.len {
-            return .None
+        if chunk_len > MAX_HTTP_BODY_BYTES || chunk_len > MAX_HTTP_BODY_BYTES - out.len() {
+            return .Bad
         }
-        out.push_bytes(buf[data_start..(data_start + chunk_len)])
-        pos = data_start + chunk_len + 2u64
+        if chunk_len > buf.len || data_start + 2u64 > buf.len - chunk_len {
+            return .NeedMore
+        }
+        let term = data_start + chunk_len
+        if buf[term] != 13u8 || buf[term + 1u64] != 10u8 {
+            return .Bad
+        }
+        out.push_bytes(buf[data_start..term])
+        pos = term + 2u64
     }
-    .None
+    .Bad
 }
 
 priv fn do_request_once(
@@ -454,19 +475,30 @@ priv fn do_request_once(
 
     if chunked {
         while true {
-            if try_decode_chunked(rx.view_of()) is .Some((decoded, _used)) {
-                if !keep_alive {
-                    c.close()
+            match try_decode_chunked(rx.view_of()) {
+                .Done { body: decoded, consumed: _used } => {
+                    if !keep_alive {
+                        c.close()
+                    }
+                    return .Some(HttpResponse {
+                        status: status,
+                        content_type: content_type,
+                        frame_ts_ms: frame_ts_ms,
+                        frame_w: frame_w,
+                        frame_h: frame_h,
+                        keep_alive: keep_alive,
+                        body: decoded,
+                    })
                 }
-                return .Some(HttpResponse {
-                    status: status,
-                    content_type: content_type,
-                    frame_ts_ms: frame_ts_ms,
-                    frame_w: frame_w,
-                    frame_h: frame_h,
-                    keep_alive: keep_alive,
-                    body: decoded,
-                })
+                .Bad => {
+                    c.close()
+                    return .None
+                }
+                .NeedMore => ()
+            }
+            if rx.len() > MAX_HTTP_BODY_BYTES {
+                c.close()
+                return .None
             }
             let got = recv_chunk_with_timeout(c.raw_fd, mut rx, deadline_ns)
             if got <= 0i64 {

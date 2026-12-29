@@ -1,0 +1,473 @@
+namespace t3_bridge_gateway.state
+
+pub const SYSLOG_RING_CAP: u64 = 2000u64
+pub const RTT_UNKNOWN: u64 = std.u64.MAX
+pub const WS_PING_INTERVAL_NS: u64 = 10_000_000_000u64
+pub const WS_DEAD_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const SSE_KEEPALIVE_NS: u64 = 15_000_000_000u64
+
+pub struct GatewayConfig {
+    pub public_addr: str,
+    pub wda_addr: str,
+    pub ctl_addr: str,
+    pub public_url: str,
+    pub gateway_wss_url: str,
+    pub rp_id: str,
+    pub origin: str,
+    pub wda_timeout_ns: u64,
+    pub wda_hold_ns: u64,
+    pub jwt_ttl_sec: u64,
+    pub dev_pin_enabled: bool,
+}
+
+pub struct FrameSnapshot {
+    pub seq: u64,
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+    pub ts_ms: u64,
+    pub received_at_ns: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub struct BridgeMeta {
+    pub session_id: u64,
+    pub device: str,
+    pub ios: str,
+    pub transport: str,
+    pub wda_ready: bool,
+    pub wda_authorized: bool,
+    pub paused: bool,
+    pub locked: bool,
+    pub connected_at_ns: Option<u64>,
+}
+
+pub fn BridgeMeta.empty() -> BridgeMeta {
+    BridgeMeta {
+        session_id: 0u64,
+        device: "",
+        ios: "",
+        transport: "",
+        wda_ready: false,
+        wda_authorized: false,
+        paused: false,
+        locked: false,
+        connected_at_ns: .None,
+    }
+}
+
+pub struct BridgeDiagnostics {
+    pub last_auth_error: Option<str>,
+    pub last_disconnect_reason: Option<str>,
+    pub last_disconnect_at_ns: Option<u64>,
+}
+
+pub fn BridgeDiagnostics.empty() -> BridgeDiagnostics {
+    BridgeDiagnostics {
+        last_auth_error: .None,
+        last_disconnect_reason: .None,
+        last_disconnect_at_ns: .None,
+    }
+}
+
+pub struct AgentActivityState {
+    pub state: str,
+    pub summary: str,
+    pub action: str,
+    pub target_app: str,
+    pub updated_at_ms: u64,
+    pub seq: u64,
+    pub decay_gen: u64,
+    pub decay_at_ns: Option<u64>,
+}
+
+pub fn AgentActivityState.idle() -> AgentActivityState {
+    AgentActivityState {
+        state: "idle",
+        summary: "",
+        action: "",
+        target_app: "",
+        updated_at_ms: 0u64,
+        seq: 0u64,
+        decay_gen: 0u64,
+        decay_at_ns: .None,
+    }
+}
+
+pub fn AgentActivityState.to_command(a: AgentActivityState) -> t3_bridge_gateway.protocol.GatewayToPhone {
+    .AgentState {
+        state: a.state.clone(),
+        summary: a.summary.clone(),
+        action: a.action.clone(),
+        target_app: a.target_app.clone(),
+        ts: a.updated_at_ms,
+    }
+}
+
+pub fn AgentActivityState.to_json(a: AgentActivityState) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, a.state)
+    out.push_str(",\"summary\":")
+    std.json.push_str(mut out, a.summary)
+    out.push_str(",\"action\":")
+    std.json.push_str(mut out, a.action)
+    out.push_str(",\"targetApp\":")
+    std.json.push_str(mut out, a.target_app)
+    out.push_str(",\"updatedAtMs\":")
+    out.push_u64(a.updated_at_ms)
+    out.push_str(",\"seq\":")
+    out.push_u64(a.seq)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub struct PendingWdaReq {
+    pub client_conn_id: u64,
+    pub keep_alive: bool,
+    pub method: str,
+    pub path: str,
+    pub path_only: str,
+    pub headers: Vec<t3_bridge_gateway.protocol.HeaderPair>,
+    pub body_b64: str,
+    pub handoff_deadline_ns: u64,
+    pub req_deadline_ns: u64,
+    pub retries_left: u64,
+    pub counted: bool,
+    pub action_inferred: bool,
+    pub action_seq: Option<u64>,
+    pub skip_session_id: Option<u64>,
+    pub dispatched_session_id: u64,
+}
+
+pub struct PendingHealReq {
+    pub client_conn_id: u64,
+    pub keep_alive: bool,
+    pub session_id: u64,
+    pub interactive: bool,
+    pub deadline_ns: u64,
+}
+
+pub struct GatewayState {
+    pub config: GatewayConfig,
+    pub auth: t3_bridge_gateway.auth.AuthState,
+    pub started_at_ns: u64,
+
+    pub next_session_id: u64,
+    pub next_req_id: u64,
+    pub next_frame_seq: u64,
+
+    pub frames_received: u64,
+    pub bytes_received: u64,
+    pub syslog_total: u64,
+    pub http_proxied: u64,
+    pub rtt_ms: u64,
+    pub ws_connects: u64,
+    pub ws_disconnects: u64,
+    pub ws_replacements: u64,
+    pub auth_rejects: u64,
+    pub auth_expired_rejects: u64,
+
+    pub active_bridge_conn: Option<u64>,
+    pub active_session_id: u64,
+    pub bridge_agent_pending: bool,
+
+    pub meta: BridgeMeta,
+    pub diagnostics: BridgeDiagnostics,
+    pub agent: AgentActivityState,
+
+    pub latest_frame: Option<FrameSnapshot>,
+    pub syslog: Vec<str>,
+    pub syslog_head: u64,
+
+    pub in_flight_wda: Map<str, PendingWdaReq>,
+    pub waiting_wda: Vec<PendingWdaReq>,
+    pub in_flight_heal: Map<str, PendingHealReq>,
+}
+
+pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway.auth.AuthState, now_ns: u64) -> GatewayState {
+    GatewayState {
+        config: config,
+        auth: auth,
+        started_at_ns: now_ns,
+        next_session_id: 1u64,
+        next_req_id: 1u64,
+        next_frame_seq: 1u64,
+        frames_received: 0u64,
+        bytes_received: 0u64,
+        syslog_total: 0u64,
+        http_proxied: 0u64,
+        rtt_ms: RTT_UNKNOWN,
+        ws_connects: 0u64,
+        ws_disconnects: 0u64,
+        ws_replacements: 0u64,
+        auth_rejects: 0u64,
+        auth_expired_rejects: 0u64,
+        active_bridge_conn: .None,
+        active_session_id: 0u64,
+        bridge_agent_pending: false,
+        meta: BridgeMeta.empty(),
+        diagnostics: BridgeDiagnostics.empty(),
+        agent: AgentActivityState.idle(),
+        latest_frame: .None,
+        syslog: Vec.with_capacity(SYSLOG_RING_CAP),
+        syslog_head: 0u64,
+        in_flight_wda: Map.new(),
+        waiting_wda: Vec.new(),
+        in_flight_heal: Map.new(),
+    }
+}
+
+pub fn GatewayState.alloc_req_id(mut st: GatewayState) -> str {
+    let id = st.next_req_id
+    st.next_req_id = id + 1u64
+    "${id}"
+}
+
+pub fn GatewayState.get_rtt_ms(st: GatewayState) -> Option<u64> {
+    if st.rtt_ms == RTT_UNKNOWN { .None } else { .Some(st.rtt_ms) }
+}
+
+pub fn GatewayState.record_auth_reject(mut st: GatewayState, reason: str) {
+    st.auth_rejects = st.auth_rejects + 1u64
+    if reason == "jwt expired" {
+        st.auth_expired_rejects = st.auth_expired_rejects + 1u64
+    }
+    st.diagnostics.last_auth_error = .Some(reason.clone())
+}
+
+pub fn GatewayState.is_held(st: GatewayState) -> bool {
+    st.meta.paused || st.meta.locked
+}
+
+pub fn GatewayState.set_hello(
+    mut st: GatewayState,
+    session_id: u64,
+    device: str,
+    ios: str,
+    wda_ready: bool,
+    wda_authorized: bool,
+    transport: str,
+    paused: bool,
+    locked: bool,
+) {
+    if st.meta.session_id == session_id {
+        st.meta.device = device.clone()
+        st.meta.ios = ios.clone()
+        st.meta.wda_ready = wda_ready
+        st.meta.wda_authorized = wda_authorized
+        st.meta.transport = transport.clone()
+        st.meta.paused = paused
+        st.meta.locked = locked
+        if paused || locked {
+            st.latest_frame = .None
+        }
+    }
+}
+
+pub fn GatewayState.mark_wda_healed(mut st: GatewayState, session_id: u64) {
+    if st.meta.session_id == session_id {
+        st.meta.wda_ready = true
+        st.meta.wda_authorized = true
+        st.meta.transport = "inproc_wda"
+    }
+    st.diagnostics.last_auth_error = .None
+}
+
+pub fn GatewayState.update_agent_state(
+    mut st: GatewayState,
+    state: str,
+    summary: str,
+    action: str,
+    target_app: str,
+    auto_decay_secs: Option<u64>,
+    now_ns: u64,
+) -> AgentActivityState needs { std.sys.Clock } {
+    let prev_seq = st.agent.seq
+    let prev_gen = st.agent.decay_gen
+    let prev_ms = st.agent.updated_at_ms
+    let wall = t3_bridge_gateway.auth.unix_ms()
+    let next_ms = if wall > prev_ms { wall } else { prev_ms + 1u64 }
+    let decay_at: Option<u64> = match auto_decay_secs {
+        .Some(secs) => .Some(now_ns + secs * 1_000_000_000u64),
+        .None => .None,
+    }
+    st.agent = AgentActivityState {
+        state: state.clone(),
+        summary: summary.clone(),
+        action: action.clone(),
+        target_app: target_app.clone(),
+        updated_at_ms: next_ms,
+        seq: prev_seq + 1u64,
+        decay_gen: prev_gen + 1u64,
+        decay_at_ns: decay_at,
+    }
+    st.agent.clone()
+}
+
+pub fn GatewayState.push_frame(
+    mut st: GatewayState,
+    kind: u8,
+    width: u32,
+    height: u32,
+    move payload: Vec<u8>,
+    now_ns: u64,
+) -> FrameSnapshot needs { std.sys.Clock } {
+    let seq = st.next_frame_seq
+    st.next_frame_seq = seq + 1u64
+    let len = payload.len()
+    st.frames_received = st.frames_received + 1u64
+    st.bytes_received = st.bytes_received + len
+    let snap = FrameSnapshot {
+        seq: seq,
+        kind: kind,
+        width: width,
+        height: height,
+        ts_ms: t3_bridge_gateway.auth.unix_ms(),
+        received_at_ns: now_ns,
+        bytes: payload,
+    }
+    st.latest_frame = .Some(snap.clone())
+    snap
+}
+
+pub fn GatewayState.push_syslog(mut st: GatewayState, lines: Vec<str>) {
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if st.syslog.len() < SYSLOG_RING_CAP {
+            st.syslog.push(lines[i].clone())
+        } else {
+            st.syslog[st.syslog_head] = lines[i].clone()
+            st.syslog_head = (st.syslog_head + 1u64) % SYSLOG_RING_CAP
+        }
+        st.syslog_total = st.syslog_total + 1u64
+        i = i + 1u64
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn GatewayState.status_json(st: GatewayState, now_ns: u64) -> str {
+    let connected = st.active_bridge_conn.is_some()
+    let bridge_uptime_sec: u64 = match st.meta.connected_at_ns {
+        .Some(t) => if now_ns >= t { (now_ns - t) / 1_000_000_000u64 } else { 0u64 },
+        .None => 0u64,
+    }
+    let uptime_sec: u64 = if now_ns >= st.started_at_ns {
+        (now_ns - st.started_at_ns) / 1_000_000_000u64
+    } else {
+        0u64
+    }
+    let frame_w: u64 = match st.latest_frame {
+        .Some(f) => f.width.to_u64(),
+        .None => 0u64,
+    }
+    let frame_h: u64 = match st.latest_frame {
+        .Some(f) => f.height.to_u64(),
+        .None => 0u64,
+    }
+    let frame_seq: u64 = match st.latest_frame {
+        .Some(f) => f.seq,
+        .None => 0u64,
+    }
+    let last_frame_age_ms: Option<u64> = match st.latest_frame {
+        .Some(f) => .Some(if now_ns >= f.received_at_ns { (now_ns - f.received_at_ns) / 1_000_000u64 } else { 0u64 }),
+        .None => .None,
+    }
+    let last_disc_age_ms: Option<u64> = match st.diagnostics.last_disconnect_at_ns {
+        .Some(t) => .Some(if now_ns >= t { (now_ns - t) / 1_000_000u64 } else { 0u64 }),
+        .None => .None,
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"agentAction\":")
+    std.json.push_str(mut out, st.agent.action)
+    out.push_str(",\"agentSeq\":")
+    out.push_u64(st.agent.seq)
+    out.push_str(",\"agentState\":")
+    std.json.push_str(mut out, st.agent.state)
+    out.push_str(",\"agentSummary\":")
+    std.json.push_str(mut out, st.agent.summary)
+    out.push_str(",\"agentTargetApp\":")
+    std.json.push_str(mut out, st.agent.target_app)
+    out.push_str(",\"agentUpdatedAtMs\":")
+    out.push_u64(st.agent.updated_at_ms)
+    out.push_str(",\"authExpiredRejects\":")
+    out.push_u64(st.auth_expired_rejects)
+    out.push_str(",\"authRejects\":")
+    out.push_u64(st.auth_rejects)
+    out.push_str(",\"bridgeConnected\":")
+    push_bool(mut out, connected)
+    out.push_str(",\"bridgeUptimeSec\":")
+    out.push_u64(bridge_uptime_sec)
+    out.push_str(",\"bytesReceived\":")
+    out.push_u64(st.bytes_received)
+    out.push_str(",\"devPinEnabled\":")
+    push_bool(mut out, st.config.dev_pin_enabled)
+    out.push_str(",\"device\":")
+    std.json.push_str(mut out, st.meta.device)
+    out.push_str(",\"frameHeight\":")
+    out.push_u64(frame_h)
+    out.push_str(",\"frameSeq\":")
+    out.push_u64(frame_seq)
+    out.push_str(",\"frameWidth\":")
+    out.push_u64(frame_w)
+    out.push_str(",\"framesReceived\":")
+    out.push_u64(st.frames_received)
+    out.push_str(",\"httpProxied\":")
+    out.push_u64(st.http_proxied)
+    out.push_str(",\"ios\":")
+    std.json.push_str(mut out, st.meta.ios)
+    out.push_str(",\"lastAuthError\":")
+    push_opt_str(mut out, st.diagnostics.last_auth_error)
+    out.push_str(",\"lastDisconnectAgeMs\":")
+    push_opt_u64(mut out, last_disc_age_ms)
+    out.push_str(",\"lastDisconnectReason\":")
+    push_opt_str(mut out, st.diagnostics.last_disconnect_reason)
+    out.push_str(",\"lastFrameAgeMs\":")
+    push_opt_u64(mut out, last_frame_age_ms)
+    out.push_str(",\"locked\":")
+    push_bool(mut out, st.meta.locked)
+    out.push_str(",\"passkeysRegistered\":")
+    out.push_u64(st.auth.passkey_count())
+    out.push_str(",\"paused\":")
+    push_bool(mut out, st.meta.paused)
+    out.push_str(",\"rttMs\":")
+    push_opt_u64(mut out, st.get_rtt_ms())
+    out.push_str(",\"syslogBuffered\":")
+    out.push_u64(st.syslog.len())
+    out.push_str(",\"syslogLines\":")
+    out.push_u64(st.syslog_total)
+    out.push_str(",\"transport\":")
+    std.json.push_str(mut out, st.meta.transport)
+    out.push_str(",\"uptimeSec\":")
+    out.push_u64(uptime_sec)
+    out.push_str(",\"wdaAuthorized\":")
+    push_bool(mut out, st.meta.wda_authorized)
+    out.push_str(",\"wdaReady\":")
+    push_bool(mut out, st.meta.wda_ready)
+    out.push_str(",\"wsConnects\":")
+    out.push_u64(st.ws_connects)
+    out.push_str(",\"wsDisconnects\":")
+    out.push_u64(st.ws_disconnects)
+    out.push_str(",\"wsReplacements\":")
+    out.push_u64(st.ws_replacements)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

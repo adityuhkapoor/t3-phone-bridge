@@ -1,0 +1,325 @@
+namespace t3_bridge_gateway.protocol
+
+pub const FRAME_MAGIC: u8 = 84u8 // 'T'
+pub const FRAME_VERSION: u8 = 1u8
+pub const FRAME_HEADER_LEN: u64 = 16u64
+
+pub const FRAME_KIND_JPEG: u8 = 1u8
+pub const FRAME_KIND_H264: u8 = 2u8
+
+@derive(std.Eq, Copy)
+pub struct BinaryFrameHeader {
+    pub version: u8,
+    pub kind: u8,
+    pub flags: u8,
+    pub width: u32,
+    pub height: u32,
+    pub reserved: u32,
+}
+
+pub struct DecodedFrame {
+    pub header: BinaryFrameHeader,
+    pub payload: Vec<u8>,
+}
+
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRespData {
+    pub status: u16,
+    pub headers: Vec<HeaderPair>,
+    pub body_b64: str,
+}
+
+pub enum PhoneToGateway {
+    Hello {
+        device: str,
+        ios: str,
+        wda_ready: bool,
+        wda_authorized: Option<bool>,
+        transport: str,
+        paused: bool,
+        locked: bool,
+    }
+    HttpResp {
+        id: str,
+        status: u16,
+        headers: Vec<HeaderPair>,
+        body_b64: str,
+    }
+    Syslog {
+        lines: Vec<str>,
+    }
+    Ping {
+        ts: u64,
+    }
+    Pong {
+        ts: u64,
+    }
+}
+
+pub enum GatewayToPhone {
+    AgentState {
+        state: str,
+        summary: str,
+        action: str,
+        target_app: str,
+        ts: u64,
+    }
+    HttpReq {
+        id: str,
+        method: str,
+        path: str,
+        headers: Vec<HeaderPair>,
+        body_b64: str,
+    }
+    Stop
+    Ping {
+        ts: u64,
+    }
+    Pong {
+        ts: u64,
+    }
+}
+
+pub fn BinaryFrameHeader.encode(h: BinaryFrameHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN)
+    out.push_byte(FRAME_MAGIC)
+    out.push_byte(h.version)
+    out.push_byte(h.kind)
+    out.push_byte(h.flags)
+    out.push_u32_le(h.width)
+    out.push_u32_le(h.height)
+    out.push_u32_le(h.reserved)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn decode_binary_frame(data: [u8]) -> Result<DecodedFrame, str> {
+    if data.len < FRAME_HEADER_LEN {
+        return .Err("binary frame shorter than 16-byte header")
+    }
+    if data[0u64] != FRAME_MAGIC {
+        return .Err("invalid binary frame magic")
+    }
+    let version = data[1u64]
+    if version != FRAME_VERSION {
+        return .Err("unsupported binary frame version")
+    }
+    let kind = data[2u64]
+    if kind != FRAME_KIND_JPEG && kind != FRAME_KIND_H264 {
+        return .Err("unknown binary frame kind")
+    }
+    let flags = data[3u64]
+    let width = read_u32_le(data, 4u64)
+    let height = read_u32_le(data, 8u64)
+    let reserved = read_u32_le(data, 12u64)
+    let payload_len = data.len - FRAME_HEADER_LEN
+    let payload_buf = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0u64 {
+        payload_buf.push_bytes(data[FRAME_HEADER_LEN..data.len])
+    }
+    .Ok(DecodedFrame {
+        header: BinaryFrameHeader {
+            version: version,
+            kind: kind,
+            flags: flags,
+            width: width,
+            height: height,
+            reserved: reserved,
+        },
+        payload: std.bytes.Bytes.into_vec(move payload_buf),
+    })
+}
+
+pub fn encode_binary_frame(kind: u8, width: u32, height: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + payload.len)
+    out.push_byte(FRAME_MAGIC)
+    out.push_byte(FRAME_VERSION)
+    out.push_byte(kind)
+    out.push_byte(0u8)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    out.push_u32_le(0u32)
+    if payload.len > 0u64 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_gateway_msg(msg: GatewayToPhone) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    match msg {
+        .AgentState { state, summary, action, target_app, ts } => {
+            out.push_str("{\"type\":\"agent_state\",\"state\":")
+            std.json.push_str(mut out, state)
+            out.push_str(",\"summary\":")
+            std.json.push_str(mut out, summary)
+            out.push_str(",\"action\":")
+            std.json.push_str(mut out, action)
+            out.push_str(",\"targetApp\":")
+            std.json.push_str(mut out, target_app)
+            out.push_str(",\"ts\":")
+            out.push_u64(ts)
+            out.push_str("}")
+        }
+        .HttpReq { id, method, path, headers, body_b64 } => {
+            out.push_str("{\"type\":\"http_req\",\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_str(",\"method\":")
+            std.json.push_str(mut out, method)
+            out.push_str(",\"path\":")
+            std.json.push_str(mut out, path)
+            out.push_str(",\"headers\":[")
+            let i: u64 = 0u64
+            while i < headers.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let h = headers[i]
+                out.push_byte(91u8)
+                std.json.push_str(mut out, h.name)
+                out.push_byte(44u8)
+                std.json.push_str(mut out, h.value)
+                out.push_byte(93u8)
+                i = i + 1u64
+            }
+            out.push_str("],\"body_b64\":")
+            std.json.push_str(mut out, body_b64)
+            out.push_str("}")
+        }
+        .Stop => {
+            out.push_str("{\"type\":\"stop\"}")
+        }
+        .Ping { ts } => {
+            out.push_str("{\"type\":\"ping\",\"ts\":")
+            out.push_u64(ts)
+            out.push_str("}")
+        }
+        .Pong { ts } => {
+            out.push_str("{\"type\":\"pong\",\"ts\":")
+            out.push_u64(ts)
+            out.push_str("}")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn node_bool(n: std.json.DocNode, key: str, def: bool) -> bool {
+    match n.get(key) {
+        .Some(v) => v.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+priv fn node_opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    match n.get(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_bool() },
+        .None => .None,
+    }
+}
+
+priv fn node_u64(n: std.json.DocNode, key: str, def: u64) -> u64 {
+    match n.get(key) {
+        .Some(v) => v.as_u64() ?? def,
+        .None => def,
+    }
+}
+
+pub fn decode_phone_msg(text: str) -> Option<PhoneToGateway> {
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let kind = node_str(root, "type")
+    if kind == "hello" {
+        return .Some(.Hello {
+            device: node_str(root, "device"),
+            ios: node_str(root, "ios"),
+            wda_ready: node_bool(root, "wdaReady", false),
+            wda_authorized: node_opt_bool(root, "wdaAuthorized"),
+            transport: node_str(root, "transport"),
+            paused: node_bool(root, "paused", false),
+            locked: node_bool(root, "locked", false),
+        })
+    }
+    if kind == "http_resp" {
+        let .Some(id_node) = root.get("id") else { return .None }
+        let .Some(id_str) = id_node.as_str() else { return .None }
+        let .Some(st_node) = root.get("status") else { return .None }
+        let .Some(st_u64) = st_node.as_u64() else { return .None }
+        if st_u64 > 65535u64 {
+            return .None
+        }
+        let headers: Vec<HeaderPair> = Vec.new()
+        if root.get("headers") is .Some(hnode) {
+            if hnode.is_array() {
+                let it = hnode.elems()
+                while true {
+                    let .Some(pair) = it.next(hnode) else { break }
+                    if pair.is_array() {
+                        if pair.at(0u64) is .Some(k) {
+                            if pair.at(1u64) is .Some(v) {
+                                if k.as_str() is .Some(ks) {
+                                    if v.as_str() is .Some(vs) {
+                                        headers.push(HeaderPair { name: ks, value: vs })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(.HttpResp {
+            id: id_str,
+            status: st_u64.to_u16(),
+            headers: headers,
+            body_b64: node_str(root, "body_b64"),
+        })
+    }
+    if kind == "syslog" {
+        let lines: Vec<str> = Vec.new()
+        if root.get("lines") is .Some(lnode) {
+            if lnode.is_array() {
+                let it = lnode.elems()
+                while true {
+                    let .Some(el) = it.next(lnode) else { break }
+                    if el.as_str() is .Some(s) {
+                        lines.push(s)
+                    }
+                }
+            }
+        }
+        return .Some(.Syslog { lines: lines })
+    }
+    if kind == "ping" {
+        return .Some(.Ping { ts: node_u64(root, "ts", 0u64) })
+    }
+    if kind == "pong" {
+        return .Some(.Pong { ts: node_u64(root, "ts", 0u64) })
+    }
+    .None
+}

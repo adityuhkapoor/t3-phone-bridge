@@ -20,21 +20,25 @@ struct T3BridgeLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading, priority: 1) {
                     PhaseBadge(state: state, diameter: 48)
+                        .frame(maxHeight: .infinity)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.center) {
                     PhaseText(state: state)
+                        .frame(maxHeight: .infinity)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    SessionMeter(state: state)
+                    SessionControls(phase: state.phase)
+                        .frame(maxHeight: .infinity)
                         .padding(.trailing, 4)
                 }
             } compactLeading: {
                 PhaseGlyph(phase: state.phase, action: state.action, size: 15)
                     .padding(.leading, 2)
-                    .accessibilityHidden(true)
             } compactTrailing: {
-                CompactLabel(phase: state.phase)
+                CountdownRing(state: state)
+                    .frame(width: 17, height: 17)
+                    .padding(.trailing, 2)
             } minimal: {
                 PhaseGlyph(phase: state.phase, action: state.action, size: 14)
             }
@@ -44,9 +48,9 @@ struct T3BridgeLiveActivityWidget: Widget {
 }
 
 private extension T3BridgeActivityAttributes.ContentState {
-    /// A stale activity means the app stopped reporting; claiming "Cooking" would be a lie.
+    /// A stale activity means the app is gone, and its session with it. Claiming "Live" would be a lie.
     func trusted(isStale: Bool) -> Self {
         guard isStale else { return self }
-        return Self(phase: .paused, summary: "", action: "", wdaReady: false, rttMs: nil, sessionEndsAt: nil)
+        return Self(phase: .offline, summary: "", action: "", wdaReady: false, countdown: nil)
     }
 }

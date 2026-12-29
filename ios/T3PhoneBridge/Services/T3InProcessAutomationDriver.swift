@@ -6,7 +6,15 @@ import UIKit
 final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     static let interactiveAuthTimeout: TimeInterval = 65.0
 
+    /// Every synthesized event and every look at the screen passes through here last, so a pause also
+    /// stops a multi-step request that was already running when the person took over.
+    private let gate: AgentGate
+
     private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
+
+    init(gate: AgentGate) {
+        self.gate = gate
+    }
 
     var isReady: Bool {
         T3InProcessAutomation.isSessionOpen()
@@ -134,8 +142,21 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         return (Double(size.width), Double(size.height))
     }
 
+    /// Checks again once the capture is done: one that straddles the moment of a pause may already
+    /// show what the person paused to keep private.
+    private func observe<T>(_ read: () async throws -> T) async throws -> T {
+        try gate.check()
+        let result = try await read()
+        try gate.check()
+        return result
+    }
+
     func screenshotBase64PNG() async throws -> String {
-        let data: Data = try await withCheckedThrowingContinuation { continuation in
+        try await observe { try await capturePNG() }.base64EncodedString()
+    }
+
+    private func capturePNG() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.captureScreenshotPNG(.null) { data, error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -146,10 +167,13 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                 }
             }
         }
-        return data.base64EncodedString()
     }
 
     func screenshotJPEG(maxDim: Int, quality: Double) async throws -> Data {
+        try await observe { try await captureJPEG(maxDim: maxDim, quality: quality) }
+    }
+
+    private func captureJPEG(maxDim: Int, quality: Double) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.captureScreenshotJPEG(withMaxDim: maxDim, quality: CGFloat(quality)) { data, error in
                 if let error {
@@ -164,6 +188,12 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any] {
+        try await observe {
+            try await readElements(maxDepth: maxDepth, maxChildren: maxChildren, maxNodes: maxNodes, timeout: timeout)
+        }
+    }
+
+    private func readElements(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.fetchElements(
                 withTimeout: timeout,
@@ -188,6 +218,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func tap(x: Double, y: Double, duration: Double) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.synthesizeTap(at: CGPoint(x: x, y: y), duration: duration) { error in
                 if let error {
@@ -200,6 +231,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.synthesizeSwipe(
                 from: CGPoint(x: fromX, y: fromY),
@@ -274,6 +306,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func pressButton(name: String) async throws {
+        try gate.check()
         let lower = name.lowercased()
         let page: UInt = 0x0C
         let usage: UInt
@@ -297,7 +330,18 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
+    /// testmanagerd cannot be interrupted mid-string, so long text goes out in one-second pieces.
     func typeText(_ text: String, frequency: Int) async throws {
+        var rest = Substring(text)
+        repeat {
+            try gate.check()
+            let piece = rest.prefix(max(20, frequency))
+            rest = rest.dropFirst(piece.count)
+            try await sendText(String(piece), frequency: frequency)
+        } while !rest.isEmpty
+    }
+
+    private func sendText(_ text: String, frequency: Int) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.sendText(text, maximumFrequency: UInt(max(1, frequency))) { error in
                 if let error {
@@ -310,6 +354,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func launchApp(bundleID: String) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.launchApp(withBundleID: bundleID) { error in
                 if let error {
@@ -322,6 +367,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func activateApp(bundleID: String) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.activateApp(withBundleID: bundleID) { error in
                 if let error {
@@ -334,6 +380,10 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func pageSourceXML() async throws -> String {
+        try await observe { try await readPageSource() }
+    }
+
+    private func readPageSource() async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.fetchPageSourceXML { xml, error in
                 if let error {

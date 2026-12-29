@@ -1,0 +1,274 @@
+namespace t3_bridge_gateway
+
+struct CliArgs {
+    subcommand: Option<str>,
+    public_addr: str,
+    wda_addr: str,
+    ctl_addr: str,
+    public_url: str,
+    rp_id: Option<str>,
+    data_dir: str,
+    dev_pin: Option<str>,
+    enroll_token: Option<str>,
+    jwt_ttl_sec: u64,
+    wda_timeout_sec: u64,
+    wda_hold_sec: u64,
+    show_help: bool,
+    bad_arg: Option<str>,
+}
+
+priv fn env_or(key: str, default: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(key) ?? default
+}
+
+priv fn env_non_empty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn parse_u64_or(s: str, def: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => def
+        std.Overflow { .. } => def
+    }
+}
+
+priv fn parse_args() -> CliArgs needs { std.sys.Env } {
+    let raw = std.os.args()
+    let subcommand: Option<str> = .None
+    let start_idx: u64 = 0u64
+    if !raw.is_empty() {
+        if raw[0u64] == "install-service" || raw[0u64] == "uninstall-service" {
+            subcommand = .Some(raw[0u64].clone())
+            start_idx = 1u64
+        }
+    }
+
+    let args = CliArgs {
+        subcommand: subcommand,
+        public_addr: env_or("T3_BRIDGE_PUBLIC_ADDR", "127.0.0.1:8443"),
+        wda_addr: env_or("T3_BRIDGE_WDA_ADDR", "127.0.0.1:8100"),
+        ctl_addr: env_or("T3_BRIDGE_CTL_ADDR", "127.0.0.1:8101"),
+        public_url: env_or("T3_BRIDGE_PUBLIC_URL", "http://127.0.0.1:8443"),
+        rp_id: env_non_empty("T3_BRIDGE_RP_ID"),
+        data_dir: env_or("T3_BRIDGE_DATA_DIR", "./data"),
+        dev_pin: env_non_empty("T3_BRIDGE_DEV_PIN"),
+        enroll_token: env_non_empty("T3_BRIDGE_ENROLL_TOKEN"),
+        jwt_ttl_sec: parse_u64_or(env_or("T3_BRIDGE_JWT_TTL_SEC", "1800"), 1800u64),
+        wda_timeout_sec: parse_u64_or(env_or("T3_BRIDGE_WDA_TIMEOUT_SEC", "30"), 30u64),
+        wda_hold_sec: parse_u64_or(env_or("T3_BRIDGE_WDA_HOLD_SEC", "6"), 6u64),
+        show_help: false,
+        bad_arg: .None,
+    }
+
+    let i = start_idx
+    while i < raw.len() {
+        let flag = raw[i]
+        if flag == "--public-addr" || flag == "--public-bind" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.public_addr = raw[i].clone()
+            }
+        } else if flag == "--wda-addr" || flag == "--wda-bind" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.wda_addr = raw[i].clone()
+            }
+        } else if flag == "--ctl-addr" || flag == "--ctl-bind" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.ctl_addr = raw[i].clone()
+            }
+        } else if flag == "--public-url" || flag == "--public-origin" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.public_url = raw[i].clone()
+            }
+        } else if flag == "--rp-id" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                let v = raw[i]
+                args.rp_id = if v.is_empty() { .None } else { .Some(v.clone()) }
+            }
+        } else if flag == "--data-dir" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.data_dir = raw[i].clone()
+            }
+        } else if flag == "--dev-pin" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                let v = raw[i]
+                args.dev_pin = if v.is_empty() { .None } else { .Some(v.clone()) }
+            }
+        } else if flag == "--enroll-token" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                let v = raw[i]
+                args.enroll_token = if v.is_empty() { .None } else { .Some(v.clone()) }
+            }
+        } else if flag == "--jwt-ttl-sec" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.jwt_ttl_sec = parse_u64_or(raw[i], args.jwt_ttl_sec)
+            }
+        } else if flag == "--wda-timeout-sec" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.wda_timeout_sec = parse_u64_or(raw[i], args.wda_timeout_sec)
+            }
+        } else if flag == "--wda-hold-sec" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                args.wda_hold_sec = parse_u64_or(raw[i], args.wda_hold_sec)
+            }
+        } else if flag == "--help" || flag == "-h" {
+            args.show_help = true
+            return args
+        } else {
+            args.bad_arg = .Some(flag.clone())
+            return args
+        }
+        i = i + 1u64
+    }
+    args
+}
+
+pub fn derive_origin_and_rp(public_url: str) -> (str, str, str) {
+    let end = public_url.len()
+    while end > 0u64 && public_url.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let trimmed = public_url[0u64..end]
+    let scheme = if trimmed.starts_with("https://") {
+        "https"
+    } else if trimmed.starts_with("http://") {
+        "http"
+    } else {
+        "http"
+    }
+    let rest = if trimmed.starts_with("https://") {
+        trimmed[8u64..trimmed.len()]
+    } else if trimmed.starts_with("http://") {
+        trimmed[7u64..trimmed.len()]
+    } else {
+        trimmed
+    }
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    let host_port = match slash_opt {
+        .Some(idx) => rest[0u64..idx],
+        .None => rest,
+    }
+    let host = if host_port.starts_with("[") {
+        let rb_opt: Option<u64> = try { .Some(host_port.find("]")?) } catch { std.NotFound { .. } => .None }
+        match rb_opt {
+            .Some(rb) => host_port[0u64..(rb + 1u64)].clone(),
+            .None => host_port.clone(),
+        }
+    } else {
+        let col_opt: Option<u64> = try { .Some(host_port.find(":")?) } catch { std.NotFound { .. } => .None }
+        match col_opt {
+            .Some(col) => host_port[0u64..col].clone(),
+            .None => host_port.clone(),
+        }
+    }
+    let ws_scheme = if scheme == "https" { "wss" } else { "ws" }
+    let origin = "${scheme}://${host_port}"
+    let wss_url = "${ws_scheme}://${host_port}/ws/bridge"
+    (origin, host, wss_url)
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("t3-bridge-gateway [install-service | uninstall-service] [flags]")
+    std.sys.Stdio.eprintln("  --public-addr <addr>    Public Funnel listener (default 127.0.0.1:8443)")
+    std.sys.Stdio.eprintln("  --wda-addr <addr>       Localhost WDA proxy (default 127.0.0.1:8100)")
+    std.sys.Stdio.eprintln("  --ctl-addr <addr>       Localhost control/view/syslog (default 127.0.0.1:8101)")
+    std.sys.Stdio.eprintln("  --public-url <url>      External HTTPS origin (e.g. https://host.example)")
+    std.sys.Stdio.eprintln("  --rp-id <host>          Optional WebAuthn rpId override")
+    std.sys.Stdio.eprintln("  --data-dir <dir>        Persistent key/passkey dir (default ./data)")
+    std.sys.Stdio.eprintln("  --dev-pin <pin>         Optional dev PIN fallback (disabled if unset)")
+    std.sys.Stdio.eprintln("  --enroll-token <tok>    Optional token for enrolling extra passkeys")
+    std.sys.Stdio.eprintln("  --jwt-ttl-sec <sec>     JWT lifetime in seconds (default 1800)")
+    std.sys.Stdio.eprintln("  --wda-timeout-sec <sec> WDA proxy request timeout (default 30)")
+    std.sys.Stdio.eprintln("  --wda-hold-sec <sec>    Wait for bridge reconnect/handoff before failing (default 6)")
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = parse_args()
+        if args.show_help {
+            print_help()
+            return 0u8
+        }
+        if args.bad_arg is .Some(other) {
+            std.sys.Stdio.eprintln("unknown argument: ${other}")
+            return 2u8
+        }
+        if args.subcommand is .Some(sub) {
+            std.sys.Stdio.eprintln("error: ${sub} not yet implemented in pure-Blood gateway (use existing LaunchAgent/Scheduled Task)")
+            return 1u8
+        }
+
+        let (origin, derived_rp, gateway_wss_url) = derive_origin_and_rp(args.public_url)
+        let rp_id = args.rp_id ?? derived_rp
+        let dev_pin_enabled = args.dev_pin.is_some()
+
+        let auth = match t3_bridge_gateway.auth.AuthState.load(
+            args.data_dir,
+            rp_id,
+            origin,
+            args.jwt_ttl_sec,
+            move args.dev_pin,
+            move args.enroll_token,
+        ) {
+            .Ok(a) => a,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error initializing auth: ${e}")
+                return 1u8
+            }
+        }
+
+        let config = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: args.public_addr.clone(),
+            wda_addr: args.wda_addr.clone(),
+            ctl_addr: args.ctl_addr.clone(),
+            public_url: args.public_url.clone(),
+            gateway_wss_url: gateway_wss_url.clone(),
+            rp_id: rp_id.clone(),
+            origin: origin.clone(),
+            wda_timeout_ns: args.wda_timeout_sec * 1_000_000_000u64,
+            wda_hold_ns: args.wda_hold_sec * 1_000_000_000u64,
+            jwt_ttl_sec: args.jwt_ttl_sec,
+            dev_pin_enabled: dev_pin_enabled,
+        }
+
+        let bound = match t3_bridge_gateway.server.bind_listeners(args.public_addr, args.wda_addr, args.ctl_addr) {
+            .Ok(b) => b,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error binding listeners: ${e}")
+                return 1u8
+            }
+        }
+
+        let dev_pin_str = if dev_pin_enabled { "true" } else { "false" }
+        write_stdout_line("t3-bridge-gateway listening: public=${args.public_addr} wda=${args.wda_addr} ctl=${args.ctl_addr} rpId=${rp_id} origin=${origin} wss=${gateway_wss_url} devPin=${dev_pin_str}")
+
+        let srv = t3_bridge_gateway.server.GatewayServer.new(bound, move config, move auth, std.sys.Clock.now())
+        let stop_flag = std.sync.Atomic.new(false)
+        match srv.run(stop_flag, true) {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("server error: ${e}")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,339 @@
+namespace t3bridge_core
+
+shareable extern service CMem {
+    fn malloc(size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+shareable extern service GlobalSlot {
+    fn load() -> u64 = "t3bridge_slot_load"
+    fn cas(expected: u64, desired: u64) -> u64 = "t3bridge_slot_cas"
+}
+
+priv struct CoreGlobal {
+    metrics: Shared<Mutex<MetricsData>>,
+    session_slot: Shared<Mutex<Option<ActiveSession>>>,
+}
+
+priv fn drop_opt_active_session(move opt: Option<ActiveSession>) needs { PipeSys } {
+    match move opt {
+        .Some(sess) => stop_active_session(move sess),
+        .None => (),
+    }
+}
+
+priv fn drop_core_global(move g: CoreGlobal) needs { PipeSys } {
+    let CoreGlobal { metrics, session_slot } = move g
+    Shared.release_mutex(move metrics)
+    Shared.release_mutex_with(move session_slot) { move opt =>
+        drop_opt_active_session(move opt)
+    }
+}
+
+priv fn get_global_handle() -> u64 needs { GlobalSlot, PipeSys } {
+    let cur = GlobalSlot.load()
+    if cur != 0u64 {
+        return cur
+    }
+    let fresh = CoreGlobal {
+        metrics: Shared.new_mutex(MetricsData.initial()),
+        session_slot: Shared.new_mutex(Option<ActiveSession>.None),
+    }
+    let handle = match std.hot.try_box_new_shared(move fresh) {
+        .Ok(h) => h,
+        .Err(unused) => {
+            drop_core_global(move unused)
+            return 0u64
+        },
+    }
+    let prev = GlobalSlot.cas(0u64, handle)
+    if prev == 0u64 {
+        handle
+    } else {
+        // Another thread initialized first; cleanly destroy our duplicate.
+        let dup: CoreGlobal = std.hot.box_into_inner(handle)
+        drop_core_global(move dup)
+        prev
+    }
+}
+
+priv fn with_metrics_handle<R>(f: (Shared<Mutex<MetricsData>>) -> R) -> R needs { GlobalSlot, PipeSys } {
+    let h = get_global_handle()
+    let m_shared: Shared<Mutex<MetricsData>> = std.hot.with_box(h) { g: CoreGlobal =>
+        g.metrics.share()
+    }
+    let res = f(m_shared)
+    Shared.release_mutex(move m_shared)
+    res
+}
+
+priv fn with_session_slot<R: ?Discard>(f: (Shared<Mutex<Option<ActiveSession>>>, Shared<Mutex<MetricsData>>) -> R) -> R needs { GlobalSlot, PipeSys } {
+    let h = get_global_handle()
+    let (s_slot, m_shared): (Shared<Mutex<Option<ActiveSession>>>, Shared<Mutex<MetricsData>>) = std.hot.with_box(h) { g: CoreGlobal =>
+        (g.session_slot.share(), g.metrics.share())
+    }
+    let res = f(s_slot, m_shared)
+    Shared.release_mutex_with(move s_slot) { move opt =>
+        drop_opt_active_session(move opt)
+    }
+    Shared.release_mutex(move m_shared)
+    res
+}
+
+priv fn alloc_c_string(s: str) -> Option<std.ffi.MutPtr<u8>> needs { CMem, std.Unsafe } {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let ptr_opt = CMem.malloc(std.ffi.CSize.from_u64(n + 1u64))
+    let .Some(ptr) = ptr_opt else { return .None }
+    let i: u64 = 0u64
+    while i < n {
+        ptr.write_at(i, bytes[i])
+        i = i + 1u64
+    }
+    ptr.write_at(n, 0u8)
+    .Some(ptr)
+}
+
+priv fn opt_cstr_to_string(p: Option<std.ffi.CStr>) -> Option<str> {
+    let .Some(cs) = p else { return .None }
+    let raw = try { cs.to_str()? } catch { std.Malformed { .. } => return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn probe_bridge100_json() -> str needs { std.sys.Net, std.sys.Clock } {
+    let (wda_ok, _lat_ms, wda_err) = probe_tcp_localhost(DEFAULT_WDA_PORT, 600i64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"bridge100_49152\":false,\"bridge100_62078\":false,\"loopback_49152\":false,\"loopback_62078\":false,\"wda_8100\":")
+    push_json_bool(mut out, wda_ok)
+    out.push_str(",\"errors\":{")
+    if !wda_ok && !wda_err.is_empty() {
+        out.push_str("\"wda_8100\":")
+        std.json.push_str(mut out, wda_err)
+    }
+    out.push_str("}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn probe_all_interfaces_json() -> str needs { std.sys.Net, std.sys.Clock } {
+    let (wda_ok, lat_ms, wda_err) = probe_tcp_localhost(DEFAULT_WDA_PORT, 600i64)
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"interfaces\":[],\"probes\":[{\"iface\":\"wda_local\",\"mode\":\"direct_v4\",\"addr\":\"127.0.0.1\",\"port\":")
+    out.push_u64(DEFAULT_WDA_PORT.to_u64())
+    out.push_str(",\"ok\":")
+    push_json_bool(mut out, wda_ok)
+    out.push_str(",\"tcp_ok\":")
+    push_json_bool(mut out, wda_ok)
+    out.push_str(",\"rppairing_ok\":null,\"rppairing_error\":\"\",\"latency_ms\":")
+    out.push_u64(lat_ms)
+    out.push_str(",\"error\":")
+    std.json.push_str(mut out, wda_err)
+    out.push_str("}],\"best_candidate\":null,\"bridge100_49152\":false,\"bridge100_62078\":false,\"en0_49152\":false,\"loopback_49152\":false,\"loopback_62078\":false,\"wda_8100\":")
+    push_json_bool(mut out, wda_ok)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// ============================================================================
+// C FFI Exports (exact drop-in ABI for ios/Vendor/t3bridge_core.h)
+// ============================================================================
+
+@export("t3bridge_free_string")
+pub fn c_free_string(s: Option<std.ffi.MutPtr<u8>>) {
+    if s is .Some(p) {
+        provide { CMem } {
+            CMem.free(p)
+        }
+    }
+}
+
+@export("t3bridge_probe_bridge100")
+pub fn c_probe_bridge100() -> Option<std.ffi.MutPtr<u8>> {
+    provide { std.sys.Host, CMem, std.Unsafe } {
+        let json = probe_bridge100_json()
+        alloc_c_string(json)
+    }
+}
+
+@export("t3bridge_probe_all_interfaces")
+pub fn c_probe_all_interfaces() -> Option<std.ffi.MutPtr<u8>> {
+    provide { std.sys.Host, CMem, std.Unsafe } {
+        let json = probe_all_interfaces_json()
+        alloc_c_string(json)
+    }
+}
+
+@export("t3bridge_status_json")
+pub fn c_status_json() -> Option<std.ffi.MutPtr<u8>> {
+    provide { std.sys.Host, CMem, GlobalSlot, PipeSys, std.Unsafe } {
+        let now_ns = std.sys.Clock.now()
+        let json = with_metrics_handle { m_shared =>
+            Shared.with_mutex(m_shared) { mut m =>
+                m.snapshot_json(now_ns)
+            }
+        }
+        alloc_c_string(json)
+    }
+}
+
+@export("t3bridge_start_session")
+pub fn c_start_session(
+    _pairing_path: Option<std.ffi.CStr>,
+    _ddi_dir: Option<std.ffi.CStr>,
+    _runner_bundle_id: Option<std.ffi.CStr>,
+    gateway_wss_url: Option<std.ffi.CStr>,
+    jwt_token: Option<std.ffi.CStr>,
+) -> i32 {
+    let .Some(wss_url) = opt_cstr_to_string(gateway_wss_url) else { return -1i32 }
+    let .Some(jwt_str) = opt_cstr_to_string(jwt_token) else { return -2i32 }
+
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil, GlobalSlot } {
+        with_session_slot { s_slot, m_shared =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot.is_some() {
+                    return -4i32
+                }
+                match spawn_session(wss_url, jwt_str, m_shared) {
+                    .Ok(active) => {
+                        let prev = std.mem.replace(mut slot, Option<ActiveSession>.Some(move active))
+                        drop_opt_active_session(move prev)
+                        0i32
+                    },
+                    .Err(e) => {
+                        Shared.with_mutex(m_shared) { mut m =>
+                            m.state = "error"
+                            m.last_error = e
+                        }
+                        -5i32
+                    },
+                }
+            }
+        }
+    }
+}
+
+@export("t3bridge_notify_network_change")
+pub fn c_notify_network_change() {
+    provide { PipeSys, GlobalSlot } {
+        with_session_slot { s_slot, _m =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot is .Some(ref_sess) {
+                    session_notify_network_change(ref_sess.shared)
+                }
+            }
+        }
+    }
+}
+
+@export("t3bridge_notify_health_change")
+pub fn c_notify_health_change() {
+    provide { PipeSys, GlobalSlot } {
+        with_session_slot { s_slot, _m =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot is .Some(ref_sess) {
+                    session_notify_health_change(ref_sess.shared)
+                }
+            }
+        }
+    }
+}
+
+@export("t3bridge_update_jwt")
+pub fn c_update_jwt(jwt_token: Option<std.ffi.CStr>) -> i32 {
+    let .Some(new_jwt) = opt_cstr_to_string(jwt_token) else { return -1i32 }
+    provide { PipeSys, GlobalSlot } {
+        with_session_slot { s_slot, _m =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot is .Some(ref_sess) {
+                    session_update_jwt(ref_sess.shared, new_jwt)
+                    0i32
+                } else {
+                    -3i32
+                }
+            }
+        }
+    }
+}
+
+@export("t3bridge_stop_session")
+pub fn c_stop_session() -> i32 {
+    provide { PipeSys, StatusNotify, GlobalSlot } {
+        with_session_slot { s_slot, m_shared =>
+            let taken: Option<ActiveSession> = Shared.with_mutex(s_slot) { mut slot =>
+                std.mem.replace(mut slot, Option<ActiveSession>.None)
+            }
+            match move taken {
+                .Some(sess) => stop_active_session(move sess),
+                .None => (),
+            }
+            Shared.with_mutex(m_shared) { mut m =>
+                m.ws_connected = false
+                m.wda_ready = false
+                m.wda_authorized = false
+                m.paused = false
+                m.locked = false
+                m.auth_expired = false
+                m.agent = AgentActivity.idle()
+                m.state = "idle"
+            }
+            notify_status_changed()
+            0i32
+        }
+    }
+}
+
+@export("t3bridge_set_status_callback")
+pub fn c_set_status_callback(cb: Option<std.ffi.Ptr<u8>>, ctx: Option<std.ffi.MutPtr<u8>>) {
+    let cb_addr: u64 = match cb {
+        .Some(p) => p.raw(),
+        .None => 0u64,
+    }
+    let ctx_addr: u64 = match ctx {
+        .Some(p) => p.raw(),
+        .None => 0u64,
+    }
+    provide { StatusNotify } {
+        StatusNotify.set(cb_addr, ctx_addr)
+    }
+}
+
+@export("t3bridge_push_frame")
+pub fn c_push_frame(
+    jpeg: Option<std.ffi.Ptr<u8>>,
+    len: std.ffi.CSize,
+    width: u32,
+    height: u32,
+    _ts_ms: u64,
+) -> i32 {
+    let .Some(ptr) = jpeg else { return -1i32 }
+    let n = len.to_u64()
+    if n == 0u64 || n > 16_777_216u64 {
+        return -1i32
+    }
+    provide { PipeSys, GlobalSlot, std.Unsafe } {
+        let payload = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            payload.push_byte(ptr.read_at(i))
+            i = i + 1u64
+        }
+        let pkt = encode_binary_frame(FRAME_KIND_JPEG, width, height, payload.view_of())
+        let sess_shared_opt: Option<Shared<Mutex<SessionShared>>> = with_session_slot { s_slot, _m =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot is .Some(ref_sess) {
+                    .Some(ref_sess.shared.share())
+                } else {
+                    .None
+                }
+            }
+        }
+        match move sess_shared_opt {
+            .Some(sess_shared) => {
+                session_push_frame(sess_shared, move pkt)
+                Shared.release_mutex(move sess_shared)
+                0i32
+            },
+            .None => -3i32,
+        }
+    }
+}

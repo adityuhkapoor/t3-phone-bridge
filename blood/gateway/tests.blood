@@ -1,0 +1,1519 @@
+namespace t3_bridge_gateway.tests
+
+// ============================================================================
+// Minimal Blocking HTTP + Masked RFC 6455 WebSocket Test Client (std.sys.Net)
+// ============================================================================
+
+priv struct TestHttpResp {
+    status: u16,
+    headers: Vec<t3_bridge_gateway.protocol.HeaderPair>,
+    body: Vec<u8>,
+}
+
+priv fn test_header(resp: TestHttpResp, name: str) -> Option<str> {
+    t3_bridge_gateway.http_wire.get_header(resp.headers, name)
+}
+
+priv fn test_body_str(resp: TestHttpResp) -> str {
+    try { std.text.from_utf8(resp.body)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn connect_local(port: u16) -> i32 needs { std.sys.Net } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    } catch {
+        std.Malformed { .. } => { return -1i32 }
+    }
+    let ts = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    try {
+        let fd = std.sys.Net.connect(addr, .Some(ts))?
+        std.os.into_raw(move fd)
+    } catch {
+        std.sys.IoError { .. } => -1i32
+    }
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn send_all_raw(fd: i32, data: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try {
+        std.sys.Net.send(f, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn wait_readable_ms(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, fd, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !reg_ok {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return false
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn recv_some_timeout(fd: i32, mut buf: std.bytes.Bytes, timeout_ms: u64) -> i64 needs { std.sys.Net, std.sys.Poll } {
+    if !wait_readable_ms(fd, timeout_ms) {
+        return -2i64
+    }
+    let f = std.os.from_raw(fd)
+    let got: i64 = try {
+        std.sys.Net.recv_upto(f, mut buf, 65536u64)?.to_i64()
+    } catch {
+        std.sys.IoError { .. } => -1i64
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn find_crlf_crlf(v: [u8]) -> Option<u64> {
+    if v.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < v.len {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn http_call(
+    port: u16,
+    method: str,
+    target: str,
+    extra_headers: Vec<t3_bridge_gateway.protocol.HeaderPair>,
+    body: [u8],
+) -> TestHttpResp needs { std.sys.Net, std.sys.Poll } {
+    let fd = connect_local(port)
+    assert fd >= 0i32
+    let req = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    req.push_str("${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n")
+    let i: u64 = 0u64
+    while i < extra_headers.len() {
+        req.push_str("${extra_headers[i].name}: ${extra_headers[i].value}\r\n")
+        i = i + 1u64
+    }
+    if body.len > 0u64 || method == "POST" {
+        req.push_str("Content-Length: ${body.len}\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0u64 {
+        req.push_bytes(body)
+    }
+    assert send_all_raw(fd, req.view_of())
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt.is_none() {
+        let got = recv_some_timeout(fd, mut rx, 3000u64)
+        assert got > 0i64
+        hdr_end_opt = find_crlf_crlf(rx.view_of())
+    }
+    let .Some(hdr_end) = hdr_end_opt else {
+        close_fd(fd)
+        return TestHttpResp { status: 0u16, headers: Vec.new(), body: Vec.new() }
+    }
+    let hdr_b = std.bytes.Bytes.with_capacity(hdr_end)
+    hdr_b.push_bytes(rx.view_of()[0u64..hdr_end])
+    let hdr_s = try { hdr_b.to_str()? } catch { std.Malformed { .. } => "" }
+    let lines = hdr_s.split("\r\n")
+    let sp = lines[0u64].split(" ")
+    let status = try { std.num.parse_u64(sp[1u64])?.to_u16() } catch {
+        std.Malformed { .. } => 0u16
+        std.Overflow { .. } => 0u16
+    }
+
+    let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.new()
+    let cl_opt: Option<u64> = .None
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        if col_opt is .Some(col) {
+            let k = line[0u64..col].trim()
+            let v = line[(col + 1u64)..line.len()].trim()
+            if t3_bridge_gateway.http_wire.ascii_lower(k) == "content-length" {
+                cl_opt = try { .Some(std.num.parse_u64(v)?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+            }
+            hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: k, value: v })
+        }
+        li = li + 1u64
+    }
+
+    rx.consume(hdr_end + 4u64)
+    match cl_opt {
+        .Some(cl) => {
+            while rx.len() < cl {
+                let got = recv_some_timeout(fd, mut rx, 3000u64)
+                assert got > 0i64
+            }
+            let out_b = std.bytes.Bytes.with_capacity(cl)
+            if cl > 0u64 {
+                out_b.push_bytes(rx.view_of()[0u64..cl])
+            }
+            close_fd(fd)
+            TestHttpResp { status: status, headers: hdrs, body: std.bytes.Bytes.into_vec(move out_b) }
+        }
+        .None => {
+            while true {
+                let got = recv_some_timeout(fd, mut rx, 1000u64)
+                if got <= 0i64 { break }
+            }
+            close_fd(fd)
+            TestHttpResp { status: status, headers: hdrs, body: std.bytes.Bytes.into_vec(move rx) }
+        }
+    }
+}
+
+priv fn http_get(port: u16, target: str) -> TestHttpResp needs { std.sys.Net, std.sys.Poll } {
+    let empty: Vec<u8> = Vec.new()
+    http_call(port, "GET", target, Vec.new(), empty)
+}
+
+priv fn http_post_json(port: u16, target: str, json_body: str) -> TestHttpResp needs { std.sys.Net, std.sys.Poll } {
+    let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [
+        t3_bridge_gateway.protocol.HeaderPair { name: "Content-Type", value: "application/json" }
+    ]
+    http_call(port, "POST", target, hdrs, std.bytes.of_str(json_body))
+}
+
+priv struct TestWsClient {
+    fd: i32,
+    rx: std.bytes.Bytes,
+    frag: t3_bridge_gateway.http_wire.WsFragmentState,
+}
+
+priv fn ws_connect(port: u16, target: str) -> Result<TestWsClient, u16> needs { std.sys.Net, std.sys.Poll } {
+    let fd = connect_local(port)
+    if fd < 0i32 { return .Err(0u16) }
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let req = "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    if !send_all_raw(fd, std.bytes.of_str(req)) {
+        close_fd(fd)
+        return .Err(0u16)
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt.is_none() {
+        let got = recv_some_timeout(fd, mut rx, 3000u64)
+        if got <= 0i64 {
+            close_fd(fd)
+            return .Err(0u16)
+        }
+        hdr_end_opt = find_crlf_crlf(rx.view_of())
+    }
+    let .Some(hdr_end) = hdr_end_opt else {
+        close_fd(fd)
+        return .Err(0u16)
+    }
+    let hdr_b = std.bytes.Bytes.with_capacity(hdr_end)
+    hdr_b.push_bytes(rx.view_of()[0u64..hdr_end])
+    let hdr_s = try { hdr_b.to_str()? } catch { std.Malformed { .. } => "" }
+    let lines = hdr_s.split("\r\n")
+    let sp = lines[0u64].split(" ")
+    let status = try { std.num.parse_u64(sp[1u64])?.to_u16() } catch {
+        std.Malformed { .. } => 0u16
+        std.Overflow { .. } => 0u16
+    }
+    if status != 101u16 {
+        close_fd(fd)
+        return .Err(status)
+    }
+    rx.consume(hdr_end + 4u64)
+    .Ok(TestWsClient { fd: fd, rx: rx, frag: t3_bridge_gateway.http_wire.WsFragmentState.new() })
+}
+
+priv fn ws_send_masked(ws: TestWsClient, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(14u64 + payload.len)
+    out.push_byte(0x80u8 | (opcode & 0x0fu8))
+    let n = payload.len
+    if n < 126u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    let m0: u8 = 0x37u8
+    let m1: u8 = 0xfau8
+    let m2: u8 = 0x21u8
+    let m3: u8 = 0x3du8
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_byte(m2)
+    out.push_byte(m3)
+    let i: u64 = 0u64
+    while i < n {
+        let mb = match i & 3u64 {
+            0u64 => m0,
+            1u64 => m1,
+            2u64 => m2,
+            _ => m3,
+        }
+        out.push_byte(payload[i] ^ mb)
+        i = i + 1u64
+    }
+    send_all_raw(ws.fd, out.view_of())
+}
+
+priv fn ws_send_text(ws: TestWsClient, text: str) -> bool needs { std.sys.Net } {
+    ws_send_masked(ws, t3_bridge_gateway.http_wire.WS_OP_TEXT, std.bytes.of_str(text))
+}
+
+priv fn ws_send_binary(ws: TestWsClient, data: [u8]) -> bool needs { std.sys.Net } {
+    ws_send_masked(ws, t3_bridge_gateway.http_wire.WS_OP_BIN, data)
+}
+
+priv fn ws_recv_msg(mut ws: TestWsClient, timeout_ms: u64) -> Option<t3_bridge_gateway.http_wire.WsMessage> needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        match t3_bridge_gateway.http_wire.try_decode_ws_message_mode(ws.rx.view_of(), mut ws.frag, false) {
+            .NeedMore => {
+                let got = recv_some_timeout(ws.fd, mut ws.rx, timeout_ms)
+                if got <= 0i64 { return .None }
+            }
+            .Fragment { consumed } => {
+                ws.rx.consume(consumed)
+            }
+            .Msg { msg, consumed } => {
+                ws.rx.consume(consumed)
+                return .Some(msg)
+            }
+            .Error { .. } => { return .None }
+        }
+    }
+    .None
+}
+
+priv fn ws_recv_text(mut ws: TestWsClient, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll } {
+    let .Some(msg) = ws_recv_msg(mut ws, timeout_ms) else {
+        assert false
+        return ""
+    }
+    match msg {
+        .Text { text } => text,
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn ws_close_fd(ws: TestWsClient) needs { std.sys.Net } {
+    close_fd(ws.fd)
+}
+
+priv fn parse_json_doc(s: str) -> std.json.Doc {
+    try {
+        std.json.Doc.parse(s)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Doc.new()
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests (Protocol, Auth/WebAuthn ES256, Routes, HTTP/WS Framing)
+// ============================================================================
+
+test "binary frame roundtrip and validation" {
+    let jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x01u8, 0x02u8]
+    let encoded = t3_bridge_gateway.protocol.encode_binary_frame(
+        t3_bridge_gateway.protocol.FRAME_KIND_JPEG,
+        1206u32,
+        2622u32,
+        jpeg,
+    )
+    let decoded = match t3_bridge_gateway.protocol.decode_binary_frame(encoded) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert decoded.header.version == 1u8
+    assert decoded.header.kind == t3_bridge_gateway.protocol.FRAME_KIND_JPEG
+    assert decoded.header.width == 1206u32
+    assert decoded.header.height == 2622u32
+    assert decoded.payload.len() == 6u64
+    assert decoded.payload[0u64] == 0xffu8
+    assert decoded.payload[5u64] == 0x02u8
+
+    // Bad magic rejected
+    let bad = std.bytes.Bytes.with_capacity(encoded.len())
+    bad.push_byte(88u8) // 'X'
+    bad.push_bytes(encoded.view_of()[1u64..encoded.len()])
+    assert t3_bridge_gateway.protocol.decode_binary_frame(bad.view_of()).is_err()
+}
+
+test "json envelope matches wire contract" {
+    let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [
+        t3_bridge_gateway.protocol.HeaderPair { name: "Content-Type", value: "application/json" }
+    ]
+    let req: t3_bridge_gateway.protocol.GatewayToPhone = .HttpReq {
+        id: "42",
+        method: "POST",
+        path: "/session",
+        headers: hdrs,
+        body_b64: "e30=",
+    }
+    let s = t3_bridge_gateway.protocol.encode_gateway_msg(req)
+    assert s.contains("\"type\":\"http_req\"")
+    assert s.contains("\"id\":\"42\"")
+    assert s.contains("\"body_b64\":\"e30=\"")
+
+    let act: t3_bridge_gateway.protocol.GatewayToPhone = .AgentState {
+        state: "needs_user",
+        summary: "Pick date",
+        action: "tap",
+        target_app: "Calendar",
+        ts: 12345u64,
+    }
+    let as_str = t3_bridge_gateway.protocol.encode_gateway_msg(act)
+    assert as_str.contains("\"type\":\"agent_state\"")
+    assert as_str.contains("\"targetApp\":\"Calendar\"")
+
+    let hello = t3_bridge_gateway.protocol.decode_phone_msg(
+        "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"transport\":\"loopback\"}"
+    )
+    assert hello.is_some()
+    if hello is .Some(msg) {
+        match msg {
+            .Hello { device, ios, wda_ready, wda_authorized, transport, paused, locked } => {
+                assert device == "iPhone"
+                assert ios == "18.7.8"
+                assert wda_ready
+                assert wda_authorized.is_none()
+                assert transport == "loopback"
+                assert !paused
+                assert !locked
+            }
+            _ => { assert false }
+        }
+    }
+
+    let hello_unauth = t3_bridge_gateway.protocol.decode_phone_msg(
+        "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":false,\"wdaAuthorized\":false,\"transport\":\"inproc_unauth\"}"
+    )
+    if hello_unauth is .Some(msg) {
+        match msg {
+            .Hello { wda_ready, wda_authorized, transport, .. } => {
+                assert !wda_ready
+                assert wda_authorized == .Some(false)
+                assert transport == "inproc_unauth"
+            }
+            _ => { assert false }
+        }
+    } else {
+        assert false
+    }
+}
+
+test "jwt mint verify refresh and tamper rejected" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-jwt-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(
+            tmp.path(),
+            "localhost",
+            "http://localhost:8443",
+            60u64,
+            move .None,
+            move .None,
+        ) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }; return }
+        }
+
+        let tok = match auth.mint_jwt("cred-1") {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" }
+        }
+        let claims = match auth.verify_jwt(tok) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        assert claims.sub == "cred-1"
+        assert claims.typ == .Some("access")
+        assert claims.exp - claims.iat == 60u64
+
+        let legacy = match auth.issue_token("cred-1", move .None, 60u64) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" }
+        }
+        assert auth.verify_jwt(legacy).is_ok()
+
+        let refresh = match auth.issue_refresh_token("cred-1") {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" }
+        }
+        let rclaims = match auth.verify_refresh_or_access(refresh) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        assert rclaims.typ == .Some("refresh")
+        assert rclaims.exp - rclaims.iat == 604_800u64
+        assert auth.verify_jwt(refresh).is_err()
+
+        let expired = match auth.issue_token("cred-1", move .Some("refresh"), 0u64) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" }
+        }
+        match auth.verify_refresh_or_access(expired) {
+            .Err(e) => { assert e == "jwt expired" }
+            .Ok(_) => { assert false }
+        }
+        match auth.verify_jwt(expired) {
+            .Err(e) => { assert e == "jwt expired" }
+            .Ok(_) => { assert false }
+        }
+
+        let unknown = match auth.issue_token("cred-1", move .Some("unknown"), 60u64) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; "" }
+        }
+        assert auth.verify_refresh_or_access(unknown).is_err()
+
+        let last_ch = tok.byte(tok.len() - 1u64)
+        let flip = if last_ch == 97u8 { "b" } else { "a" }
+        let tampered = "${tok[0u64..(tok.len() - 1u64)]}${flip}"
+        assert auth.verify_jwt(tampered).is_err()
+
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "webauthn es256 register persist and login roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-wa-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(
+            tmp.path(),
+            "bridge.example.test",
+            "https://bridge.example.test",
+            1800u64,
+            move .None,
+            move .None,
+        ) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }; return }
+        }
+
+        // Fixed valid P-256 test private scalar
+        let d: [u8; 32] = [
+            0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+            0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8,
+            0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8, 0x11u8,
+        ]
+        assert tls.p256_scalar_valid(d)
+        let pub_pt = std.bytes.Bytes.with_capacity(65u64)
+        tls.p256_public(d, mut pub_pt)
+        assert pub_pt.len() == 65u64
+        let pub_v = pub_pt.view_of()
+        assert pub_v[0u64] == 0x04u8
+
+        let cred_id = std.bytes.of_str("test-passkey-id-123")
+        let cred_id_b64u = std.enc.base64_str(cred_id, .UrlNoPad)
+
+        // Build COSE ES256 CBOR map: {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+        let cose_enc = cbor.Encoder.new()
+        cose_enc.map(5u64)
+        cose_enc.i64(1i64)
+        cose_enc.i64(2i64)
+        cose_enc.i64(3i64)
+        cose_enc.i64(-7i64)
+        cose_enc.i64(-1i64)
+        cose_enc.i64(1i64)
+        cose_enc.i64(-2i64)
+        cose_enc.bytes(pub_v[1u64..33u64])
+        cose_enc.i64(-3i64)
+        cose_enc.bytes(pub_v[33u64..65u64])
+        let cose_bytes = cbor.Encoder.finish(move cose_enc)
+
+        // Build authData: rpIdHash(32) || flags(0x45) || signCount(1) || AAGUID(16) || credLen(2) || credId || COSE
+        let rp_hash = std.crypto.sha256(std.bytes.of_str("bridge.example.test"))
+        let auth_data = std.bytes.Bytes.with_capacity(160u64)
+        for i in 0..32 { auth_data.push_byte(rp_hash[i]) }
+        auth_data.push_byte(0x45u8)
+        auth_data.push_u32_be(1u32)
+        for _ in 0..16 { auth_data.push_byte(0u8) }
+        auth_data.push_u16_be(cred_id.len().to_u16())
+        auth_data.push_bytes(cred_id)
+        auth_data.push_bytes(cose_bytes)
+
+        // Build attestationObject CBOR map: {"fmt": "none", "authData": bstr, "attStmt": {}}
+        let att_enc = cbor.Encoder.new()
+        att_enc.map(3u64)
+        att_enc.text("fmt")
+        att_enc.text("none")
+        att_enc.text("authData")
+        att_enc.bytes(auth_data.view_of())
+        att_enc.text("attStmt")
+        att_enc.map(0u64)
+        let att_bytes = cbor.Encoder.finish(move att_enc)
+
+        let reg_ch = match auth.issue_challenge(.Register, "t3bridge://auth", "iPhone") {
+            .Ok(c) => c,
+            .Err(_) => { assert false; "" }
+        }
+        let client_json = "{\"type\":\"webauthn.create\",\"challenge\":\"${reg_ch}\",\"origin\":\"https://bridge.example.test\"}"
+        let reg_res = auth.finish_registration(
+            std.enc.base64_str(std.bytes.of_str(client_json), .UrlNoPad),
+            std.enc.base64_str(att_bytes, .UrlNoPad),
+            cred_id_b64u,
+            .Some("Test Phone"),
+        )
+        let (jwt, redir) = match reg_res {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return }
+        }
+        assert redir == "t3bridge://auth"
+        assert auth.verify_jwt(jwt).is_ok()
+        assert auth.passkey_count() == 1u64
+
+        // Reload AuthState from disk to verify passkeys.json persistence parity!
+        let auth2 = match t3_bridge_gateway.auth.AuthState.load(
+            tmp.path(),
+            "bridge.example.test",
+            "https://bridge.example.test",
+            1800u64,
+            move .None,
+            move .None,
+        ) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        assert auth2.passkey_count() == 1u64
+        assert auth2.verify_jwt(jwt).is_ok()
+
+        // Login assertion with REAL P-256 DER signature
+        let login_ch = match auth2.issue_challenge(.Login, "t3bridge://auth", "") {
+            .Ok(c) => c,
+            .Err(_) => { assert false; "" }
+        }
+        let login_client = "{\"type\":\"webauthn.get\",\"challenge\":\"${login_ch}\",\"origin\":\"https://bridge.example.test\"}"
+        let login_client_bytes = std.bytes.of_str(login_client)
+        let login_auth = std.bytes.Bytes.with_capacity(37u64)
+        for i in 0..32 { login_auth.push_byte(rp_hash[i]) }
+        login_auth.push_byte(0x05u8)
+        login_auth.push_u32_be(2u32)
+
+        let client_hash = std.crypto.sha256(login_client_bytes)
+        let msg = std.bytes.Bytes.with_capacity(69u64)
+        msg.push_bytes(login_auth.view_of())
+        for i in 0..32 { msg.push_byte(client_hash[i]) }
+        let msg_hash = std.crypto.sha256(msg.view_of())
+        let digest = std.bytes.Bytes.with_capacity(32u64)
+        for i in 0..32 { digest.push_byte(msg_hash[i]) }
+        let der_sig = tls.ecdsa_p256_sign(d, digest.view_of())
+
+        let login_res = auth2.finish_login(
+            cred_id_b64u,
+            std.enc.base64_str(login_client_bytes, .UrlNoPad),
+            std.enc.base64_str(login_auth.view_of(), .UrlNoPad),
+            std.enc.base64_str(der_sig, .UrlNoPad),
+        )
+        assert login_res.is_ok()
+
+        // SignCount regression (re-sending sign_count == 2) MUST be rejected
+        let login_ch2 = match auth2.issue_challenge(.Login, "t3bridge://auth", "") {
+            .Ok(c) => c,
+            .Err(_) => { assert false; "" }
+        }
+        let login_client2 = "{\"type\":\"webauthn.get\",\"challenge\":\"${login_ch2}\",\"origin\":\"https://bridge.example.test\"}"
+        let lc2_bytes = std.bytes.of_str(login_client2)
+        let ch2 = std.crypto.sha256(lc2_bytes)
+        let msg2 = std.bytes.Bytes.with_capacity(69u64)
+        msg2.push_bytes(login_auth.view_of())
+        for i in 0..32 { msg2.push_byte(ch2[i]) }
+        let mh2 = std.crypto.sha256(msg2.view_of())
+        let d2 = std.bytes.Bytes.with_capacity(32u64)
+        for i in 0..32 { d2.push_byte(mh2[i]) }
+        let der2 = tls.ecdsa_p256_sign(d, d2.view_of())
+        let regressed = auth2.finish_login(
+            cred_id_b64u,
+            std.enc.base64_str(lc2_bytes, .UrlNoPad),
+            std.enc.base64_str(login_auth.view_of(), .UrlNoPad),
+            std.enc.base64_str(der2, .UrlNoPad),
+        )
+        assert regressed == .Err("authenticator signCount regression detected")
+
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "redirect sanitizer and origin derivation" {
+    assert t3_bridge_gateway.auth.sanitize_redirect(.Some("t3bridge://auth")) == "t3bridge://auth"
+    assert t3_bridge_gateway.auth.sanitize_redirect(.Some("https://evil.example")) == "t3bridge://auth"
+    assert t3_bridge_gateway.auth.sanitize_redirect(.None) == "t3bridge://auth"
+
+    let (origin, rp, wss) = t3_bridge_gateway.derive_origin_and_rp("https://gw.example.test:10000/")
+    assert origin == "https://gw.example.test:10000"
+    assert rp == "gw.example.test"
+    assert wss == "wss://gw.example.test:10000/ws/bridge"
+}
+
+test "infer_action recognizes wda actions and skips polling" {
+    assert t3_bridge_gateway.routes_wda.infer_action("/screenshot") == .Some("screenshot")
+    assert t3_bridge_gateway.routes_wda.infer_action("/screenshot.jpg") == .Some("screenshot")
+    assert t3_bridge_gateway.routes_wda.infer_action("/source") == .Some("source")
+    assert t3_bridge_gateway.routes_wda.infer_action("/elements") == .Some("source")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/screen") == .Some("source")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/tap/0") == .Some("tap")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/batch") == .Some("tap")
+    assert t3_bridge_gateway.routes_wda.infer_action("/session/1/actions/") == .Some("tap")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/drag") == .Some("swipe")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/dragfromtoforduration") == .Some("swipe")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/keys") == .Some("type")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/apps/launch") == .Some("launch")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/apps/activate") == .Some("launch")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/homescreen") == .Some("home")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/pressButton") == .Some("home")
+
+    assert t3_bridge_gateway.routes_wda.infer_action("/status").is_none()
+    assert t3_bridge_gateway.routes_wda.infer_action("/session/1/window/size").is_none()
+    assert t3_bridge_gateway.routes_wda.infer_action("/unknown").is_none()
+    assert t3_bridge_gateway.routes_wda.infer_action("/tapOther").is_none()
+}
+
+test "heal verification and timeout modes" {
+    assert t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "{\"value\":{\"healed\":true,\"authorized\":true}}")
+    assert t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "{\"healed\":true,\"authorized\":true}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(503u16, "{\"healed\":false,\"authorized\":false}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(503u16, "{\"value\":{\"healed\":true,\"authorized\":true}}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "{\"value\":{\"healed\":true,\"authorized\":false}}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "{\"healed\":true,\"authorized\":false}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "{\"value\":{\"healed\":true}}")
+    assert !t3_bridge_gateway.routes_ctl.is_heal_verified_ok(200u16, "null")
+    assert t3_bridge_gateway.routes_ctl.heal_timeout_ns(false) == 15_000_000_000u64
+    assert t3_bridge_gateway.routes_ctl.heal_timeout_ns(true) == 65_000_000_000u64
+}
+
+test "http chunked request and fragmented ws frames" {
+    let raw_req = "POST /wda/tap HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"x\":5,\r\n6\r\n\"y\":5}\r\n0\r\n\r\n"
+    match t3_bridge_gateway.http_wire.try_parse_http_request(std.bytes.of_str(raw_req), 1024u64) {
+        .Complete { req, .. } => {
+            assert req.method == "POST"
+            assert req.path == "/wda/tap"
+            let s = try { std.text.from_utf8(req.body)? } catch { std.Malformed { .. } => "" }
+            assert s == "{\"x\":5,\"y\":5}"
+        }
+        _ => { assert false }
+    }
+
+    // Fragmented masked client->server WS text frame: "hel" (FIN=0, TEXT) + "lo" (FIN=1, CONT)
+    let f1 = std.bytes.Bytes.new()
+    f1.push_byte(0x01u8) // FIN=0, TEXT
+    f1.push_byte(0x83u8) // MASK=1, len=3
+    f1.push_byte(0x00u8); f1.push_byte(0x00u8); f1.push_byte(0x00u8); f1.push_byte(0x00u8)
+    f1.push_str("hel")
+    let f2 = std.bytes.Bytes.new()
+    f2.push_byte(0x80u8) // FIN=1, CONT
+    f2.push_byte(0x82u8) // MASK=1, len=2
+    f2.push_byte(0x00u8); f2.push_byte(0x00u8); f2.push_byte(0x00u8); f2.push_byte(0x00u8)
+    f2.push_str("lo")
+    let frag = t3_bridge_gateway.http_wire.WsFragmentState.new()
+    match t3_bridge_gateway.http_wire.try_decode_ws_message(f1.view_of(), mut frag) {
+        .Fragment { consumed } => { assert consumed == 9u64 }
+        _ => { assert false }
+    }
+    match t3_bridge_gateway.http_wire.try_decode_ws_message(f2.view_of(), mut frag) {
+        .Msg { msg, consumed } => {
+            assert consumed == 8u64
+            match msg {
+                .Text { text } => { assert text == "hello" }
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+}
+
+// ============================================================================
+// Live Socket E2E Tests (Real TCP Listeners + Real HTTP + Real RFC 6455 WS)
+// ============================================================================
+
+priv fn opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn node_field_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => opt_str(v.as_str()),
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn node_field_bool(n: std.json.DocNode, key: str) -> bool {
+    match n.get(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => { assert false; false }
+        },
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn node_field_u64(n: std.json.DocNode, key: str) -> u64 {
+    match n.get(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => { assert false; 0u64 }
+        },
+        .None => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn make_ephemeral_server(
+    data_dir: str,
+    move dev_pin: Option<str>,
+    wda_hold_ms: u64,
+) -> Option<(t3_bridge_gateway.server.GatewayServer, u16, u16, u16)> needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let bound = match t3_bridge_gateway.server.bind_listeners("127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0") {
+        .Ok(b) => b,
+        .Err(_) => { return .None }
+    }
+    let pub_p = bound.pub_port
+    let wda_p = bound.wda_port
+    let ctl_p = bound.ctl_port
+    let origin = "http://127.0.0.1:${pub_p}"
+    let wss = "ws://127.0.0.1:${pub_p}/ws/bridge"
+    let has_pin = dev_pin.is_some()
+    let auth = match t3_bridge_gateway.auth.AuthState.load(data_dir, "127.0.0.1", origin, 1800u64, move dev_pin, move .None) {
+        .Ok(a) => a,
+        .Err(_) => { return .None }
+    }
+    let cfg = t3_bridge_gateway.state.GatewayConfig {
+        public_addr: "127.0.0.1:${pub_p}",
+        wda_addr: "127.0.0.1:${wda_p}",
+        ctl_addr: "127.0.0.1:${ctl_p}",
+        public_url: origin.clone(),
+        gateway_wss_url: wss,
+        rp_id: "127.0.0.1",
+        origin: origin,
+        wda_timeout_ns: 5_000_000_000u64,
+        wda_hold_ns: wda_hold_ms * 1_000_000u64,
+        jwt_ttl_sec: 1800u64,
+        dev_pin_enabled: has_pin,
+    }
+    let srv = t3_bridge_gateway.server.GatewayServer.new(bound, move cfg, move auth, std.sys.Clock.now())
+    .Some((srv, pub_p, wda_p, ctl_p))
+}
+
+test "e2e auth ws proxy binary screenshot frame syslog refresh and stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e1-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("4242"), 200u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            // 1. /healthz, /auth/status, /auth/setup, /auth/passkey, /view
+            let hz = http_get(pub_p, "/healthz")
+            assert hz.status == 200u16
+            assert test_body_str(hz) == "{\"ok\":true}"
+
+            let setup = http_get(pub_p, "/auth/setup")
+            assert setup.status == 200u16
+            assert test_body_str(setup).contains("t3bridge://config?url=")
+
+            let pk_page = http_get(pub_p, "/auth/passkey")
+            assert pk_page.status == 200u16
+            assert test_body_str(pk_page).contains("T3 Phone Bridge")
+
+            let vw = http_get(ctl_p, "/view")
+            assert vw.status == 200u16
+            assert test_body_str(vw).contains("/stream.mjpg")
+
+            // 2. Unauth WS upgrade must return 401
+            assert ws_connect(pub_p, "/ws/bridge").is_err()
+            assert ws_connect(pub_p, "/ws/bridge?token=bad.jwt.sig").is_err()
+
+            // 3. Wrong PIN -> 401; right PIN -> 200 + jwt + refresh + redirectUrl
+            let bad_pin = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"0000\"}")
+            assert bad_pin.status == 401u16
+
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"4242\",\"redirect\":\"t3bridge://auth\"}")
+            assert pin_r.status == 200u16
+            let pin_doc = parse_json_doc(test_body_str(pin_r))
+            let jwt = node_field_str(pin_doc.root(), "jwt")
+            let refresh = node_field_str(pin_doc.root(), "refresh")
+            let redir_url = node_field_str(pin_doc.root(), "redirectUrl")
+            assert redir_url.starts_with("t3bridge://auth?jwt=")
+            assert redir_url.ends_with("&refresh=${refresh}")
+
+            // Refresh token cannot open /ws/bridge
+            assert ws_connect(pub_p, "/ws/bridge?token=${refresh}").is_err()
+
+            // POST /auth/refresh rotates both tokens via JSON AND Bearer
+            let ref1 = http_post_json(pub_p, "/auth/refresh", "{\"refresh\":\"${refresh}\"}")
+            assert ref1.status == 200u16
+            let ref1_doc = parse_json_doc(test_body_str(ref1))
+            let jwt2 = node_field_str(ref1_doc.root(), "jwt")
+            let refresh2 = node_field_str(ref1_doc.root(), "refresh")
+            assert jwt2 != jwt
+            assert refresh2 != refresh
+
+            let bhdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [
+                t3_bridge_gateway.protocol.HeaderPair { name: "Authorization", value: "Bearer ${refresh2}" }
+            ]
+            let empty_b: Vec<u8> = Vec.new()
+            let ref2 = http_call(pub_p, "POST", "/auth/refresh", bhdrs, empty_b)
+            assert ref2.status == 200u16
+            let ref2_doc = parse_json_doc(test_body_str(ref2))
+            let jwt3 = node_field_str(ref2_doc.root(), "jwt")
+            assert jwt3 != jwt2
+
+            // 4. Before phone connects, WDA proxy returns 503 after hold
+            let pre_wda = http_get(wda_p, "/status")
+            assert pre_wda.status == 503u16
+
+            // 5. Connect authenticated mock phone
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt3}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"TestPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\"}")
+            let fake_jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0xaau8, 0xbbu8, 0xccu8, 0xffu8, 0xd9u8]
+            let frame_bin = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 603u32, 1311u32, fake_jpeg)
+            assert ws_send_binary(ws, frame_bin)
+            assert ws_send_text(ws, "{\"type\":\"syslog\",\"lines\":[\"line one\",\"line two\"]}")
+            let pong_ts = t3_bridge_gateway.auth.unix_ms() - 42u64
+            assert ws_send_text(ws, "{\"type\":\"pong\",\"ts\":${pong_ts}}")
+
+            std.time.sleep(std.time.millis(60i64))
+
+            // 6. Verify /status, /frame.jpg, /frame, /syslog
+            let st_r = http_get(ctl_p, "/status")
+            assert st_r.status == 200u16
+            assert test_header(st_r, "X-Bridge-RTT-Ms").is_some()
+            let st_doc = parse_json_doc(test_body_str(st_r))
+            assert node_field_bool(st_doc.root(), "bridgeConnected")
+            assert node_field_str(st_doc.root(), "device") == "TestPhone"
+            assert node_field_bool(st_doc.root(), "wdaReady")
+            assert node_field_bool(st_doc.root(), "wdaAuthorized")
+            assert node_field_u64(st_doc.root(), "framesReceived") == 1u64
+            assert node_field_u64(st_doc.root(), "syslogLines") == 2u64
+            assert node_field_u64(st_doc.root(), "wsConnects") == 1u64
+            assert node_field_u64(st_doc.root(), "authRejects") == 3u64
+
+            let fr = http_get(ctl_p, "/frame.jpg")
+            assert fr.status == 200u16
+            assert test_header(fr, "X-Frame-Width") == .Some("603")
+            assert test_header(fr, "X-Frame-Height") == .Some("1311")
+            assert fr.body.len() == 9u64
+            assert fr.body[0u64] == 0xffu8
+
+            let log_r = http_get(ctl_p, "/syslog?tail=10")
+            assert log_r.status == 200u16
+            let log_doc = parse_json_doc(test_body_str(log_r))
+            assert node_field_u64(log_doc.root(), "count") == 2u64
+
+            // 7. Proxy GET /screenshot.jpg (binary image/jpeg)
+            let wda_shot_task = fork {
+                http_get(wda_p, "/screenshot.jpg")
+            }
+            let act_msg = parse_json_doc(ws_recv_text(mut ws, 2000u64))
+            assert node_field_str(act_msg.root(), "type") == "agent_state"
+            assert node_field_str(act_msg.root(), "state") == "acting"
+            assert node_field_str(act_msg.root(), "action") == "screenshot"
+
+            let req_msg = parse_json_doc(ws_recv_text(mut ws, 2000u64))
+            assert node_field_str(req_msg.root(), "type") == "http_req"
+            assert node_field_str(req_msg.root(), "path") == "/screenshot.jpg"
+            let req_id = node_field_str(req_msg.root(), "id")
+            let jpeg_b64 = std.enc.base64_str(fake_jpeg, .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${req_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"image/jpeg\"]],\"body_b64\":\"${jpeg_b64}\"}")
+
+            let shot_resp = std.tasks.Task.join_ok(move wda_shot_task)
+            assert shot_resp.status == 200u16
+            assert test_header(shot_resp, "Content-Type") == .Some("image/jpeg")
+            assert shot_resp.body.len() == 9u64
+            assert shot_resp.body[0u64] == 0xffu8 && shot_resp.body[8u64] == 0xd9u8
+
+            let cook_msg = parse_json_doc(ws_recv_text(mut ws, 2000u64))
+            assert node_field_str(cook_msg.root(), "state") == "cooking"
+
+            // 8. POST /stop sends {"type":"stop"} to phone
+            let stop_r = http_post_json(ctl_p, "/stop", "{}")
+            assert stop_r.status == 200u16
+            assert test_body_str(stop_r).contains("\"stopSent\":true")
+            let stop_ws_msg = parse_json_doc(ws_recv_text(mut ws, 2000u64))
+            assert node_field_str(stop_ws_msg.root(), "type") == "stop"
+
+            ws_close_fd(ws)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e handoff replace close without stop and heal status refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e2-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("9999"), 1500u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"9999\"}")
+            let pin_d = parse_json_doc(test_body_str(pin_r))
+            let jwt = node_field_str(pin_d.root(), "jwt")
+
+            let ws1 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws1, "{\"type\":\"hello\",\"device\":\"TestPhone\",\"ios\":\"18.7.8\",\"wdaReady\":false,\"wdaAuthorized\":false,\"transport\":\"inproc_unauth\"}")
+            std.time.sleep(std.time.millis(40i64))
+
+            let tap_task = fork {
+                http_post_json(wda_p, "/session/s1/wda/tap/0", "{\"x\":5,\"y\":5}")
+            }
+            let _ = ws_recv_text(mut ws1, 2000u64) // acting
+            let _ = ws_recv_text(mut ws1, 2000u64) // http_req on ws1
+
+            // ws2 replaces ws1
+            let ws2 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            let old_msg = ws_recv_msg(mut ws1, 2000u64)
+            assert old_msg.is_some()
+            if old_msg is .Some(m) {
+                match m {
+                    .Close { code, reason } => {
+                        assert code == 1000u16
+                        assert reason == "replaced"
+                    }
+                    _ => { assert false }
+                }
+            }
+            ws_close_fd(ws1)
+
+            // ws2 receives replayed agent_state(acting, tap) and retried http_req!
+            let r_act = parse_json_doc(ws_recv_text(mut ws2, 2000u64))
+            assert node_field_str(r_act.root(), "state") == "acting"
+            let r_req = parse_json_doc(ws_recv_text(mut ws2, 2000u64))
+            assert node_field_str(r_req.root(), "type") == "http_req"
+            assert node_field_str(r_req.root(), "path") == "/session/s1/wda/tap/0"
+            let rid = node_field_str(r_req.root(), "id")
+            let ok_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"tapped\":true}}"), .Standard)
+            assert ws_send_text(ws2, "{\"type\":\"http_resp\",\"id\":\"${rid}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${ok_b64}\"}")
+
+            let tap_resp = std.tasks.Task.join_ok(move tap_task)
+            assert tap_resp.status == 200u16
+            assert test_body_str(tap_resp).contains("\"tapped\":true")
+            let _ = ws_recv_text(mut ws2, 2000u64) // cooking
+
+            // /heal?interactive=1 updates cached wdaReady/wdaAuthorized/transport immediately!
+            assert ws_send_text(ws2, "{\"type\":\"hello\",\"device\":\"TestPhone\",\"ios\":\"18.7.8\",\"wdaReady\":false,\"wdaAuthorized\":false,\"transport\":\"inproc_unauth\"}")
+            std.time.sleep(std.time.millis(30i64))
+
+            let heal_task = fork {
+                http_post_json(ctl_p, "/heal?interactive=1", "{}")
+            }
+            let h_req = parse_json_doc(ws_recv_text(mut ws2, 2000u64))
+            assert node_field_str(h_req.root(), "path") == "/wda/heal?interactive=1"
+            let hid = node_field_str(h_req.root(), "id")
+            let heal_b64 = std.enc.base64_str(std.bytes.of_str("{\"healed\":true,\"authorized\":true,\"value\":{\"healed\":true,\"authorized\":true}}"), .Standard)
+            assert ws_send_text(ws2, "{\"type\":\"http_resp\",\"id\":\"${hid}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${heal_b64}\"}")
+
+            let heal_resp = std.tasks.Task.join_ok(move heal_task)
+            assert heal_resp.status == 200u16
+            let hdoc = parse_json_doc(test_body_str(heal_resp))
+            assert node_field_bool(hdoc.root(), "ok")
+            assert node_field_bool(hdoc.root(), "interactive")
+            if hdoc.root().get("status") is .Some(hst) {
+                assert node_field_bool(hst, "wdaReady")
+                assert node_field_bool(hst, "wdaAuthorized")
+                assert node_field_str(hst, "transport") == "inproc_wda"
+            } else {
+                assert false
+            }
+
+            // /agent-state POST & validation
+            let bad_ag = http_post_json(ctl_p, "/agent-state", "{\"state\":\"bogus\"}")
+            assert bad_ag.status == 400u16
+            let good_ag = http_post_json(ctl_p, "/agent-state", "{\"state\":\"needs_user\",\"summary\":\"Confirm\",\"action\":\"tap\",\"targetApp\":\"Settings\"}")
+            assert good_ag.status == 200u16
+            let ag_ws = parse_json_doc(ws_recv_text(mut ws2, 2000u64))
+            assert node_field_str(ag_ws.root(), "state") == "needs_user"
+            assert node_field_str(ag_ws.root(), "targetApp") == "Settings"
+
+            ws_close_fd(ws2)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e mjpg skips non-jpeg and wda hold survives reconnect then 502 on drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e3-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("7777"), 500u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"7777\"}")
+            let jwt = node_field_str(parse_json_doc(test_body_str(pin_r)).root(), "jwt")
+
+            let ws1 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+
+            // Send H.264 frame first, then connect /stream.mjpg, then send JPEG frame
+            let h264: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+            assert ws_send_binary(ws1, t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_H264, 603u32, 1311u32, h264))
+            std.time.sleep(std.time.millis(30i64))
+
+            let mjpg_fd = connect_local(ctl_p)
+            assert mjpg_fd >= 0i32
+            assert send_all_raw(mjpg_fd, std.bytes.of_str("GET /stream.mjpg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+            std.time.sleep(std.time.millis(30i64))
+
+            let jpeg_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x11u8, 0x22u8, 0xffu8, 0xd9u8]
+            assert ws_send_binary(ws1, t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 603u32, 1311u32, jpeg_bytes))
+
+            let mjpg_rx = std.bytes.Bytes.with_capacity(4096u64)
+            let has_jpeg = false
+            let tries: u64 = 0u64
+            while !has_jpeg && tries < 4u64 {
+                let got = recv_some_timeout(mjpg_fd, mut mjpg_rx, 2000u64)
+                assert got > 0i64
+                let mv = mjpg_rx.view_of()
+                let k: u64 = 0u64
+                while k + 3u64 < mv.len {
+                    if mv[k] == 0xffu8 && mv[k + 1u64] == 0xd8u8 && mv[k + 2u64] == 0xffu8 && mv[k + 3u64] == 0xe0u8 {
+                        has_jpeg = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                tries = tries + 1u64
+            }
+            assert has_jpeg
+            close_fd(mjpg_fd)
+
+            // Disconnect ws1, fire WDA GET /elements while disconnected, reconnect 100ms later -> succeeds!
+            ws_close_fd(ws1)
+            std.time.sleep(std.time.millis(40i64))
+
+            let el_task = fork {
+                http_get(wda_p, "/elements")
+            }
+            std.time.sleep(std.time.millis(100i64))
+            let ws2 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            let _ = ws_recv_text(mut ws2, 2000u64) // acting(source)
+            let el_req = parse_json_doc(ws_recv_text(mut ws2, 2000u64))
+            assert node_field_str(el_req.root(), "path") == "/elements"
+            let el_id = node_field_str(el_req.root(), "id")
+            let el_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":[{\"name\":\"OK\"}]}"), .Standard)
+            assert ws_send_text(ws2, "{\"type\":\"http_resp\",\"id\":\"${el_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${el_b64}\"}")
+            let el_resp = std.tasks.Task.join_ok(move el_task)
+            assert el_resp.status == 200u16
+            assert test_body_str(el_resp).contains("\"OK\"")
+            let _ = ws_recv_text(mut ws2, 2000u64) // cooking
+
+            // In-flight POST /wda/batch where ws2 drops and never reconnects within wda_hold -> 502!
+            let batch_task = fork {
+                http_post_json(wda_p, "/wda/batch", "{\"actions\":[]}")
+            }
+            let _ = ws_recv_text(mut ws2, 2000u64) // acting(tap)
+            let _ = ws_recv_text(mut ws2, 2000u64) // http_req
+            ws_close_fd(ws2)
+
+            let batch_resp = std.tasks.Task.join_ok(move batch_task)
+            assert batch_resp.status == 502u16
+            assert test_body_str(batch_resp).contains("Phone bridge closed before responding")
+
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e webauthn passkey http registration and login flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e4-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, _wda_p, _ctl_p)) = make_ephemeral_server(tmp.path(), move .None, 200u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let reg_start = http_post_json(pub_p, "/auth/register/start", "{\"label\":\"Phone\",\"redirect\":\"t3bridge://auth\"}")
+            assert reg_start.status == 200u16
+            let reg_ch = node_field_str(parse_json_doc(test_body_str(reg_start)).root(), "challenge")
+
+            let d: [u8; 32] = [
+                0x21u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+                0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+                0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8,
+                0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8, 0x12u8,
+            ]
+            let pub_pt = std.bytes.Bytes.with_capacity(65u64)
+            tls.p256_public(d, mut pub_pt)
+            let pv = pub_pt.view_of()
+            let cred_id = std.bytes.of_str("http-e2e-cred")
+            let cred_b64u = std.enc.base64_str(cred_id, .UrlNoPad)
+
+            let cose_enc = cbor.Encoder.new()
+            cose_enc.map(5u64)
+            cose_enc.i64(1i64)
+            cose_enc.i64(2i64)
+            cose_enc.i64(3i64)
+            cose_enc.i64(-7i64)
+            cose_enc.i64(-1i64)
+            cose_enc.i64(1i64)
+            cose_enc.i64(-2i64)
+            cose_enc.bytes(pv[1u64..33u64])
+            cose_enc.i64(-3i64)
+            cose_enc.bytes(pv[33u64..65u64])
+            let cose_b = cbor.Encoder.finish(move cose_enc)
+
+            let rp_hash = std.crypto.sha256(std.bytes.of_str("127.0.0.1"))
+            let ad = std.bytes.Bytes.with_capacity(160u64)
+            for i in 0..32 { ad.push_byte(rp_hash[i]) }
+            ad.push_byte(0x45u8)
+            ad.push_u32_be(1u32)
+            for _ in 0..16 { ad.push_byte(0u8) }
+            ad.push_u16_be(cred_id.len().to_u16())
+            ad.push_bytes(cred_id)
+            ad.push_bytes(cose_b)
+
+            let att_enc = cbor.Encoder.new()
+            att_enc.map(3u64)
+            att_enc.text("fmt")
+            att_enc.text("none")
+            att_enc.text("authData")
+            att_enc.bytes(ad.view_of())
+            att_enc.text("attStmt")
+            att_enc.map(0u64)
+            let att_b = cbor.Encoder.finish(move att_enc)
+
+            let origin = "http://127.0.0.1:${pub_p}"
+            let cdj = std.enc.base64_str(std.bytes.of_str("{\"type\":\"webauthn.create\",\"challenge\":\"${reg_ch}\",\"origin\":\"${origin}\"}"), .UrlNoPad)
+            let att_b64u = std.enc.base64_str(att_b, .UrlNoPad)
+            let reg_fin = http_post_json(pub_p, "/auth/register/finish", "{\"id\":\"${cred_b64u}\",\"clientDataJSON\":\"${cdj}\",\"attestationObject\":\"${att_b64u}\",\"label\":\"Phone\"}")
+            assert reg_fin.status == 200u16
+            let reg_doc = parse_json_doc(test_body_str(reg_fin))
+            assert node_field_bool(reg_doc.root(), "ok")
+
+            // Second registration without enroll token MUST return 403
+            let reg_dup = http_post_json(pub_p, "/auth/register/start", "{}")
+            assert reg_dup.status == 403u16
+
+            // Login over HTTP
+            let log_start = http_post_json(pub_p, "/auth/login/start", "{}")
+            assert log_start.status == 200u16
+            let log_ch = node_field_str(parse_json_doc(test_body_str(log_start)).root(), "challenge")
+
+            let l_cdj_raw = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${log_ch}\",\"origin\":\"${origin}\"}")
+            let l_ad = std.bytes.Bytes.with_capacity(37u64)
+            for i in 0..32 { l_ad.push_byte(rp_hash[i]) }
+            l_ad.push_byte(0x05u8)
+            l_ad.push_u32_be(2u32)
+
+            let l_chash = std.crypto.sha256(l_cdj_raw)
+            let l_msg = std.bytes.Bytes.with_capacity(69u64)
+            l_msg.push_bytes(l_ad.view_of())
+            for i in 0..32 { l_msg.push_byte(l_chash[i]) }
+            let l_mhash = std.crypto.sha256(l_msg.view_of())
+            let l_dig = std.bytes.Bytes.with_capacity(32u64)
+            for i in 0..32 { l_dig.push_byte(l_mhash[i]) }
+            let l_der = tls.ecdsa_p256_sign(d, l_dig.view_of())
+
+            let l_cdj_b64 = std.enc.base64_str(l_cdj_raw, .UrlNoPad)
+            let l_ad_b64 = std.enc.base64_str(l_ad.view_of(), .UrlNoPad)
+            let l_sig_b64 = std.enc.base64_str(l_der, .UrlNoPad)
+            let log_fin = http_post_json(pub_p, "/auth/login/finish", "{\"id\":\"${cred_b64u}\",\"clientDataJSON\":\"${l_cdj_b64}\",\"authenticatorData\":\"${l_ad_b64}\",\"signature\":\"${l_sig_b64}\"}")
+            assert log_fin.status == 200u16
+            let jwt = node_field_str(parse_json_doc(test_body_str(log_fin)).root(), "jwt")
+
+            // JWT minted from real Passkey login opens /ws/bridge!
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            ws_close_fd(ws)
+
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e paused and locked privacy shield clears frame drops binary and returns 423" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e-hold-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, _wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("9999"), 200u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let tok_resp = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"9999\"}")
+            assert tok_resp.status == 200u16
+            let jwt = node_field_str(parse_json_doc(test_body_str(tok_resp)).root(), "jwt")
+
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+
+            // 1. Live session: hello(paused=false, locked=false) + JPEG binary frame -> 200 on /frame and /frame.jpg
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":false,\"locked\":false}")
+            let jpg1: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+            let pkt1 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg1)
+            assert ws_send_binary(ws, pkt1)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st0 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert !node_field_bool(st0.root(), "paused")
+            assert !node_field_bool(st0.root(), "locked")
+            let f_live = http_get(ctl_p, "/frame.jpg")
+            assert f_live.status == 200u16
+            assert f_live.body.len() == 4u64
+
+            // 2. User pauses session -> clears cached frame, drops incoming binary frames, 423 Locked on /frame & /frame.jpg
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":true,\"locked\":false}")
+            let jpg2: [u8; 4] = [0xFFu8, 0xD8u8, 0xAAu8, 0xD9u8]
+            let pkt2 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg2)
+            assert ws_send_binary(ws, pkt2)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st_paused = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_paused.root(), "paused")
+            assert !node_field_bool(st_paused.root(), "locked")
+
+            let f_p1 = http_get(ctl_p, "/frame")
+            assert f_p1.status == 423u16
+            assert test_body_str(f_p1).contains("\"paused_by_user\"")
+            let f_p2 = http_get(ctl_p, "/frame.jpg")
+            assert f_p2.status == 423u16
+            assert test_body_str(f_p2).contains("\"paused_by_user\"")
+
+            // 3. Phone locks -> device_locked takes precedence, incoming frames still dropped, 423 Locked
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":true,\"locked\":true}")
+            assert ws_send_binary(ws, pkt2)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st_locked = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_locked.root(), "paused")
+            assert node_field_bool(st_locked.root(), "locked")
+
+            let f_l = http_get(ctl_p, "/frame.jpg")
+            assert f_l.status == 423u16
+            assert test_body_str(f_l).contains("\"device_locked\"")
+
+            // 4. Resume + unlock -> cached frame stays wiped (204), then fresh post-resume frame serves 200
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":false,\"locked\":false}")
+            std.time.sleep(std.time.millis(30i64))
+            let f_empty = http_get(ctl_p, "/frame")
+            assert f_empty.status == 204u16
+
+            let jpg3: [u8; 4] = [0xFFu8, 0xD8u8, 0xBBu8, 0xD9u8]
+            let pkt3 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg3)
+            assert ws_send_binary(ws, pkt3)
+            std.time.sleep(std.time.millis(30i64))
+            let f_fresh = http_get(ctl_p, "/frame.jpg")
+            assert f_fresh.status == 200u16
+            assert f_fresh.body.len() == 4u64 && f_fresh.body[2u64] == 0xBBu8
+
+            ws_close_fd(ws)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "chaos hardening: chunked overflow smuggling unmasked ws challenge cap and ring syslog" {
+    provide { std.sys.Host } {
+        // 1. Chunked u64 overflow must never trap
+        let ovf1 = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(ovf1, 1048576u64) is .TooLarge
+
+        let ovf2 = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(ovf2, 1048576u64) is .BadRequest
+
+        // 2. Corrupt chunk payload terminator (XX instead of CRLF) rejected with 400
+        let bad_term = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\ne\r\n{\"pin\":\"1234\"}XX0\r\n\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(bad_term, 1048576u64) is .BadRequest
+
+        // 3. HTTP request smuggling rejected with 400
+        let dup_cl = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 14\r\n\r\n{\"pin\":\"1234\"}")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(dup_cl, 1048576u64) is .BadRequest
+
+        let te_cl = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 14\r\n\r\n0\r\n\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(te_cl, 1048576u64) is .BadRequest
+
+        // 4. RFC 6455: reject unmasked client WS frame and non-zero RSV bits
+        let frag = t3_bridge_gateway.http_wire.WsFragmentState.new()
+        let unmasked: [u8; 4] = [0x81u8, 0x02u8, 0x68u8, 0x69u8]
+        assert t3_bridge_gateway.http_wire.try_decode_ws_message(unmasked, mut frag) is .Error { .. }
+
+        let bad_rsv: [u8; 8] = [0xc1u8, 0x82u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x68u8, 0x69u8]
+        assert t3_bridge_gateway.http_wire.try_decode_ws_message(bad_rsv, mut frag) is .Error { .. }
+
+        // 5. Challenge map capped at 256 entries
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-cap-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(tmp.path(), "127.0.0.1", "http://127.0.0.1", 1800u64, move .None, move .None) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let k: u64 = 0u64
+        while k < 300u64 {
+            assert auth.issue_challenge(.Register, "", "Phone").is_ok()
+            k = k + 1u64
+        }
+        assert auth.challenges.len() == 256u64
+
+        // 6. Syslog O(1) circular ring preserves exact chronological order after wrap
+        let cfg = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: "127.0.0.1:0",
+            wda_addr: "127.0.0.1:0",
+            ctl_addr: "127.0.0.1:0",
+            public_url: "http://127.0.0.1",
+            gateway_wss_url: "ws://127.0.0.1/ws/bridge",
+            rp_id: "127.0.0.1",
+            origin: "http://127.0.0.1",
+            wda_timeout_ns: 5_000_000_000u64,
+            wda_hold_ns: 0u64,
+            jwt_ttl_sec: 1800u64,
+            dev_pin_enabled: false,
+        }
+        let st = t3_bridge_gateway.state.GatewayState.new(move cfg, move auth, 0u64)
+        let batch: Vec<str> = Vec.with_capacity(2500u64)
+        let si: u64 = 0u64
+        while si < 2500u64 {
+            batch.push("line-${si}")
+            si = si + 1u64
+        }
+        st.push_syslog(batch)
+        assert st.syslog_total == 2500u64
+        assert st.syslog.len() == 2000u64
+        let tail_json = t3_bridge_gateway.routes_ctl.build_syslog_json(st, .Some(3u64))
+        assert tail_json.contains("\"line-2497\",\"line-2498\",\"line-2499\"")
+        let all_json = t3_bridge_gateway.routes_ctl.build_syslog_json(st, .None)
+        assert all_json.contains("\"lines\":[\"line-500\",")
+
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}

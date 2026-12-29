@@ -15,6 +15,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return URLSession(configuration: config)
     }()
 
+    /// Frames were dropped since the last upload. Touched only on ReplayKit's callback thread.
+    private var wasHeld = false
     private var uploadInFlight = false
     private let stateLock = NSLock()
 
@@ -45,10 +47,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
+        guard !ScreenHold.isHeld else {
+            wasHeld = true
+            return
+        }
         guard tryAcquireBusySlot() else { return }
+        let resuming = wasHeld
+        wasHeld = false
 
         queue.async { [weak self] in
             guard let self else { return }
+            // Send the first frame after a hold even if the screen has not changed since.
+            if resuming { self.encoder.reset() }
 
             if self.encoder.isDisconnectedProbeDue() {
                 self.sendProbePing()
@@ -56,6 +66,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
 
             guard let frame = autoreleasepool(invoking: { self.encoder.process(sampleBuffer: sampleBuffer) }) else {
+                self.setUploadInFlight(false)
+                return
+            }
+            // Paused while this frame was being encoded.
+            guard !ScreenHold.isHeld else {
+                self.encoder.reset()
                 self.setUploadInFlight(false)
                 return
             }

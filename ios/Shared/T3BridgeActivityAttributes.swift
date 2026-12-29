@@ -8,7 +8,8 @@ struct T3BridgeActivityAttributes: ActivityAttributes {
         var summary: String
         var action: String
         var wdaReady: Bool
-        var rttMs: UInt64?
-        var sessionEndsAt: Date?
+        /// The span the ring drains over: the sign-in lease, or the Auto-Off wait while asleep.
+        /// iOS animates it from these two dates, so the countdown itself never needs an update.
+        var countdown: ClosedRange<Date>?
     }
 }

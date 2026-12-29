@@ -159,47 +159,44 @@ struct ContentView: View {
 
     // MARK: Actions
 
-    @ViewBuilder
     private var primaryAction: some View {
-        if controller.phase == .authExpired {
-            HStack(spacing: 10) {
+        HStack(spacing: 10) {
+            if controller.phase == .authExpired {
                 Button {
                     Task { await controller.signInWithPasskey() }
                 } label: {
                     PrimaryPill(title: "Use Passkey", symbol: "person.badge.key.fill", busy: controller.isBusy)
                 }
                 .disabled(controller.isBusy)
-                if controller.isSessionActive {
-                    Button { controller.stopSession() } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.headline)
-                            .foregroundStyle(T3Palette.coral)
-                            .frame(width: 58, height: 58)
-                            .background(T3Palette.coral.opacity(0.16), in: Circle())
-                    }
-                    .accessibilityLabel("Stop session")
+            } else if controller.isSessionActive {
+                Button { controller.togglePause() } label: {
+                    PrimaryPill(
+                        title: controller.isPaused ? "Resume" : "Pause",
+                        symbol: controller.isPaused ? "play.fill" : "pause.fill",
+                        tint: controller.isPaused ? nil : T3Palette.amber
+                    )
                 }
-            }
-            .buttonStyle(.plain)
-        } else {
-            Button {
-                if controller.isSessionActive {
-                    controller.stopSession()
-                } else {
+            } else {
+                Button {
                     Task { await controller.startSession() }
+                } label: {
+                    PrimaryPill(title: "Start", symbol: "play.fill", busy: controller.isBusy)
                 }
-            } label: {
-                PrimaryPill(
-                    title: controller.isSessionActive ? "Stop" : "Start",
-                    symbol: controller.isSessionActive ? "stop.fill" : "play.fill",
-                    quiet: controller.isSessionActive,
-                    busy: controller.isBusy
-                )
+                .disabled(controller.isBusy)
+                .accessibilityLabel("Start session")
             }
-            .buttonStyle(.plain)
-            .disabled(controller.isBusy)
-            .accessibilityLabel(controller.isSessionActive ? "Stop session" : "Start session")
+            if controller.isSessionActive {
+                Button { controller.stopSession() } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.headline)
+                        .foregroundStyle(T3Palette.coral)
+                        .frame(width: 58, height: 58)
+                        .background(T3Palette.coral.opacity(0.16), in: Circle())
+                }
+                .accessibilityLabel("Stop session")
+            }
         }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

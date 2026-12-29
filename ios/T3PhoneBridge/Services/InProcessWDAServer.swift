@@ -61,9 +61,35 @@ private actor InProcessHealCoordinator {
     }
 }
 
+enum WDAActivity {
+    /// The core's own periodic `/status` check.
+    case heartbeat
+    case requestBegan
+    case requestFinished
+}
+
 private enum WDAResponse {
     case json(Int, [String: Any])
     case binary(Int, String, Data)
+}
+
+/// `observe` in `/wda/batch`: {"mode":..., "maxDim":..., "quality":...} or just the mode.
+private struct BatchObserve {
+    var wantsJPEG = false
+    var wantsElements = false
+    var maxDim = 480
+    var quality = 0.55
+
+    var wantsScreen: Bool { wantsJPEG || wantsElements }
+
+    init(_ raw: Any?) {
+        let options = raw as? [String: Any]
+        let mode = ((options?["mode"] as? String) ?? (raw as? String) ?? "none").lowercased()
+        wantsJPEG = ["jpeg", "jpg", "both"].contains(mode)
+        wantsElements = ["elements", "both"].contains(mode)
+        if let value = (options?["maxDim"] as? NSNumber)?.intValue { maxDim = value }
+        if let value = ((options?["quality"] as? NSNumber) ?? (options?["q"] as? NSNumber))?.doubleValue { quality = value }
+    }
 }
 
 private struct CachedElementRef {
@@ -79,8 +105,11 @@ private struct CachedElementRef {
 final class InProcessWDAServer {
     private let port: UInt16
     private let driver: InProcessAutomationDriverProtocol
+    private let gate: AgentGate
     private let queue = DispatchQueue(label: "dev.t3bridge.inprocess-wda", qos: .userInteractive)
     private var listener: NWListener?
+    /// Touched only on `queue`. Cancelling a listener leaves its accepted connections open.
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
     private let elementsLock = NSLock()
@@ -89,10 +118,15 @@ final class InProcessWDAServer {
     private let healCoordinator = InProcessHealCoordinator()
     var onPrepareHeal: (@Sendable () async -> Void)?
     var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
+    /// Called on arbitrary threads for every request, which is how the app learns that something
+    /// happened without polling: the core checks `/status` every few seconds, and every agent action
+    /// arrives here right after the gateway announced it.
+    var onActivity: (@Sendable (WDAActivity) -> Void)?
 
-    init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol) {
+    init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol, gate: AgentGate) {
         self.port = port
         self.driver = driver
+        self.gate = gate
     }
 
     var isListening: Bool {
@@ -131,6 +165,11 @@ final class InProcessWDAServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        // Off means off: a kept-alive connection must not reach the phone after the session.
+        queue.async { [self] in
+            connections.values.forEach { $0.cancel() }
+            connections = [:]
+        }
     }
 
     private func currentSessionID() -> String {
@@ -140,6 +179,14 @@ final class InProcessWDAServer {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        connections[id] = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed: self?.connections[id] = nil
+            default: break
+            }
+        }
         connection.start(queue: queue)
         readRequest(connection: connection, buffer: Data())
     }
@@ -165,7 +212,7 @@ final class InProcessWDAServer {
                         headers[k] = v
                     }
                 }
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                let contentLength = max(0, Int(headers["content-length"] ?? "0") ?? 0)
                 let bodyStart = headerRange.upperBound
                 if next.count - bodyStart >= contentLength || isComplete {
                     let bodyEnd = min(bodyStart + contentLength, next.count)
@@ -183,7 +230,10 @@ final class InProcessWDAServer {
                     let keepAlive = !isComplete && (isHTTP10 ? connHeader.contains("keep-alive") : !connHeader.contains("close"))
 
                     Task {
+                        let isHeartbeat = method == "GET" && path == "/status"
+                        if !isHeartbeat { self.onActivity?(.requestBegan) }
                         let response = await self.route(method: method, path: path, query: query, body: body)
+                        self.onActivity?(isHeartbeat ? .heartbeat : .requestFinished)
                         self.sendResponse(
                             connection: connection,
                             response: response,
@@ -229,6 +279,7 @@ final class InProcessWDAServer {
         case 400: reason = "Bad Request"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 423: reason = "Locked"
         case 503: reason = "Service Unavailable"
         default: reason = "Internal Server Error"
         }
@@ -268,6 +319,28 @@ final class InProcessWDAServer {
                 "message": message
             ]
         ])
+    }
+
+    private func held(_ hold: AgentHold) -> WDAResponse {
+        .json(423, ["error": hold.code, "message": hold.message])
+    }
+
+    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source"]
+
+    /// Requests that move something on screen or reveal what is on it. `/wda/batch` and
+    /// `/wda/screen` decide for themselves.
+    private static func needsControl(method: String, path: String) -> Bool {
+        if method == "GET" { return observingPaths.contains(path) }
+        guard method == "POST" else { return false }
+        return path == "/actions"
+            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/"]
+                .contains(where: path.hasPrefix)
+    }
+
+    private static let passiveBatchOps: Set<String> = ["wait", "wait_settled"]
+
+    private static func batchOp(_ step: [String: Any]) -> String {
+        ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
     }
 
     private func decodeJSON(_ data: Data) -> [String: Any] {
@@ -373,6 +446,7 @@ final class InProcessWDAServer {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
             _ = try? await fetchAndCacheElements()
+            try gate.check()
             if let hit = lookupRef(ref) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
@@ -383,6 +457,7 @@ final class InProcessWDAServer {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
             _ = try? await fetchAndCacheElements()
+            try gate.check()
             if let hit = lookupLabel(label) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
@@ -484,13 +559,21 @@ final class InProcessWDAServer {
         let json = decodeJSON(body)
         let qParams = parseQuery(query)
 
+        // Answer before any driver work. The driver checks again around each event and capture.
+        if Self.needsControl(method: method, path: normalizedPath), let hold = gate.snapshot.hold {
+            return held(hold)
+        }
+
         do {
             switch (method, normalizedPath) {
             case ("GET", "/status"):
                 let size = driver.windowSizePoints()
                 let authorized = driver.isAuthorized
                 let ready = driver.isReady && authorized
-                let stateStr = ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready")
+                let gateState = gate.snapshot
+                // `ready` keeps describing the driver, so a pause never looks like something to heal.
+                let stateStr = gateState.hold?.state
+                    ?? (ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready"))
                 var statusPayload = diagnosticFields()
                 statusPayload["ready"] = ready
                 statusPayload["inProcess"] = true
@@ -498,6 +581,8 @@ final class InProcessWDAServer {
                 statusPayload["authorized"] = authorized
                 statusPayload["authProbed"] = driver.hasProbedAuthorization
                 statusPayload["state"] = stateStr
+                statusPayload["paused"] = gateState.isPaused
+                statusPayload["locked"] = gateState.isLocked
                 statusPayload["os"] = [
                     "name": "iOS",
                     "version": UIDevice.current.systemVersion
@@ -551,6 +636,19 @@ final class InProcessWDAServer {
                 return ok(b64, sessionId: sid)
 
             case ("GET", "/elements"), ("GET", "/wda/screen"):
+                let gateState = gate.snapshot
+                if let hold = gateState.hold {
+                    // Only `/wda/screen` gets here while held: its size stays readable, its content does not.
+                    let size = driver.windowSizePoints()
+                    return .json(200, [
+                        "pts": [Int(size.width.rounded()), Int(size.height.rounded())],
+                        "elements": [],
+                        "timedOut": false,
+                        "paused": gateState.isPaused,
+                        "locked": gateState.isLocked,
+                        "state": hold.state
+                    ])
+                }
                 try await driver.ensureSession()
                 let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
                 let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
@@ -651,8 +749,14 @@ final class InProcessWDAServer {
                 return ok(NSNull(), sessionId: sid)
 
             case ("POST", "/wda/batch"):
+                let steps = (json["steps"] as? [[String: Any]]) ?? []
+                let observe = BatchObserve(json["observe"])
+                if let hold = gate.snapshot.hold,
+                   observe.wantsScreen || steps.contains(where: { !Self.passiveBatchOps.contains(Self.batchOp($0)) }) {
+                    return held(hold)
+                }
                 try await driver.ensureSession()
-                return await handleBatch(json: json)
+                return await handleBatch(json: json, steps: steps, observe: observe)
 
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
@@ -754,11 +858,20 @@ final class InProcessWDAServer {
                 return .json(code, obj)
 
             case ("GET", "/wda/locked"):
-                return ok(false, sessionId: sid)
+                let gateState = gate.snapshot
+                return .json(200, [
+                    "sessionId": sid,
+                    "value": gateState.isLocked,
+                    "locked": gateState.isLocked,
+                    "paused": gateState.isPaused,
+                    "state": gateState.hold?.state ?? "success"
+                ])
 
             default:
                 return fail(404, error: "unknown command", message: "\(method) \(path)")
             }
+        } catch let hold as AgentHold {
+            return held(hold)
         } catch {
             let nsErr = error as NSError
             if nsErr.domain == "XCTDaemonErrorDomain" && nsErr.code == 41 {
@@ -776,9 +889,8 @@ final class InProcessWDAServer {
         }
     }
 
-    private func handleBatch(json: [String: Any]) async -> WDAResponse {
+    private func handleBatch(json: [String: Any], steps: [[String: Any]], observe: BatchObserve) async -> WDAResponse {
         let batchStart = CFAbsoluteTimeGetCurrent()
-        let steps = (json["steps"] as? [[String: Any]]) ?? []
         let continueOnError = (json["continueOnError"] as? Bool) ?? false
 
         var results: [[String: Any]] = []
@@ -787,7 +899,7 @@ final class InProcessWDAServer {
 
         for (idx, step) in steps.enumerated() {
             let stepStart = CFAbsoluteTimeGetCurrent()
-            let op = ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
+            let op = Self.batchOp(step)
             var stepEntry: [String: Any] = ["i": idx, "op": op]
 
             do {
@@ -897,6 +1009,12 @@ final class InProcessWDAServer {
                 default:
                     throw InProcessWDAError(message: "Unsupported batch op '\(op)'")
                 }
+            } catch let hold as AgentHold {
+                // Taken over mid-batch: `continueOnError` must not talk past the person.
+                stepEntry["ok"] = false
+                stepEntry["error"] = hold.code
+                results.append(stepEntry)
+                return .json(423, ["error": hold.code, "message": hold.message, "results": results])
             } catch {
                 allOK = false
                 stepEntry["ok"] = false
@@ -910,18 +1028,6 @@ final class InProcessWDAServer {
             }
         }
 
-        // Parse optional observe block (supports object {"mode":..., "maxDim":..., "quality":...} or string shorthand).
-        var observeMode = "none"
-        var maxDim = 480
-        var quality = 0.55
-        if let obsDict = json["observe"] as? [String: Any] {
-            observeMode = ((obsDict["mode"] as? String) ?? "none").lowercased()
-            if let md = (obsDict["maxDim"] as? NSNumber)?.intValue { maxDim = md }
-            if let q = ((obsDict["quality"] as? NSNumber) ?? (obsDict["q"] as? NSNumber))?.doubleValue { quality = q }
-        } else if let obsStr = json["observe"] as? String {
-            observeMode = obsStr.lowercased()
-        }
-
         let size = driver.windowSizePoints()
         var response: [String: Any] = [
             "ok": allOK,
@@ -929,12 +1035,12 @@ final class InProcessWDAServer {
             "pts": [Int(size.width.rounded()), Int(size.height.rounded())]
         ]
 
-        if observeMode == "jpeg" || observeMode == "jpg" || observeMode == "both" {
-            if let jpegData = try? await driver.screenshotJPEG(maxDim: maxDim, quality: quality) {
+        if observe.wantsJPEG {
+            if let jpegData = try? await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality) {
                 response["jpeg_b64"] = jpegData.base64EncodedString()
             }
         }
-        if observeMode == "elements" || observeMode == "both" {
+        if observe.wantsElements {
             if let elemPayload = try? await fetchAndCacheElements() {
                 response["elements"] = elemPayload["elements"] ?? []
                 response["timedOut"] = elemPayload["timedOut"] ?? false
@@ -942,6 +1048,11 @@ final class InProcessWDAServer {
                 response["elements"] = []
                 response["timedOut"] = true
             }
+        }
+
+        if observe.wantsScreen, let hold = gate.snapshot.hold {
+            // Taken over while looking: the steps count, what was seen does not leave the phone.
+            return .json(423, ["error": hold.code, "message": hold.message, "results": results])
         }
 
         response["elapsedMs"] = Int(((CFAbsoluteTimeGetCurrent() - batchStart) * 1000.0).rounded())

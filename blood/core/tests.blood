@@ -1,0 +1,969 @@
+namespace t3bridge_core
+
+// ============================================================================
+// Unit & Loopback Integration Tests for Pure-Blood t3bridge_core
+// ============================================================================
+
+test "binary_frame_header_matches_contract" {
+    let payload: [u8; 4] = [0xFFu8, 0xD8u8, 0x00u8, 0xD9u8]
+    let pkt = encode_binary_frame(FRAME_KIND_JPEG, 1206u32, 2622u32, payload)
+    assert pkt.len() == 20u64
+    assert pkt[0u64] == 84u8 // 'T'
+    assert pkt[1u64] == 1u8
+    assert pkt[2u64] == 1u8
+    assert pkt[3u64] == 0u8
+    let .Some(hdr) = decode_binary_frame_header(pkt) else {
+        assert false
+        return
+    }
+    assert hdr.version == 1u8
+    assert hdr.kind == FRAME_KIND_JPEG
+    assert hdr.flags == 0u8
+    assert hdr.width == 1206u32
+    assert hdr.height == 2622u32
+    assert hdr.reserved == 0u32
+    assert pkt[16u64] == 0xFFu8
+    assert pkt[17u64] == 0xD8u8
+    assert pkt[18u64] == 0x00u8
+    assert pkt[19u64] == 0xD9u8
+}
+
+test "adaptive_profile_scales_down_on_poor_lte" {
+    let fast = compute_adaptive_profile(true, 45u64, 10u64)
+    assert fast.target_fps == 15u32 && fast.max_dim == 960u32 && fast.quality_str() == "0.65"
+
+    let med = compute_adaptive_profile(true, 220u64, 40u64)
+    assert med.target_fps == 6u32 && med.max_dim == 720u32 && med.quality_str() == "0.50"
+
+    let slow = compute_adaptive_profile(true, 500u64, 100u64)
+    assert slow.target_fps == 2u32 && slow.max_dim == 560u32 && slow.quality_str() == "0.42"
+
+    let bad = compute_adaptive_profile(true, 1200u64, 700u64)
+    assert bad.target_fps == 1u32 && bad.max_dim == 480u32 && bad.quality_str() == "0.35"
+
+    let offline = compute_adaptive_profile(false, 20u64, 5u64)
+    assert offline.target_fps == 1u32 && offline.max_dim == 480u32 && offline.quality_str() == "0.35"
+}
+
+test "parse_wda_status_health_distinguishes_unauthorized_inproc_from_ready" {
+    let unauth = std.bytes.of_str("{\"value\":{\"ready\":false,\"inProcess\":true,\"authorized\":false,\"pid\":4321,\"authError\":\"XCTDaemonErrorDomain(41): Not authorized for performing UI testing actions.\"}}")
+    let h1 = parse_wda_status_health(unauth)
+    assert h1.listening
+    assert h1.in_process
+    assert !h1.ready
+    assert !h1.authorized
+    assert h1.pid == .Some(4321u64)
+    assert h1.auth_error.contains("41")
+
+    // Legacy in-process build hardcoded ready=true without authorized -> must fail closed.
+    let legacy = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true}}")
+    let h2 = parse_wda_status_health(legacy)
+    assert h2.listening
+    assert h2.in_process
+    assert !h2.ready
+    assert !h2.authorized
+
+    // Authorized in-process build.
+    let ok_inproc = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true,\"authorized\":true,\"pid\":4321}}")
+    let h3 = parse_wda_status_health(ok_inproc)
+    assert h3.listening
+    assert h3.in_process
+    assert h3.ready
+    assert h3.authorized
+    assert h3.pid == .Some(4321u64)
+
+    // External WDA runner without inProcess/authorized keys.
+    let ext = std.bytes.of_str("{\"value\":{\"ready\":true,\"state\":\"success\"}}")
+    let h4 = parse_wda_status_health(ext)
+    assert h4.listening
+    assert !h4.in_process
+    assert h4.ready
+    assert h4.authorized
+
+    // Unauthorized in-process payload with lastAuthError fallback.
+    let locked = std.bytes.of_str("{\"value\":{\"ready\":false,\"inProcess\":true,\"authorized\":false,\"lastAuthError\":\"com.apple.LocalAuthentication(-1004): User interaction is required.\"}}")
+    let h5 = parse_wda_status_health(locked)
+    assert h5.listening
+    assert !h5.ready
+    assert !h5.authorized
+    assert !h5.paused
+    assert !h5.locked
+    assert h5.auth_error.contains("-1004")
+
+    // Paused / locked privacy shield state from v6 InProcessWDAServer.
+    let paused_json = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true,\"authorized\":true,\"paused\":true,\"locked\":false,\"state\":\"paused\"}}")
+    let h6 = parse_wda_status_health(paused_json)
+    assert h6.listening && h6.ready && h6.authorized && h6.paused && !h6.locked
+
+    let sleeping_json = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true,\"authorized\":true,\"paused\":false,\"locked\":true,\"state\":\"sleeping\"}}")
+    let h7 = parse_wda_status_health(sleeping_json)
+    assert h7.listening && h7.ready && h7.authorized && !h7.paused && h7.locked
+}
+
+test "local_http_read_timeout_routing" {
+    assert local_http_read_timeout_ms("/wda/heal") == 70_000u64
+    assert local_http_read_timeout_ms("/wda/heal?interactive=1") == 70_000u64
+    assert local_http_read_timeout_ms("/session/abc/wda/authorize") == 70_000u64
+    assert local_http_read_timeout_ms("/wda/batch") == 30_000u64
+    assert local_http_read_timeout_ms("/wda/batch?fast=1") == 30_000u64
+    assert local_http_read_timeout_ms("/status") == 20_000u64
+    assert local_http_read_timeout_ms("/screenshot.jpg") == 20_000u64
+}
+
+test "backoff_starts_at_zero_and_caps_at_5s" {
+    assert backoff_with_jitter_ms(0u32, 12345u64) == 0u64
+    let b1 = backoff_with_jitter_ms(1u32, 999u64)
+    assert b1 >= 80u64 && b1 <= 120u64
+    let b6 = backoff_with_jitter_ms(6u32, 999u64)
+    assert b6 >= 4000u64 && b6 <= 6000u64
+}
+
+test "try_decode_chunked_handles_partial_and_complete" {
+    assert try_decode_chunked(std.bytes.of_str("6\r\n{\"ok\":")).is_none()
+    let full = std.bytes.of_str("6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n")
+    let .Some((body, consumed)) = try_decode_chunked(full) else {
+        assert false
+        return
+    }
+    assert consumed == full.len()
+    let body_str = std.text.from_utf8(body)?
+    assert body_str == "{\"ok\":true}"
+
+    // Chaos regressions: u64 overflow hex lengths and corrupt chunk terminators must not trap or succeed
+    assert try_decode_chunked(std.bytes.of_str("1\r\na\r\nffffffffffffffff\r\n")).is_none()
+    assert try_decode_chunked(std.bytes.of_str("10000000000000000\r\n")).is_none()
+    assert try_decode_chunked(std.bytes.of_str("e\r\n{\"pin\":\"1234\"}XX0\r\n\r\n")).is_none()
+}
+
+test "embedded_webpki_trust_store_loads_cleanly" {
+    let store = load_trust_store()
+    assert store.len() >= 100u64
+    assert store.skipped() == 0u64
+}
+
+test "gateway_msg_parsing_and_encoding_roundtrip" {
+    let req_json = "{\"type\":\"http_req\",\"id\":\"req-7\",\"method\":\"POST\",\"path\":\"/wda/batch\",\"headers\":[[\"Content-Type\",\"application/json\"],[\"X-Test\",\"1\"]],\"body_b64\":\"e30=\"}"
+    match parse_gateway_msg(req_json) {
+        GatewayMsg.HttpReq { req } => {
+            assert req.id == "req-7"
+            assert req.method == "POST"
+            assert req.path == "/wda/batch"
+            assert req.body_b64 == "e30="
+            assert req.headers.len() == 2u64
+            let (k0, v0) = req.headers[0u64]
+            assert k0 == "Content-Type" && v0 == "application/json"
+        },
+        _ => { assert false },
+    }
+
+    let ag_json = "{\"type\":\"agent_state\",\"state\":\"acting\",\"summary\":\"Tapping\",\"action\":\"tap\",\"targetApp\":\"Settings\",\"ts\":12345}"
+    match parse_gateway_msg(ag_json) {
+        GatewayMsg.AgentState { activity } => {
+            assert activity.state == "acting"
+            assert activity.summary == "Tapping"
+            assert activity.action == "tap"
+            assert activity.target_app == "Settings"
+            assert activity.ts == 12345u64
+        },
+        _ => { assert false },
+    }
+
+    let hello = encode_hello_json(true, true, "inproc_wda", true, false)
+    assert hello.contains("\"type\":\"hello\"")
+    assert hello.contains("\"wdaReady\":true")
+    assert hello.contains("\"wdaAuthorized\":true")
+    assert hello.contains("\"transport\":\"inproc_wda\"")
+    assert hello.contains("\"paused\":true")
+    assert hello.contains("\"locked\":false")
+
+    let jpeg_bytes: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+    let resp = encode_http_resp_json("req-7", 200u16, [("Content-Type", "image/jpeg")], jpeg_bytes)
+    assert resp.contains("\"type\":\"http_resp\"")
+    assert resp.contains("\"status\":200")
+    assert resp.contains("\"body_b64\":\"/9j/2Q==\"")
+}
+
+// ---- Loopback TCP test: Local HTTP/1.1 keep-alive pool + binary JPEG body ----
+
+priv struct MockHttpServerArgs {
+    listen_fd: i32,
+    accepted_count: Shared<Mutex<u64>>,
+}
+
+priv fn mock_http_keepalive_server(move args: MockHttpServerArgs) needs { std.sys.Net } {
+    let MockHttpServerArgs { listen_fd, accepted_count } = move args
+    let lf = std.os.from_raw(listen_fd)
+    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move cfd_opt {
+        .Some(cfd) => {
+            Shared.with_mutex(accepted_count) { mut c => c = c + 1u64 }
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            // Serve 2 keep-alive requests on the SAME TCP socket:
+            //   1st: JSON /status
+            //   2nd: binary JPEG /screenshot.jpg
+            let req_idx: u64 = 0u64
+            while req_idx < 2u64 {
+                rx.clear()
+                while find_crlf_crlf(rx.view_of()).is_none() {
+                    let n = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if n == 0u64 { break }
+                }
+                if req_idx == 0u64 {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\n{\"n\":1}"
+                    let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+                } else {
+                    let out = std.bytes.Bytes.with_capacity(256u64)
+                    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\n")
+                    out.push_byte(0xFFu8)
+                    out.push_byte(0xD8u8)
+                    out.push_byte(0x00u8)
+                    out.push_byte(0xABu8)
+                    out.push_byte(0xFFu8)
+                    out.push_byte(0xD9u8)
+                    let _ = try { std.sys.Net.send(cfd, out.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+                }
+                req_idx = req_idx + 1u64
+            }
+            std.sys.Net.close_quiet(move cfd)
+        },
+        .None => (),
+    }
+    std.sys.Net.close_quiet(move lf)
+    Shared.release_mutex(move accepted_count)
+}
+
+priv fn listen_ephemeral() -> (i32, u16) needs { std.sys.Net } {
+    let lf = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => return (-1i32, 0u16),
+    }
+    let port = try {
+        std.sys.Net.local_port(lf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move lf)
+            return (-1i32, 0u16)
+        },
+    }
+    (std.os.into_raw(move lf), port)
+}
+
+test "forward_local_http_reuses_keep_alive_and_preserves_binary_jpeg" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let accepted = Shared.new_mutex(0u64)
+        let srv_args = MockHttpServerArgs {
+            listen_fd: lfd,
+            accepted_count: accepted.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move srv_args,
+            std.sys.Thread.Options {},
+            { move a => mock_http_keepalive_server(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockHttpServerArgs { listen_fd: efd, accepted_count: ea } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move ea)
+                Shared.release_mutex(move accepted)
+                assert false
+                return
+            },
+        }
+
+        let pool = Shared.new_mutex(LocalHttpPoolState.new())
+        let ok1 = match forward_local_http(pool, port, "GET", "/status", [], b"") {
+            .Ok(r1) => {
+                let s1 = try { std.text.from_utf8(r1.body)? } catch { std.Malformed { .. } => "" }
+                r1.status == 200u16 && s1 == "{\"n\":1}"
+            },
+            .Err(_) => false,
+        }
+        let ok2 = match forward_local_http(pool, port, "GET", "/screenshot.jpg", [], b"") {
+            .Ok(r2) => {
+                r2.status == 200u16
+                    && r2.body.len() == 6u64
+                    && r2.body[0u64] == 0xFFu8
+                    && r2.body[2u64] == 0x00u8
+                    && r2.body[3u64] == 0xABu8
+                    && r2.body[5u64] == 0xD9u8
+            },
+            .Err(_) => false,
+        }
+
+        pool_clear(pool)
+        let _ = std.sys.Thread.join(move srv_t)
+        let acc_count = Shared.with_mutex(accepted) { mut c => c }
+        Shared.release_mutex(move pool)
+        Shared.release_mutex(move accepted)
+        assert ok1
+        assert ok2
+        assert acc_count == 1u64
+    }
+}
+
+// ---- Loopback TCP test: ReplayKit Ingest Server with Keep-Alive & Backpressure ----
+
+priv struct TestIngestArgs {
+    wake_rd_fd: i32,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    bound_port: Shared<Mutex<u16>>,
+}
+
+priv fn test_ingest_entry(move args: TestIngestArgs) needs { std.sys.Net, std.sys.Poll, PipeSys } {
+    let TestIngestArgs { wake_rd_fd, session, metrics, bound_port } = move args
+    run_ingest_server(0u16, wake_rd_fd, session, metrics, move Option<Shared<Mutex<u16>>>.Some(move bound_port))
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+}
+
+test "local_ingest_keepalive_overwrites_latest_frame_and_emits_backpressure" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys } {
+        let ws_wake = make_wake_pipe()
+        let ing_wake = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("tok", ws_wake.wr, ing_wake.wr, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        Shared.with_mutex(metrics) { mut m =>
+            m.ws_connected = true
+            m.ewma_rtt_ms = 450u64 // -> 2 fps / 560px / 0.42
+        }
+        let bp = Shared.new_mutex(0u16)
+        let iargs = TestIngestArgs {
+            wake_rd_fd: ing_wake.rd,
+            session: session.share(),
+            metrics: metrics.share(),
+            bound_port: bp.share(),
+        }
+        let t = match std.sys.Thread.spawn(
+            move iargs,
+            std.sys.Thread.Options {},
+            { move a => test_ingest_entry(move a) },
+        ) {
+            .Ok(th) => th,
+            .Err(e) => {
+                let TestIngestArgs { wake_rd_fd: _, session: es, metrics: em, bound_port: eb } = move e.arg
+                Shared.release_mutex(move es)
+                Shared.release_mutex(move em)
+                Shared.release_mutex(move eb)
+                Shared.release_mutex(move session)
+                Shared.release_mutex(move metrics)
+                Shared.release_mutex(move bp)
+                wake_pipe_close(ws_wake)
+                wake_pipe_close(ing_wake)
+                assert false
+                return
+            },
+        }
+
+        // Wait until server binds port
+        let port: u16 = 0u16
+        let tries: u64 = 0u64
+        while tries < 200u64 {
+            port = Shared.with_mutex(bp) { mut p => p }
+            if port != 0u16 { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+            tries = tries + 1u64
+        }
+        assert port != 0u16
+
+        // Send 2 frames over the SAME keep-alive TCP socket!
+        let ingest_ok = try {
+            let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            let jpeg1: [u8; 4] = [0xFFu8, 0xD8u8, 0x11u8, 0xD9u8]
+            let req1 = std.bytes.Bytes.with_capacity(256u64)
+            req1.push_str("POST /frame HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/jpeg\r\nX-Frame-Width: 402\r\nX-Frame-Height: 874\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n")
+            req1.push_bytes(jpeg1)
+            let ok1 = try {
+                std.sys.Net.send(cli, req1.view_of())?
+                let rx1 = std.bytes.Bytes.with_capacity(512u64)
+                while find_crlf_crlf(rx1.view_of()).is_none() {
+                    let n = std.sys.Net.recv_upto(cli, mut rx1, 512u64)?
+                    if n == 0u64 { break }
+                }
+                let resp1 = rx1.to_str()?
+                let h_ok = resp1.contains("204 No Content")
+                    && resp1.contains("X-Bridge-Connected: 1")
+                    && resp1.contains("X-Bridge-Target-FPS: 2")
+                    && resp1.contains("X-Bridge-Max-Dim: 560")
+                    && resp1.contains("X-Bridge-Quality: 0.42")
+                    && resp1.contains("Connection: keep-alive")
+
+                // Second frame on SAME socket overwrites 1-slot queue
+                let jpeg2: [u8; 6] = [0xFFu8, 0xD8u8, 0x22u8, 0x33u8, 0xFFu8, 0xD9u8]
+                let req2 = std.bytes.Bytes.with_capacity(256u64)
+                req2.push_str("POST /frame HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/jpeg\r\nX-Frame-Width: 500\r\nX-Frame-Height: 1000\r\nContent-Length: 6\r\nConnection: close\r\n\r\n")
+                req2.push_bytes(jpeg2)
+                std.sys.Net.send(cli, req2.view_of())?
+
+                let rx2 = std.bytes.Bytes.with_capacity(512u64)
+                while find_crlf_crlf(rx2.view_of()).is_none() {
+                    let n = std.sys.Net.recv_upto(cli, mut rx2, 512u64)?
+                    if n == 0u64 { break }
+                }
+                let resp2 = rx2.to_str()?
+                h_ok && resp2.contains("204 No Content")
+            } catch {
+                _ => false,
+            }
+            std.sys.Net.close_quiet(move cli)
+            ok1
+        } catch {
+            _ => false,
+        }
+
+        let latest_opt = Shared.with_mutex(session) { mut s =>
+            std.mem.replace(mut s.latest_frame, .None)
+        }
+        session_cancel(session)
+        let _ = std.sys.Thread.join(move t)
+        Shared.release_mutex(move bp)
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        wake_pipe_close(ws_wake)
+        wake_pipe_close(ing_wake)
+
+        assert ingest_ok
+        let .Some(frame) = latest_opt else {
+            assert false
+            return
+        }
+        let .Some(hdr) = decode_binary_frame_header(frame) else {
+            assert false
+            return
+        }
+        assert hdr.width == 500u32 && hdr.height == 1000u32
+        assert frame.len() == 22u64
+        assert frame[18u64] == 0x22u8 && frame[19u64] == 0x33u8
+    }
+}
+
+// ---- Loopback RFC 6455 WS Server Helper for WSS Client Tests ----
+
+priv fn ws_server_read_frame(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    while raw.len() < 2u64 {
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 4096u64)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { return .None }
+    }
+    let b0 = raw.view_of()[0u64]
+    let b1 = raw.view_of()[1u64]
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let hdr_len: u64 = 2u64
+    let pay_len: u64 = len7
+    if len7 == 126u64 {
+        hdr_len = 4u64
+        while raw.len() < hdr_len {
+            let n = try { std.sys.Net.recv_upto(fd, mut raw, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { return .None }
+        }
+        pay_len = (raw.view_of()[2u64].to_u64() << 8u64) | raw.view_of()[3u64].to_u64()
+    }
+    let mask_off = hdr_len
+    if masked {
+        hdr_len = hdr_len + 4u64
+    }
+    let total = hdr_len + pay_len
+    while raw.len() < total {
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(pay_len)
+    let i: u64 = 0u64
+    while i < pay_len {
+        let byte = raw.view_of()[hdr_len + i]
+        if masked {
+            let mb = raw.view_of()[mask_off + (i % 4u64)]
+            out.push_byte(byte ^ mb)
+        } else {
+            out.push_byte(byte)
+        }
+        i = i + 1u64
+    }
+    raw.consume(total)
+    .Some((opcode, std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn ws_server_send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let payload = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(10u64 + payload.len())
+    out.push_byte(0x81u8) // FIN + Text
+    if payload.len() < 126u64 {
+        out.push_byte(payload.len().to_u8())
+    } else {
+        out.push_byte(126u8)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    out.push_bytes(payload)
+    let _ = try { std.sys.Net.send(fd, out.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv struct MockWsArgs {
+    listen_fd: i32,
+    reject_401: bool,
+    saw_hello: Shared<Mutex<bool>>,
+    saw_auth_hdr: Shared<Mutex<bool>>,
+}
+
+priv fn mock_ws_server(move args: MockWsArgs) needs { std.sys.Net } {
+    let MockWsArgs { listen_fd, reject_401, saw_hello, saw_auth_hdr } = move args
+    let lf = std.os.from_raw(listen_fd)
+    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move cfd_opt {
+        .Some(cfd) => {
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            while find_crlf_crlf(rx.view_of()).is_none() {
+                let n = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            let head_str = try { rx.to_str()? } catch { std.Malformed { .. } => "" }
+            if head_str.contains("Authorization: Bearer test-jwt-123") {
+                Shared.with_mutex(saw_auth_hdr) { mut b => b = true }
+            }
+            if reject_401 {
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            } else {
+                // Extract Sec-WebSocket-Key and reply 101 Switching Protocols
+                let key: str = ""
+                let lines = head_str.split("\r\n")
+                let li: u64 = 1u64
+                while li < lines.len() {
+                    let line = lines[li]
+                    let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+                    if col_opt is .Some(col) {
+                        if ascii_lower(line[0u64..col].trim()) == "sec-websocket-key" {
+                            key = line[(col + 1u64)..line.len()].trim()
+                        }
+                    }
+                    li = li + 1u64
+                }
+                let accept = http.websocket_accept_key(key)
+                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+
+                let ws_rx = std.bytes.Bytes.with_capacity(4096u64)
+                // 1. Expect hello frame from phone
+                if ws_server_read_frame(cfd, mut ws_rx) is .Some((op, pay)) {
+                    let txt = try { std.text.from_utf8(pay)? } catch { std.Malformed { .. } => "" }
+                    if op == 1u8 && txt.contains("\"type\":\"hello\"") {
+                        Shared.with_mutex(saw_hello) { mut b => b = true }
+                    }
+                }
+
+                // 2. Send agent_state + ping barrier, wait for pong, then send stop
+                ws_server_send_text(
+                    cfd,
+                    "{\"type\":\"agent_state\",\"state\":\"acting\",\"summary\":\"Opening app\",\"action\":\"tap\",\"targetApp\":\"Notes\",\"ts\":77777}",
+                )
+                ws_server_send_text(cfd, "{\"type\":\"ping\",\"ts\":42}")
+                let _ = ws_server_read_frame(cfd, mut ws_rx) // pong
+                ws_server_send_text(cfd, "{\"type\":\"stop\"}")
+            }
+            std.sys.Net.close_quiet(move cfd)
+        },
+        .None => (),
+    }
+    std.sys.Net.close_quiet(move lf)
+    Shared.release_mutex(move saw_hello)
+    Shared.release_mutex(move saw_auth_hdr)
+}
+
+test "wss_client_hello_agent_state_and_remote_stop" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let saw_hello = Shared.new_mutex(false)
+        let saw_auth = Shared.new_mutex(false)
+        let sargs = MockWsArgs {
+            listen_fd: lfd,
+            reject_401: false,
+            saw_hello: saw_hello.share(),
+            saw_auth_hdr: saw_auth.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move sargs,
+            std.sys.Thread.Options {},
+            { move a => mock_ws_server(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockWsArgs { listen_fd: efd, reject_401: _, saw_hello: eh, saw_auth_hdr: ea } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move eh)
+                Shared.release_mutex(move ea)
+                Shared.release_mutex(move saw_hello)
+                Shared.release_mutex(move saw_auth)
+                assert false
+                return
+            },
+        }
+
+        let ws_wake = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("test-jwt-123", ws_wake.wr, -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_sink = req_ch.sink()
+
+        let outcome = run_wss_once(
+            "ws://127.0.0.1:${port}/ws/bridge",
+            "test-jwt-123",
+            0u64,
+            0u64,
+            ws_wake.rd,
+            session,
+            metrics,
+            req_sink,
+            { => tls.TrustStore.new() },
+        )
+
+        let _ = std.sys.Thread.join(move srv_t)
+        assert outcome.stop
+        assert Shared.with_mutex(saw_hello) { mut b => b }
+        assert Shared.with_mutex(saw_auth) { mut b => b }
+        // agent_seq incremented on agent_state AND reset on disconnect
+        let snap = Shared.with_mutex(metrics) { mut m => m.snapshot_json(std.sys.Clock.now()) }
+        assert snap.contains("\"agent_state\":\"idle\"")
+        assert snap.contains("\"agent_seq\":2")
+
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move req_ch)
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move saw_hello)
+        Shared.release_mutex(move saw_auth)
+        wake_pipe_close(ws_wake)
+    }
+}
+
+priv struct WakeAfterDelayArgs {
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    saw_auth_expired: Shared<Mutex<bool>>,
+}
+
+priv fn wake_after_401_thread(move args: WakeAfterDelayArgs) needs { std.sys.Clock, PipeSys } {
+    let WakeAfterDelayArgs { session, metrics, saw_auth_expired } = move args
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let is_exp = Shared.with_mutex(metrics) { mut m => m.auth_expired }
+        if is_exp {
+            Shared.with_mutex(saw_auth_expired) { mut b => b = true }
+            session_update_jwt(session, "fresh-jwt-456")
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        i = i + 1u64
+    }
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+    Shared.release_mutex(move saw_auth_expired)
+}
+
+test "wss_401_enters_auth_expired_and_wakes_on_jwt_update" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let saw_hello = Shared.new_mutex(false)
+        let saw_auth = Shared.new_mutex(false)
+        let sargs = MockWsArgs {
+            listen_fd: lfd,
+            reject_401: true,
+            saw_hello: saw_hello.share(),
+            saw_auth_hdr: saw_auth.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move sargs,
+            std.sys.Thread.Options {},
+            { move a => mock_ws_server(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockWsArgs { listen_fd: efd, reject_401: _, saw_hello: eh, saw_auth_hdr: ea } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move eh)
+                Shared.release_mutex(move ea)
+                Shared.release_mutex(move saw_hello)
+                Shared.release_mutex(move saw_auth)
+                assert false
+                return
+            },
+        }
+
+        let ws_wake = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("test-jwt-123", ws_wake.wr, -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        let saw_exp = Shared.new_mutex(false)
+        let wargs = WakeAfterDelayArgs {
+            session: session.share(),
+            metrics: metrics.share(),
+            saw_auth_expired: saw_exp.share(),
+        }
+        let wake_t = match std.sys.Thread.spawn(
+            move wargs,
+            std.sys.Thread.Options {},
+            { move a => wake_after_401_thread(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let WakeAfterDelayArgs { session: es, metrics: em, saw_auth_expired: ee } = move e.arg
+                Shared.release_mutex(move es)
+                Shared.release_mutex(move em)
+                Shared.release_mutex(move ee)
+                let _ = std.sys.Thread.join(move srv_t)
+                Shared.release_mutex(move session)
+                Shared.release_mutex(move metrics)
+                Shared.release_mutex(move saw_exp)
+                Shared.release_mutex(move saw_hello)
+                Shared.release_mutex(move saw_auth)
+                wake_pipe_close(ws_wake)
+                assert false
+                return
+            },
+        }
+
+        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_sink = req_ch.sink()
+        let outcome = run_wss_once(
+            "ws://127.0.0.1:${port}/ws/bridge",
+            "test-jwt-123",
+            0u64,
+            0u64,
+            ws_wake.rd,
+            session,
+            metrics,
+            req_sink,
+            { => tls.TrustStore.new() },
+        )
+
+        let _ = std.sys.Thread.join(move srv_t)
+        let _ = std.sys.Thread.join(move wake_t)
+        assert Shared.with_mutex(saw_exp) { mut b => b }
+        assert !outcome.stop
+        assert outcome.net_triggered
+        let updated_jwt = Shared.with_mutex(session) { mut s => s.jwt.clone() }
+        assert updated_jwt == "fresh-jwt-456"
+
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move req_ch)
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move saw_exp)
+        Shared.release_mutex(move saw_hello)
+        Shared.release_mutex(move saw_auth)
+        wake_pipe_close(ws_wake)
+    }
+}
+
+priv fn read_owned_cstr(ptr: std.ffi.MutPtr<u8>) -> str needs { std.Unsafe } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 65_536u64 {
+        let b = ptr.read_at(i)
+        if b == 0u8 { break }
+        buf.push_byte(b)
+        i = i + 1u64
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "c_abi_probe_and_status_json_lifecycle" {
+    provide { std.sys.Host, CMem, GlobalSlot, PipeSys, StatusNotify, std.Unsafe } {
+        // 1. status_json returns valid JSON with idle state
+        let st_ptr_opt = c_status_json()
+        let .Some(st_ptr) = st_ptr_opt else {
+            assert false
+            return
+        }
+        let st_str = read_owned_cstr(st_ptr)
+        c_free_string(.Some(st_ptr))
+        assert st_str.contains("\"state\":\"idle\"")
+        assert st_str.contains("\"wda_authorized\":false")
+        assert st_str.contains("\"target_fps\":1")
+
+        // 2. probe_bridge100 & probe_all_interfaces return valid JSON without :49152 dead code
+        let p1_opt = c_probe_bridge100()
+        let .Some(p1) = p1_opt else {
+            assert false
+            return
+        }
+        let p1_str = read_owned_cstr(p1)
+        c_free_string(.Some(p1))
+        assert p1_str.contains("\"bridge100_49152\":false")
+        assert p1_str.contains("\"wda_8100\":")
+
+        let p2_opt = c_probe_all_interfaces()
+        let .Some(p2) = p2_opt else {
+            assert false
+            return
+        }
+        let p2_str = read_owned_cstr(p2)
+        c_free_string(.Some(p2))
+        assert p2_str.contains("\"interfaces\":[]")
+        assert p2_str.contains("\"iface\":\"wda_local\"")
+
+        // 3. Invalid args rejected cleanly without trapping
+        assert c_start_session(.None, .None, .None, .None, .None) == -1i32
+        assert c_update_jwt(.None) == -1i32
+        assert c_push_frame(.None, std.ffi.CSize.from_u64(10u64), 100u32, 100u32, 0u64) == -1i32
+        assert c_stop_session() == 0i32
+    }
+}
+
+priv struct MockPreemptWsArgs {
+    listen_fd: i32,
+    ctrl_before_video: Shared<Mutex<bool>>,
+    got_binary: Shared<Mutex<bool>>,
+}
+
+priv fn mock_preempt_ws_server(move args: MockPreemptWsArgs) needs { std.sys.Net } {
+    let MockPreemptWsArgs { listen_fd, ctrl_before_video, got_binary } = move args
+    let lf = std.os.from_raw(listen_fd)
+    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move cfd_opt {
+        .Some(cfd) => {
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            while find_crlf_crlf(rx.view_of()).is_none() {
+                let n = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            let head_str = try { rx.to_str()? } catch { std.Malformed { .. } => "" }
+            let key: str = ""
+            let lines = head_str.split("\r\n")
+            let li: u64 = 1u64
+            while li < lines.len() {
+                let line = lines[li]
+                let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+                if col_opt is .Some(col) {
+                    if ascii_lower(line[0u64..col].trim()) == "sec-websocket-key" {
+                        key = line[(col + 1u64)..line.len()].trim()
+                    }
+                }
+                li = li + 1u64
+            }
+            let accept = http.websocket_accept_key(key)
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+            let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+
+            let ws_rx = std.bytes.Bytes.with_capacity(4096u64)
+            // Frame 1: initial hello
+            let _ = ws_server_read_frame(cfd, mut ws_rx)
+            // Frame 2 MUST be the queued http_resp text frame (op=1), preempting video (op=2)!
+            let saw_ctrl_first = false
+            if ws_server_read_frame(cfd, mut ws_rx) is .Some((op2, pay2)) {
+                let txt2 = try { std.text.from_utf8(pay2)? } catch { std.Malformed { .. } => "" }
+                if op2 == 1u8 && txt2.contains("\"type\":\"http_resp\"") {
+                    saw_ctrl_first = true
+                }
+            }
+            Shared.with_mutex(ctrl_before_video) { mut b => b = saw_ctrl_first }
+
+            // Frame 3 MUST be the binary ReplayKit frame (op=2) with magic 'T'
+            if ws_server_read_frame(cfd, mut ws_rx) is .Some((op3, pay3)) {
+                if op3 == 2u8 && pay3.len() == 20u64 && pay3[0u64] == FRAME_MAGIC {
+                    Shared.with_mutex(got_binary) { mut b => b = true }
+                }
+            }
+            ws_server_send_text(cfd, "{\"type\":\"http_req\",\"id\":\"r99\",\"method\":\"GET\",\"path\":\"/status\",\"headers\":[],\"body_b64\":\"\"}")
+            ws_server_send_text(cfd, "{\"type\":\"stop\"}")
+            std.sys.Net.close_quiet(move cfd)
+        },
+        .None => (),
+    }
+    std.sys.Net.close_quiet(move lf)
+    Shared.release_mutex(move ctrl_before_video)
+    Shared.release_mutex(move got_binary)
+}
+
+test "wss_control_preempts_video_and_dispatches_http_req" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let ctrl_first = Shared.new_mutex(false)
+        let got_bin = Shared.new_mutex(false)
+        let sargs = MockPreemptWsArgs {
+            listen_fd: lfd,
+            ctrl_before_video: ctrl_first.share(),
+            got_binary: got_bin.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move sargs,
+            std.sys.Thread.Options {},
+            { move a => mock_preempt_ws_server(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockPreemptWsArgs { listen_fd: efd, ctrl_before_video: ec, got_binary: eb } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move ec)
+                Shared.release_mutex(move eb)
+                Shared.release_mutex(move ctrl_first)
+                Shared.release_mutex(move got_bin)
+                assert false
+                return
+            },
+        }
+
+        let ws_wake = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("jwt", ws_wake.wr, -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+
+        // Pre-queue BOTH a video frame AND a control http_resp before connecting!
+        // Control MUST be sent before video!
+        let jpg: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+        session_push_frame(session, encode_binary_frame(FRAME_KIND_JPEG, 300u32, 600u32, jpg))
+        session_push_ctrl(session, encode_http_resp_json("r1", 200u16, [], std.bytes.of_str("{}")))
+
+        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_sink = req_ch.sink()
+
+        let outcome = run_wss_once(
+            "ws://127.0.0.1:${port}/ws/bridge",
+            "jwt",
+            0u64,
+            0u64,
+            ws_wake.rd,
+            session,
+            metrics,
+            req_sink,
+            { => tls.TrustStore.new() },
+        )
+
+        let _ = std.sys.Thread.join(move srv_t)
+        assert outcome.stop
+        assert Shared.with_mutex(ctrl_first) { mut b => b }
+        assert Shared.with_mutex(got_bin) { mut b => b }
+
+        let got_req = match req_ch.try_recv() {
+            .Ok(r) => r.id == "r99" && r.path == "/status",
+            .Err(_) => false,
+        }
+        assert got_req
+
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move req_ch)
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move ctrl_first)
+        Shared.release_mutex(move got_bin)
+        wake_pipe_close(ws_wake)
+    }
+}

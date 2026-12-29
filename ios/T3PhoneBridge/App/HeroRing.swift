@@ -36,7 +36,7 @@ struct HeroRing: View {
     private var center: some View {
         VStack(spacing: 10) {
             Image(systemName: phase.symbol(action: action))
-                .font(.system(size: phase == .ready ? 26 : 58, weight: .semibold))
+                .font(.system(size: 58, weight: .semibold))
                 .foregroundStyle(phase.tint.gradient)
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.variableColor.iterative, isActive: phase == .cooking && !reduceMotion)
@@ -71,7 +71,8 @@ struct HeroRing: View {
     @ViewBuilder
     private var lease: some View {
         if let endsAt {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+            // One step per degree is as fine as the eye can follow; the digits count by themselves.
+            TimelineView(.periodic(from: .now, by: max(1, duration / 360))) { context in
                 let left = endsAt.timeIntervalSince(context.date) / max(duration, 1)
                 sweep(min(1, max(0.004, left)))
             }

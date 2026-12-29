@@ -1,0 +1,259 @@
+namespace t3_bridge_gateway.routes_ctl
+
+pub const HEAL_TIMEOUT_DEFAULT_NS: u64 = 15_000_000_000u64
+pub const HEAL_TIMEOUT_INTERACTIVE_NS: u64 = 65_000_000_000u64
+
+pub fn heal_timeout_ns(interactive: bool) -> u64 {
+    if interactive { HEAL_TIMEOUT_INTERACTIVE_NS } else { HEAL_TIMEOUT_DEFAULT_NS }
+}
+
+pub fn is_heal_verified_ok(status: u16, decoded_json: str) -> bool {
+    if status >= 400u16 {
+        return false
+    }
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(decoded_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(doc) = doc_opt else { return false }
+    let root = doc.root()
+    let payload = match root.get("value") {
+        .Some(v) => v,
+        .None => root,
+    }
+    let healed = match payload.get("healed") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let authorized = match payload.get("authorized") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    healed && authorized
+}
+
+pub fn build_heal_error_json(err_msg: str, status_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + status_json.len())
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, err_msg)
+    out.push_str(",\"status\":")
+    out.push_str(status_json)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+pub fn build_heal_result_json(
+    ok: bool,
+    http_status: u16,
+    interactive: bool,
+    raw_heal_json: str,
+    status_json: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + raw_heal_json.len() + status_json.len())
+    out.push_str("{\"ok\":")
+    if ok { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"httpStatus\":")
+    out.push_u64(http_status.to_u64())
+    out.push_str(",\"interactive\":")
+    if interactive { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"heal\":")
+    out.push_str(raw_heal_json)
+    out.push_str(",\"status\":")
+    out.push_str(status_json)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+pub fn write_status_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.state.GatewayState, now_ns: u64, keep_alive: bool) {
+    let extra: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.new()
+    if st.get_rtt_ms() is .Some(rtt) {
+        extra.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Bridge-RTT-Ms", value: "${rtt}" })
+    }
+    t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, st.status_json(now_ns), extra, keep_alive)
+}
+
+pub fn write_latest_frame_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.state.GatewayState, keep_alive: bool) {
+    if st.is_held() {
+        let body = if st.meta.locked {
+            if st.meta.paused {
+                "{\"error\":\"device_locked\",\"message\":\"The phone is locked. Wait until the user unlocks it.\",\"paused\":true,\"locked\":true}"
+            } else {
+                "{\"error\":\"device_locked\",\"message\":\"The phone is locked. Wait until the user unlocks it.\",\"paused\":false,\"locked\":true}"
+            }
+        } else {
+            "{\"error\":\"paused_by_user\",\"message\":\"The user paused the session. Wait until they resume.\",\"paused\":true,\"locked\":false}"
+        }
+        let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [t3_bridge_gateway.protocol.HeaderPair { name: "Cache-Control", value: "no-store" }]
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 423u16, body, hdrs, keep_alive)
+        return
+    }
+    let .Some(f) = st.latest_frame else {
+        let empty: Vec<u8> = Vec.new()
+        t3_bridge_gateway.http_wire.write_http_response(mut out, 204u16, Vec.new(), empty, keep_alive)
+        return
+    }
+    let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.with_capacity(8u64)
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "Content-Type", value: "image/jpeg" })
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "Cache-Control", value: "no-store" })
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Frame-Width", value: "${f.width}" })
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Frame-Height", value: "${f.height}" })
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Frame-Ts-Ms", value: "${f.ts_ms}" })
+    hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Frame-Seq", value: "${f.seq}" })
+    if st.get_rtt_ms() is .Some(rtt) {
+        hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Bridge-RTT-Ms", value: "${rtt}" })
+    }
+    if f.kind != 1u8 {
+        hdrs.push(t3_bridge_gateway.protocol.HeaderPair { name: "X-Frame-Kind", value: "${f.kind}" })
+    }
+    t3_bridge_gateway.http_wire.write_http_response(mut out, 200u16, hdrs, f.bytes, keep_alive)
+}
+
+pub fn write_mjpg_header(mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+}
+
+pub fn append_mjpg_chunk(mut out: std.bytes.Bytes, jpeg_bytes: [u8]) {
+    out.push_str("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ")
+    out.push_u64(jpeg_bytes.len)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(jpeg_bytes)
+    out.push_str("\r\n")
+}
+
+pub fn write_sse_header(mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")
+}
+
+pub fn append_sse_data(mut out: std.bytes.Bytes, line: str) {
+    out.push_str("data: ")
+    out.push_str(line)
+    out.push_str("\n\n")
+}
+
+pub fn append_sse_ping(mut out: std.bytes.Bytes) {
+    out.push_str(": ping\n\n")
+}
+
+pub fn build_syslog_json(st: t3_bridge_gateway.state.GatewayState, tail: Option<u64>) -> str {
+    let total_len = st.syslog.len()
+    let n = match tail {
+        .Some(t) => if t < total_len { t } else { total_len },
+        .None => total_len,
+    }
+    let start = total_len - n
+    let oldest = if total_len < t3_bridge_gateway.state.SYSLOG_RING_CAP { 0u64 } else { st.syslog_head }
+    let out = std.bytes.Bytes.with_capacity(128u64 + n * 48u64)
+    out.push_str("{\"total\":")
+    out.push_u64(st.syslog_total)
+    out.push_str(",\"count\":")
+    out.push_u64(n)
+    out.push_str(",\"lines\":[")
+    let i = start
+    let first = true
+    while i < total_len {
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let idx = (oldest + i) % total_len
+        std.json.push_str(mut out, st.syslog[idx])
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"total\":0,\"count\":0,\"lines\":[]}" }
+}
+
+pub fn view_html() -> str {
+    r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T3 Phone Bridge</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: #0a0c0f; color: #e8edf2; font: 13px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border-bottom: 1px solid #1e242c; background: #10141a;
+  }
+  .left { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #5a6674; }
+  .dot.live { background: #34d399; }
+  button {
+    padding: 6px 12px; border: 1px solid #2b3440; border-radius: 8px;
+    background: #1a2029; color: #e8edf2; font: 500 12px/1 system-ui, sans-serif; cursor: pointer;
+  }
+  button.stop { border-color: #6b2424; color: #fca5a5; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr; overflow: hidden; }
+  main.with-log { grid-template-columns: minmax(280px, 1fr) 420px; }
+  .stage { display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 12px; }
+  .stage img { max-height: 100%; max-width: 100%; border-radius: 18px; background: #000; }
+  pre {
+    margin: 0; padding: 10px 12px; overflow: auto; border-left: 1px solid #1e242c;
+    background: #0d1014; color: #9fb0c0; font: 11px/1.45 ui-monospace, SFMono-Regular, monospace;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="left">
+    <span id="dot" class="dot"></span>
+    <span id="label">Waiting</span>
+  </div>
+  <div class="left">
+    <button id="logBtn">Syslog</button>
+    <button id="stopBtn" class="stop">Stop</button>
+  </div>
+</header>
+<main id="main">
+  <div class="stage"><img id="screen" src="/stream.mjpg" alt=""></div>
+  <pre id="log" class="hidden"></pre>
+</main>
+<script>
+const dot = document.getElementById("dot");
+const label = document.getElementById("label");
+const logEl = document.getElementById("log");
+const mainEl = document.getElementById("main");
+let es = null;
+
+async function poll() {
+  try {
+    const r = await fetch("/status");
+    const s = await r.json();
+    dot.classList.toggle("live", !!s.bridgeConnected);
+    label.textContent = s.bridgeConnected ? (s.device || "Live") : "Waiting";
+  } catch {}
+}
+setInterval(poll, 1500);
+poll();
+
+document.getElementById("stopBtn").onclick = async () => {
+  await fetch("/stop", { method: "POST" });
+  poll();
+};
+
+document.getElementById("logBtn").onclick = () => {
+  const show = logEl.classList.toggle("hidden");
+  mainEl.classList.toggle("with-log", !show);
+  if (!show && !es) {
+    es = new EventSource("/syslog/stream");
+    es.onmessage = (ev) => {
+      logEl.textContent += ev.data + "\n";
+      if (logEl.textContent.length > 80000) logEl.textContent = logEl.textContent.slice(-60000);
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+  }
+};
+</script>
+</body>
+</html>
+"##
+}

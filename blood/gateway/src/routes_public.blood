@@ -1,0 +1,541 @@
+namespace t3_bridge_gateway.routes_public
+
+pub enum PublicAction {
+    Handled
+    UpgradeWs { sec_ws_key: str }
+}
+
+pub fn extract_ws_token(req: t3_bridge_gateway.http_wire.HttpRequest) -> Option<str> {
+    if t3_bridge_gateway.http_wire.get_header(req.headers, "authorization") is .Some(auth_val) {
+        let tok_opt: Option<str> = if auth_val.starts_with("Bearer ") {
+            .Some(auth_val[7u64..auth_val.len()].trim())
+        } else if auth_val.starts_with("bearer ") {
+            .Some(auth_val[7u64..auth_val.len()].trim())
+        } else {
+            .None
+        }
+        if tok_opt is .Some(t) {
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    if t3_bridge_gateway.http_wire.query_param(req.query, "token") is .Some(qtok) {
+        let t = qtok.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn json_err_obj(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"error\"}" }
+}
+
+priv fn json_only_err(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64 + msg.len())
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"error\":\"error\"}" }
+}
+
+priv fn write_token_response(
+    mut out: std.bytes.Bytes,
+    st: t3_bridge_gateway.state.GatewayState,
+    sub: str,
+    redirect: Option<str>,
+    keep_alive: bool,
+) needs { std.sys.Clock, std.sys.Random } {
+    let jwt = match st.auth.mint_jwt(sub) {
+        .Ok(t) => t,
+        .Err(e) => {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 500u16, json_err_obj(e), Vec.new(), keep_alive)
+            return
+        }
+    }
+    let refresh = match st.auth.issue_refresh_token(sub) {
+        .Ok(t) => t,
+        .Err(e) => {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 500u16, json_err_obj(e), Vec.new(), keep_alive)
+            return
+        }
+    }
+
+    let j = std.bytes.Bytes.with_capacity(512u64)
+    j.push_str("{\"ok\":true,\"jwt\":")
+    std.json.push_str(mut j, jwt)
+    j.push_str(",\"refresh\":")
+    std.json.push_str(mut j, refresh)
+    j.push_str(",\"gateway\":")
+    std.json.push_str(mut j, st.config.gateway_wss_url)
+    j.push_str(",\"expiresInSec\":")
+    j.push_u64(st.config.jwt_ttl_sec)
+    j.push_str(",\"refreshExpiresInSec\":")
+    j.push_u64(t3_bridge_gateway.auth.REFRESH_TTL_SEC)
+    if redirect is .Some(base) {
+        let url = t3_bridge_gateway.auth.build_redirect_url(base, jwt, st.config.gateway_wss_url)
+        let full = "${url}&refresh=${refresh}"
+        j.push_str(",\"redirectUrl\":")
+        std.json.push_str(mut j, full)
+    }
+    j.push_str("}")
+    let body = try { j.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+    t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, body, Vec.new(), keep_alive)
+}
+
+priv fn doc_opt_str(root: std.json.DocNode, key: str) -> Option<str> {
+    match root.get(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+        .None => .None,
+    }
+}
+
+priv fn html_escape_js(s: str) -> str {
+    s.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\"", "\\\"")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+}
+
+pub fn handle_public_request(
+    mut st: t3_bridge_gateway.state.GatewayState,
+    req: t3_bridge_gateway.http_wire.HttpRequest,
+    mut out: std.bytes.Bytes,
+) -> PublicAction needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let m = req.method
+    let p = req.path
+    let ka = req.keep_alive
+
+    if m == "GET" && p == "/healthz" {
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, "{\"ok\":true}", Vec.new(), ka)
+        return .Handled
+    }
+
+    if m == "GET" && p == "/auth/status" {
+        let j = std.bytes.Bytes.with_capacity(128u64)
+        j.push_str("{\"passkeysRegistered\":")
+        j.push_u64(st.auth.passkey_count())
+        j.push_str(",\"rpId\":")
+        std.json.push_str(mut j, st.auth.rp_id())
+        j.push_str(",\"devPinEnabled\":")
+        if st.auth.dev_pin_enabled() { j.push_str("true") } else { j.push_str("false") }
+        j.push_str("}")
+        let body = try { j.to_str()? } catch { std.Malformed { .. } => "{}" }
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, body, Vec.new(), ka)
+        return .Handled
+    }
+
+    if m == "GET" && p == "/auth/setup" {
+        let enc_url = t3_bridge_gateway.auth.percent_encode_query(st.config.public_url)
+        let enc_rp = t3_bridge_gateway.auth.percent_encode_query(st.config.rp_id)
+        let setup_url = "t3bridge://config?url=${enc_url}&name=${enc_rp}"
+        let j = std.bytes.Bytes.with_capacity(256u64)
+        j.push_str("{\"publicUrl\":")
+        std.json.push_str(mut j, st.config.public_url)
+        j.push_str(",\"wssUrl\":")
+        std.json.push_str(mut j, st.config.gateway_wss_url)
+        j.push_str(",\"rpId\":")
+        std.json.push_str(mut j, st.config.rp_id)
+        j.push_str(",\"setupUrl\":")
+        std.json.push_str(mut j, setup_url)
+        j.push_str("}")
+        let body = try { j.to_str()? } catch { std.Malformed { .. } => "{}" }
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, body, Vec.new(), ka)
+        return .Handled
+    }
+
+    if m == "GET" && (p == "/auth/passkey" || p == "/" || p == "/login") {
+        let redir = t3_bridge_gateway.auth.sanitize_redirect(t3_bridge_gateway.http_wire.query_param(req.query, "redirect"))
+        let has_pk = if st.auth.passkey_count() > 0u64 { "true" } else { "false" }
+        let dev_pin = if st.auth.dev_pin_enabled() { "true" } else { "false" }
+        let html = passkey_html()
+            .replace("__REDIRECT__", html_escape_js(redir))
+            .replace("__HAS_PASSKEY__", has_pk)
+            .replace("__DEV_PIN__", dev_pin)
+        t3_bridge_gateway.http_wire.write_html_response(mut out, 200u16, html, ka)
+        return .Handled
+    }
+
+    if m == "POST" && p == "/auth/refresh" {
+        let token_opt: Option<str> = match extract_ws_token(req) {
+            .Some(t) => .Some(t),
+            .None => {
+                let doc_opt: Option<std.json.Doc> = try {
+                    .Some(std.json.Doc.parse_bytes(req.body)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                match doc_opt {
+                    .Some(doc) => doc_opt_str(doc.root(), "refresh"),
+                    .None => .None,
+                }
+            }
+        }
+        let .Some(token) = token_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(
+                mut out,
+                401u16,
+                "{\"ok\":false,\"error\":\"missing refresh or access token\"}",
+                Vec.new(),
+                ka,
+            )
+            return .Handled
+        }
+        match st.auth.verify_refresh_or_access(token) {
+            .Ok(claims) => write_token_response(mut out, st, claims.sub, .None, ka),
+            .Err(err) => t3_bridge_gateway.http_wire.write_json_response(mut out, 401u16, json_err_obj(err), Vec.new(), ka),
+        }
+        return .Handled
+    }
+
+    if m == "POST" && (p == "/auth/register/start" || p == "/auth/register/options") {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_only_err("Invalid JSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let root = doc.root()
+        let enroll_tok = doc_opt_str(root, "enrollToken")
+        if !st.auth.allow_registration(enroll_tok) {
+            t3_bridge_gateway.http_wire.write_json_response(
+                mut out,
+                403u16,
+                json_only_err("Passkey already registered; enroll token required"),
+                Vec.new(),
+                ka,
+            )
+            return .Handled
+        }
+        let redir = t3_bridge_gateway.auth.sanitize_redirect(doc_opt_str(root, "redirect"))
+        let label = doc_opt_str(root, "label") ?? "iPhone"
+        let challenge = match st.auth.issue_challenge(.Register, redir, label) {
+            .Ok(c) => c,
+            .Err(e) => {
+                t3_bridge_gateway.http_wire.write_json_response(mut out, 500u16, json_err_obj(e), Vec.new(), ka)
+                return .Handled
+            }
+        }
+        let exclude = st.auth.list_credential_ids()
+        let j = std.bytes.Bytes.with_capacity(512u64)
+        j.push_str("{\"challenge\":")
+        std.json.push_str(mut j, challenge)
+        j.push_str(",\"rp\":{\"id\":")
+        std.json.push_str(mut j, st.auth.rp_id())
+        j.push_str(",\"name\":\"T3 Phone Bridge\"},\"user\":{\"id\":\"dDMtYnJpZGdlLW93bmVy\",\"name\":")
+        std.json.push_str(mut j, label)
+        j.push_str(",\"displayName\":")
+        std.json.push_str(mut j, label)
+        j.push_str("},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}],\"timeout\":60000,\"attestation\":\"none\",\"authenticatorSelection\":{\"authenticatorAttachment\":\"platform\",\"residentKey\":\"required\",\"userVerification\":\"required\"},\"excludeCredentials\":[")
+        let i: u64 = 0u64
+        while i < exclude.len() {
+            if i > 0u64 { j.push_byte(44u8) }
+            j.push_str("{\"type\":\"public-key\",\"id\":")
+            std.json.push_str(mut j, exclude[i])
+            j.push_str("}")
+            i = i + 1u64
+        }
+        j.push_str("]}")
+        let body = try { j.to_str()? } catch { std.Malformed { .. } => "{}" }
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, body, Vec.new(), ka)
+        return .Handled
+    }
+
+    if m == "POST" && (p == "/auth/register/finish" || p == "/auth/register/verify") {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("Invalid JSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let root = doc.root()
+        let .Some(cdj) = doc_opt_str(root, "clientDataJSON") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing clientDataJSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let .Some(att) = doc_opt_str(root, "attestationObject") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing attestationObject"), Vec.new(), ka)
+            return .Handled
+        }
+        let expected_id = doc_opt_str(root, "id") ?? ""
+        let label = doc_opt_str(root, "label")
+        match st.auth.authenticate_registration(cdj, att, expected_id, label) {
+            .Ok(res) => write_token_response(mut out, st, res.sub, .Some(res.redirect), ka),
+            .Err(msg) => t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj(msg), Vec.new(), ka),
+        }
+        return .Handled
+    }
+
+    if m == "POST" && (p == "/auth/login/start" || p == "/auth/login/options") {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_only_err("Invalid JSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let allow = st.auth.list_credential_ids()
+        if allow.is_empty() {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_only_err("No passkey registered yet"), Vec.new(), ka)
+            return .Handled
+        }
+        let redir = t3_bridge_gateway.auth.sanitize_redirect(doc_opt_str(doc.root(), "redirect"))
+        let challenge = match st.auth.issue_challenge(.Login, redir, "") {
+            .Ok(c) => c,
+            .Err(e) => {
+                t3_bridge_gateway.http_wire.write_json_response(mut out, 500u16, json_err_obj(e), Vec.new(), ka)
+                return .Handled
+            }
+        }
+        let j = std.bytes.Bytes.with_capacity(384u64)
+        j.push_str("{\"challenge\":")
+        std.json.push_str(mut j, challenge)
+        j.push_str(",\"rpId\":")
+        std.json.push_str(mut j, st.auth.rp_id())
+        j.push_str(",\"timeout\":60000,\"userVerification\":\"required\",\"allowCredentials\":[")
+        let i: u64 = 0u64
+        while i < allow.len() {
+            if i > 0u64 { j.push_byte(44u8) }
+            j.push_str("{\"type\":\"public-key\",\"id\":")
+            std.json.push_str(mut j, allow[i])
+            j.push_str("}")
+            i = i + 1u64
+        }
+        j.push_str("]}")
+        let body = try { j.to_str()? } catch { std.Malformed { .. } => "{}" }
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 200u16, body, Vec.new(), ka)
+        return .Handled
+    }
+
+    if m == "POST" && (p == "/auth/login/finish" || p == "/auth/login/verify") {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("Invalid JSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let root = doc.root()
+        let .Some(id) = doc_opt_str(root, "id") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing id"), Vec.new(), ka)
+            return .Handled
+        }
+        let .Some(cdj) = doc_opt_str(root, "clientDataJSON") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing clientDataJSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let .Some(auth_data) = doc_opt_str(root, "authenticatorData") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing authenticatorData"), Vec.new(), ka)
+            return .Handled
+        }
+        let .Some(sig) = doc_opt_str(root, "signature") else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("missing signature"), Vec.new(), ka)
+            return .Handled
+        }
+        match st.auth.authenticate_login(id, cdj, auth_data, sig) {
+            .Ok(res) => write_token_response(mut out, st, res.sub, .Some(res.redirect), ka),
+            .Err(msg) => t3_bridge_gateway.http_wire.write_json_response(mut out, 401u16, json_err_obj(msg), Vec.new(), ka),
+        }
+        return .Handled
+    }
+
+    if m == "POST" && p == "/auth/pin" {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 400u16, json_err_obj("Invalid JSON"), Vec.new(), ka)
+            return .Handled
+        }
+        let root = doc.root()
+        let pin = doc_opt_str(root, "pin") ?? ""
+        if !st.auth.verify_dev_pin(pin) {
+            t3_bridge_gateway.http_wire.write_json_response(mut out, 401u16, "{\"ok\":false,\"error\":\"Invalid PIN\"}", Vec.new(), ka)
+            return .Handled
+        }
+        let redir = t3_bridge_gateway.auth.sanitize_redirect(doc_opt_str(root, "redirect"))
+        write_token_response(mut out, st, "dev-pin", .Some(redir), ka)
+        return .Handled
+    }
+
+    if m == "GET" && p == "/ws/bridge" {
+        let .Some(token) = extract_ws_token(req) else {
+            st.record_auth_reject("missing bearer token")
+            std.sys.Stdio.eprintln("ws/bridge 401: missing bearer token")
+            t3_bridge_gateway.http_wire.write_text_response(mut out, 401u16, "missing bearer token", false)
+            return .Handled
+        }
+        if st.auth.verify_jwt(token) is .Err(err) {
+            st.record_auth_reject(err)
+            std.sys.Stdio.eprintln("ws/bridge 401: ${err}")
+            t3_bridge_gateway.http_wire.write_text_response(mut out, 401u16, err, false)
+            return .Handled
+        }
+        let .Some(ws_key) = t3_bridge_gateway.http_wire.get_header(req.headers, "sec-websocket-key") else {
+            t3_bridge_gateway.http_wire.write_text_response(mut out, 400u16, "missing Sec-WebSocket-Key", false)
+            return .Handled
+        }
+        return .UpgradeWs { sec_ws_key: ws_key }
+    }
+
+    t3_bridge_gateway.http_wire.write_text_response(mut out, 404u16, "Not Found", ka)
+    .Handled
+}
+
+priv fn passkey_html() -> str {
+    r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>T3 Phone Bridge</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100svh; display: flex; align-items: center; justify-content: center;
+    background: #0b0d10; color: #f2f5f7; font: 16px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    padding: 24px;
+  }
+  .card {
+    width: 100%; max-width: 360px; background: #14181e; border: 1px solid #232a33;
+    border-radius: 20px; padding: 28px 24px; text-align: center;
+  }
+  .icon {
+    width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 16px;
+    background: #1b222c; display: grid; place-items: center;
+  }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+  p { margin: 0 0 22px; color: #8c98a6; font-size: 14px; }
+  button {
+    width: 100%; padding: 14px 16px; border: 0; border-radius: 12px;
+    background: #2f80ed; color: #fff; font: 600 16px/1 system-ui, sans-serif; cursor: pointer;
+  }
+  button.secondary { background: #202731; color: #d5dde5; margin-top: 10px; font-weight: 500; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  input {
+    width: 100%; padding: 12px 14px; margin-top: 10px; border-radius: 10px;
+    border: 1px solid #2b3440; background: #0e1217; color: #f2f5f7; font-size: 15px;
+  }
+  .sep { height: 1px; background: #232a33; margin: 18px 0; }
+  #err { margin-top: 14px; color: #ff6b6b; font-size: 13px; min-height: 18px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="icon">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+      <path d="m9 12 2 2 4-4"/>
+    </svg>
+  </div>
+  <h1>T3 Phone Bridge</h1>
+  <p id="sub">Approve remote session with Face ID</p>
+  <button id="loginBtn">Approve</button>
+  <button id="regBtn" class="secondary">Register Passkey</button>
+  <div id="pinWrap" class="hidden">
+    <div class="sep"></div>
+    <input id="pinInput" type="password" inputmode="numeric" placeholder="PIN" autocomplete="one-time-code">
+    <button id="pinBtn" class="secondary">Use PIN</button>
+  </div>
+  <div id="err"></div>
+</div>
+<script>
+const REDIRECT = "__REDIRECT__";
+const HAS_PASSKEY = __HAS_PASSKEY__;
+const DEV_PIN = __DEV_PIN__;
+const errEl = document.getElementById("err");
+const loginBtn = document.getElementById("loginBtn");
+const regBtn = document.getElementById("regBtn");
+if (!HAS_PASSKEY) {
+  loginBtn.classList.add("hidden");
+  regBtn.classList.remove("secondary");
+  document.getElementById("sub").textContent = "Create a Passkey for this device";
+}
+if (DEV_PIN) document.getElementById("pinWrap").classList.remove("hidden");
+
+const b64uToBuf = (s) => {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64u = (b) =>
+  btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "Request failed");
+  return j;
+}
+
+loginBtn.onclick = async () => {
+  errEl.textContent = "";
+  try {
+    const opts = await post("/auth/login/start", { redirect: REDIRECT });
+    opts.challenge = b64uToBuf(opts.challenge);
+    opts.allowCredentials = (opts.allowCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) }));
+    const cred = await navigator.credentials.get({ publicKey: opts });
+    const res = await post("/auth/login/finish", {
+      id: bufToB64u(cred.rawId),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      authenticatorData: bufToB64u(cred.response.authenticatorData),
+      signature: bufToB64u(cred.response.signature),
+    });
+    location.href = res.redirectUrl;
+  } catch (e) { errEl.textContent = e.message || String(e); }
+};
+
+regBtn.onclick = async () => {
+  errEl.textContent = "";
+  try {
+    const opts = await post("/auth/register/start", { redirect: REDIRECT, label: "iPhone" });
+    opts.challenge = b64uToBuf(opts.challenge);
+    opts.user.id = b64uToBuf(opts.user.id);
+    opts.excludeCredentials = (opts.excludeCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) }));
+    const cred = await navigator.credentials.create({ publicKey: opts });
+    const res = await post("/auth/register/finish", {
+      id: bufToB64u(cred.rawId),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      attestationObject: bufToB64u(cred.response.attestationObject),
+      label: "iPhone",
+    });
+    location.href = res.redirectUrl;
+  } catch (e) { errEl.textContent = e.message || String(e); }
+};
+
+if (DEV_PIN) {
+  document.getElementById("pinBtn").onclick = async () => {
+    errEl.textContent = "";
+    try {
+      const pin = document.getElementById("pinInput").value;
+      const res = await post("/auth/pin", { pin, redirect: REDIRECT });
+      location.href = res.redirectUrl;
+    } catch (e) { errEl.textContent = e.message || String(e); }
+  };
+}
+</script>
+</body>
+</html>
+"##
+}

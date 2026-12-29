@@ -1,0 +1,386 @@
+namespace t3bridge_core
+
+@repr(C)
+@derive(Copy)
+pub struct PipeFds {
+    pub rd: i32,
+    pub wr: i32,
+}
+
+shareable extern service PipeSys {
+    fn pipe(mut fds: PipeFds) -> i32 fails { std.os.Errno } = "pipe"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+shareable extern service StatusNotify {
+    fn set(cb_addr: u64, ctx_addr: u64) = "t3bridge_cb_set"
+    fn fire() = "t3bridge_cb_fire"
+}
+
+shareable extern service SockUtil {
+    fn tune_ws_socket(fd: i32) = "t3bridge_tune_ws_socket"
+    fn unsent_bytes(fd: i32) -> i32 = "t3bridge_socket_unsent_bytes"
+    fn connect_nb(ip_bytes: [u8], port: u16, mut out_connected: i32) -> i32 = "t3bridge_connect_nb"
+    fn so_error(fd: i32) -> i32 = "t3bridge_socket_so_error"
+}
+
+/// Fires the optional Swift/C status-change callback lock-free.
+/// MUST be called outside any `MetricsData` mutex to prevent re-entrant deadlocks.
+pub fn notify_status_changed() needs { StatusNotify } {
+    StatusNotify.fire()
+}
+
+// Darwin / POSIX fcntl constants (F_GETFL=3, F_SETFL=4, O_NONBLOCK=0x0004 on Darwin, 0x0800 on Linux)
+priv fn o_nonblock_flag() -> i32 {
+    if std.os.linux() { 2048i32 } else { 4i32 }
+}
+
+priv fn set_fd_nonblocking(fd: i32) needs { PipeSys } {
+    let _ = try {
+        let fl = PipeSys.fcntl(fd, 3i32, 0i32)?
+        let _ = PipeSys.fcntl(fd, 4i32, fl | o_nonblock_flag())?
+        0i32
+    } catch {
+        std.os.Errno { .. } => 0i32,
+    }
+}
+
+pub fn make_wake_pipe() -> PipeFds needs { PipeSys } {
+    let fds = PipeFds { rd: -1i32, wr: -1i32 }
+    let ok = try {
+        let rc = PipeSys.pipe(mut fds)?
+        rc == 0i32
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if ok {
+        set_fd_nonblocking(fds.rd)
+        set_fd_nonblocking(fds.wr)
+    }
+    fds
+}
+
+pub fn wake_pipe_signal(wr_fd: i32) needs { PipeSys } {
+    if wr_fd >= 0i32 {
+        let one: [u8; 1] = [1u8]
+        let _ = try {
+            PipeSys.write(wr_fd, one)?
+        } catch {
+            std.os.Errno { .. } => 0i64,
+        }
+    }
+}
+
+pub fn wake_pipe_drain(rd_fd: i32) needs { PipeSys } {
+    if rd_fd < 0i32 {
+        return
+    }
+    let scratch: [u8; 64] = [0u8; 64]
+    while true {
+        let n = try {
+            PipeSys.read(rd_fd, mut scratch)?
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        if n <= 0i64 {
+            break
+        }
+    }
+}
+
+pub fn wake_pipe_close(fds: PipeFds) needs { PipeSys } {
+    if fds.rd >= 0i32 {
+        let _ = try { PipeSys.close(fds.rd)? } catch { std.os.Errno { .. } => 0i32 }
+    }
+    if fds.wr >= 0i32 {
+        let _ = try { PipeSys.close(fds.wr)? } catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        0u64
+    } else {
+        (ts.ns / 1_000_000i64).to_u64()
+    }
+}
+
+pub struct MetricsData {
+    pub agent: AgentActivity,
+    pub agent_seq: u64,
+    pub auth_expired: bool,
+    pub state: str,
+    pub transport: str,
+    pub last_error: str,
+    pub wda_ready: bool,
+    pub wda_authorized: bool,
+    pub paused: bool,
+    pub locked: bool,
+    pub ws_connected: bool,
+    pub frames_sent: u64,
+    pub bytes_sent: u64,
+    pub syslog_lines: u64,
+    pub http_proxied: u64,
+    pub reconnect_count: u64,
+    pub ewma_rtt_ms: u64,
+    pub last_write_ms: u64,
+    pub started_at_ns: Option<u64>,
+}
+
+pub fn MetricsData.initial() -> MetricsData {
+    MetricsData {
+        agent: AgentActivity.idle(),
+        agent_seq: 0u64,
+        auth_expired: false,
+        state: "idle",
+        transport: "none",
+        last_error: "",
+        wda_ready: false,
+        wda_authorized: false,
+        paused: false,
+        locked: false,
+        ws_connected: false,
+        frames_sent: 0u64,
+        bytes_sent: 0u64,
+        syslog_lines: 0u64,
+        http_proxied: 0u64,
+        reconnect_count: 0u64,
+        ewma_rtt_ms: 0u64,
+        last_write_ms: 0u64,
+        started_at_ns: .None,
+    }
+}
+
+pub fn MetricsData.adaptive(m: MetricsData) -> AdaptiveProfile {
+    compute_adaptive_profile(m.ws_connected, m.ewma_rtt_ms, m.last_write_ms)
+}
+
+pub fn MetricsData.record_rtt_ms(mut m: MetricsData, sample: u64) {
+    if m.ewma_rtt_ms == 0u64 {
+        m.ewma_rtt_ms = sample
+    } else {
+        m.ewma_rtt_ms = (m.ewma_rtt_ms * 3u64 + sample) / 4u64
+    }
+}
+
+pub fn MetricsData.snapshot_json(m: MetricsData, now_ns: u64) -> str {
+    let uptime_sec: u64 = match m.started_at_ns {
+        .Some(start_ns) => {
+            if now_ns > start_ns { (now_ns - start_ns) / 1_000_000_000u64 } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+    let ap = m.adaptive()
+    let eff_state = if m.auth_expired { "auth_expired" } else { m.state.clone() }
+    let eff_err = if m.auth_expired { AUTH_EXPIRED_ERROR } else { m.last_error.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"agent_state\":")
+    std.json.push_str(mut out, m.agent.state)
+    out.push_str(",\"agent_summary\":")
+    std.json.push_str(mut out, m.agent.summary)
+    out.push_str(",\"agent_action\":")
+    std.json.push_str(mut out, m.agent.action)
+    out.push_str(",\"agent_target_app\":")
+    std.json.push_str(mut out, m.agent.target_app)
+    out.push_str(",\"agent_updated_ms\":")
+    out.push_u64(m.agent.ts)
+    out.push_str(",\"agent_seq\":")
+    out.push_u64(m.agent_seq)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, eff_state)
+    out.push_str(",\"transport\":")
+    std.json.push_str(mut out, m.transport)
+    out.push_str(",\"wda_ready\":")
+    push_json_bool(mut out, m.wda_ready)
+    out.push_str(",\"wda_authorized\":")
+    push_json_bool(mut out, m.wda_authorized)
+    out.push_str(",\"paused\":")
+    push_json_bool(mut out, m.paused)
+    out.push_str(",\"locked\":")
+    push_json_bool(mut out, m.locked)
+    out.push_str(",\"gateway_connected\":")
+    push_json_bool(mut out, m.ws_connected)
+    out.push_str(",\"ws_connected\":")
+    push_json_bool(mut out, m.ws_connected)
+    out.push_str(",\"frames_sent\":")
+    out.push_u64(m.frames_sent)
+    out.push_str(",\"bytes_sent\":")
+    out.push_u64(m.bytes_sent)
+    out.push_str(",\"syslog_lines\":")
+    out.push_u64(m.syslog_lines)
+    out.push_str(",\"http_proxied\":")
+    out.push_u64(m.http_proxied)
+    out.push_str(",\"reconnect_count\":")
+    out.push_u64(m.reconnect_count)
+    out.push_str(",\"ewma_rtt_ms\":")
+    out.push_u64(m.ewma_rtt_ms)
+    if m.ewma_rtt_ms > 0u64 {
+        out.push_str(",\"rtt_ms\":")
+        out.push_u64(m.ewma_rtt_ms)
+    } else {
+        out.push_str(",\"rtt_ms\":null")
+    }
+    out.push_str(",\"last_write_ms\":")
+    out.push_u64(m.last_write_ms)
+    out.push_str(",\"target_fps\":")
+    out.push_u64(ap.target_fps.to_u64())
+    out.push_str(",\"max_dim\":")
+    out.push_u64(ap.max_dim.to_u64())
+    out.push_str(",\"quality\":")
+    out.push_str(ap.quality_str())
+    out.push_str(",\"uptime_sec\":")
+    out.push_u64(uptime_sec)
+    out.push_str(",\"last_error\":")
+    std.json.push_str(mut out, eff_err)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"state\":\"error\"}" }
+}
+
+pub struct SessionShared {
+    pub cancelled: bool,
+    pub jwt: str,
+    pub jwt_gen: u64,
+    pub net_gen: u64,
+    pub promo_gen: u64,
+    pub in_flight_http: u64,
+    pub latest_frame: Option<Vec<u8>>,
+    pub ctrl_outbox: Vec<str>,
+    pub syslog_outbox: Vec<str>,
+    pub ws_wake_wr: i32,
+    pub ingest_wake_wr: i32,
+    pub health_wake_wr: i32,
+}
+
+pub fn SessionShared.new(
+    jwt: str,
+    ws_wake_wr: i32,
+    ingest_wake_wr: i32,
+    health_wake_wr: i32,
+) -> SessionShared {
+    SessionShared {
+        cancelled: false,
+        jwt: jwt.clone(),
+        jwt_gen: 0u64,
+        net_gen: 0u64,
+        promo_gen: 0u64,
+        in_flight_http: 0u64,
+        latest_frame: .None,
+        ctrl_outbox: [],
+        syslog_outbox: [],
+        ws_wake_wr: ws_wake_wr,
+        ingest_wake_wr: ingest_wake_wr,
+        health_wake_wr: health_wake_wr,
+    }
+}
+
+pub fn session_push_ctrl(
+    shared: Shared<Mutex<SessionShared>>,
+    move msg: str,
+) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        if s.ctrl_outbox.len() < 256u64 {
+            s.ctrl_outbox.push(move msg)
+        }
+        s.ws_wake_wr
+    }
+    wake_pipe_signal(wake_fd)
+}
+
+pub fn session_begin_http_req(shared: Shared<Mutex<SessionShared>>) {
+    Shared.with_mutex(shared) { mut s =>
+        s.in_flight_http = s.in_flight_http + 1u64
+    }
+}
+
+pub fn session_finish_http_resp(
+    shared: Shared<Mutex<SessionShared>>,
+    move msg: str,
+) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        if s.in_flight_http > 0u64 {
+            s.in_flight_http = s.in_flight_http - 1u64
+        }
+        if s.ctrl_outbox.len() < 256u64 {
+            s.ctrl_outbox.push(move msg)
+        }
+        s.ws_wake_wr
+    }
+    wake_pipe_signal(wake_fd)
+}
+
+pub fn session_push_frame(
+    shared: Shared<Mutex<SessionShared>>,
+    move pkt: Vec<u8>,
+) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        // 1-slot overwrite queue: stale frames are always dropped (zero bufferbloat).
+        s.latest_frame = .Some(move pkt)
+        s.ws_wake_wr
+    }
+    wake_pipe_signal(wake_fd)
+}
+
+pub fn session_clear_frame(shared: Shared<Mutex<SessionShared>>) {
+    Shared.with_mutex(shared) { mut s =>
+        s.latest_frame = .None
+    }
+}
+
+pub fn session_notify_health_change(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
+    let h_fd = Shared.with_mutex(shared) { mut s =>
+        s.health_wake_wr
+    }
+    wake_pipe_signal(h_fd)
+}
+
+pub fn session_notify_promo(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        s.promo_gen = s.promo_gen + 1u64
+        s.ws_wake_wr
+    }
+    wake_pipe_signal(wake_fd)
+}
+
+pub fn session_notify_network_change(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
+    let (ws_fd, h_fd) = Shared.with_mutex(shared) { mut s =>
+        s.net_gen = s.net_gen + 1u64
+        (s.ws_wake_wr, s.health_wake_wr)
+    }
+    wake_pipe_signal(ws_fd)
+    wake_pipe_signal(h_fd)
+}
+
+pub fn session_update_jwt(shared: Shared<Mutex<SessionShared>>, new_jwt: str) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        if s.jwt != new_jwt {
+            s.jwt = new_jwt.clone()
+            s.jwt_gen = s.jwt_gen + 1u64
+            s.net_gen = s.net_gen + 1u64
+            s.ws_wake_wr
+        } else {
+            -1i32
+        }
+    }
+    if wake_fd >= 0i32 {
+        wake_pipe_signal(wake_fd)
+    }
+}
+
+pub fn session_cancel(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
+    let (w1, w2, w3) = Shared.with_mutex(shared) { mut s =>
+        s.cancelled = true
+        (s.ws_wake_wr, s.ingest_wake_wr, s.health_wake_wr)
+    }
+    wake_pipe_signal(w1)
+    wake_pipe_signal(w2)
+    wake_pipe_signal(w3)
+}
+
+pub fn session_is_cancelled(shared: Shared<Mutex<SessionShared>>) -> bool {
+    Shared.with_mutex(shared) { mut s => s.cancelled }
+}

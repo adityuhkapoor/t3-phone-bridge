@@ -15,8 +15,8 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 feedbackSection
-                gatewaySection
                 controlSection
+                gatewaySection
                 diagnosticsSection
             }
             .navigationTitle("Settings")
@@ -50,7 +50,7 @@ struct SettingsView: View {
             if feedback.bannersEnabled && feedback.bannersBlocked {
                 allowButton(UIApplication.openNotificationSettingsURLString)
             }
-            Toggle("Action Haptics", isOn: $feedback.hapticsEnabled)
+            Toggle("Haptic Heads-Up", isOn: $feedback.hapticsEnabled)
         }
         .tint(T3Palette.emerald)
     }
@@ -105,6 +105,9 @@ struct SettingsView: View {
 
     private var controlSection: some View {
         Section("Control") {
+            Picker("Auto-Off When Locked", selection: $controller.lockAutoOff) {
+                ForEach(LockAutoOff.allCases) { Text($0.label).tag($0) }
+            }
             LabeledContent("Pairing File") {
                 Button(controller.hasPairingFile ? "Replace" : "Import") { showPairingImporter = true }
             }

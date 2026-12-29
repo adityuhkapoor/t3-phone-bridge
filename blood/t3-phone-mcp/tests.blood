@@ -66,3 +66,90 @@ test "mcp_initialize_and_tools_list" {
         client.ctl.close()
     }
 }
+
+priv fn serve_423_requests(listen_fd: i32, max_reqs: u64, req_count: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    while served < max_reqs {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(cfd) = cfd_opt else { break }
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try { std.sys.Net.recv_upto(cfd, mut buf, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        let req_str = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        let is_status = req_str.starts_with("GET /status ")
+        let resp = if is_status {
+            let body = "{\"value\":{\"windowSize\":{\"width\":390,\"height\":844},\"paused\":true,\"locked\":false}}"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else {
+            let _ = req_count.fetch_add(1u64, .AcqRel)
+            let body = "{\"error\":\"paused_by_user\",\"message\":\"The user paused the session. Wait until they resume.\"}"
+            "HTTP/1.1 423 Locked\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        }
+        let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "http_423_locked_surfaces_cleanly_without_retry_in_observe_act_batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        assert(port != 0u16)
+        let raw_lf = std.os.into_raw(move lf)
+        let non_status_hits = std.sync.Atomic.new(0u64)
+
+        // Expected requests across 4 calls:
+        // 1. observe(auto): GET /status (1) + GET /elements (423 -> stops immediately, no /frame.jpg or /screenshot.jpg!)
+        // 2. observe(vision): GET /frame.jpg (423 -> stops immediately, no /screenshot.jpg!)
+        // 3. act(double_tap): POST /wda/batch (423 -> stops immediately, no /wda/tap/0 fallback!)
+        // 4. batch(2 steps): POST /wda/batch (423 -> stops immediately, no sequential fallback!)
+        scope {
+            let srv = fork {
+                serve_423_requests(raw_lf, 5u64, non_status_hits)
+            }
+
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let obs_auto = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(obs_auto.image_b64.is_none())
+            assert(obs_auto.text_json.contains("\"httpStatus\":423"))
+            assert(obs_auto.text_json.contains("\"paused_by_user\""))
+
+            let obs_vis = t3_phone_mcp.bridge.observe(mut client, "vision", 480i64, 0.55, "")
+            assert(obs_vis.image_b64.is_none())
+            assert(obs_vis.text_json.contains("\"httpStatus\":423"))
+            assert(obs_vis.text_json.contains("\"paused_by_user\""))
+
+            let act_args = try { std.json.Value.parse("{\"op\":\"double_tap\",\"x\":100,\"y\":200}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let act_res = t3_phone_mcp.bridge.act(mut client, act_args)
+            assert(act_res.text_json.contains("\"httpStatus\":423"))
+            assert(act_res.text_json.contains("\"paused_by_user\""))
+
+            let batch_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20},{\"op\":\"tap\",\"x\":30,\"y\":40}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let batch_res = t3_phone_mcp.bridge.batch(mut client, batch_args)
+            assert(batch_res.text_json.contains("\"httpStatus\":423"))
+            assert(batch_res.text_json.contains("\"paused_by_user\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        // Exactly 4 non-status 423 hits proves ZERO retries or fallbacks occurred!
+        assert(non_status_hits.load(.Acquire) == 4u64)
+    }
+}
+
+test "chunked_decoder_rejects_u64_overflow_and_corrupt_terminator_without_trapping" {
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("10000000000000000\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("1\r\na\r\nffffffffffffffff\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhelloXX0\r\n\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")) is .Done { .. })
+}
