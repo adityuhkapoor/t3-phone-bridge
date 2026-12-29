@@ -1017,3 +1017,210 @@ test "mcp_tools_list_exposes_v62_programmatic_ops" {
     let parsed = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
     assert(parsed.is_array() && parsed.len() == 5u64)
 }
+
+test "v63_fnv1a_64_and_mutating_op_classification" {
+    assert(t3_phone_mcp.bridge.fnv1a_64("") == 0xcbf29ce484222325u64)
+    assert(t3_phone_mcp.bridge.fnv1a_64("foobar") == 0x85944171f73967e8u64)
+    assert(t3_phone_mcp.bridge.fnv1a_64("a") != t3_phone_mcp.bridge.fnv1a_64("b"))
+
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("tap"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("tap_ref"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("tap_label"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("double_tap"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("long_press"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("swipe"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("keys"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("tap_and_type"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("button"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("launch"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("activate"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("open_url"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("scroll_to"))
+
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("wait"))
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("wait_settled"))
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("get_clipboard"))
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("set_clipboard"))
+}
+
+priv fn serve_v63_stuck_sequence(listen_fd: i32)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let ui_a = "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Continue\",\"c\":[195,700]}],\"jpeg_b64\":\"/9j/a\"}"
+    let ui_b = "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Txt\",\"l\":\"Done\",\"c\":[195,200]}],\"jpeg_b64\":\"/9j/b\"}"
+    let served: u64 = 0u64
+    // 0: observe -> UI A (baseline, streak 0)
+    // 1: act(tap) -> UI A (streak 1, no stuck)
+    // 2: act(tap) -> UI A (streak 2, stuck:2 + SCREEN_UNCHANGED_2X)
+    // 3: act(tap) -> UI A (streak 3, stuck:3 + SCREEN_UNCHANGED_3X)
+    // 4: act(tap) -> UI B (streak resets to 0, no stuck)
+    // 5: batch([tap]) -> UI B (streak 1, no stuck)
+    // 6: batch([wait, tap]) -> UI B (streak 2, stuck:2 + SCREEN_UNCHANGED_2X)
+    while served < 7u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let _ = read_full_http_req(cfd)
+        if served <= 3u64 {
+            send_json_resp(cfd, "200 OK", ui_a)
+        } else {
+            send_json_resp(cfd, "200 OK", ui_b)
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v63_stuck_detector_observe_tap_streak_and_reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+
+        scope {
+            let srv = fork {
+                serve_v63_stuck_sequence(raw_lf)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            let tap_args = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":195,\"y\":700}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+
+            // Baseline observe sets last_ui_hash, streak = 0, no stuck
+            let o0 = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(client.has_last_ui_hash)
+            assert(client.unchanged_streak == 0u64)
+            assert(!o0.text_json.contains("\"stuck\""))
+
+            // 1st tap returning same UI -> streak = 1, zero extra bytes (no stuck/hint)
+            let t1 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+            assert(!t1.text_json.contains("\"stuck\""))
+            assert(!t1.text_json.contains("\"hint\""))
+
+            // 2nd tap returning same UI -> streak = 2, emits stuck:2 + SCREEN_UNCHANGED_2X
+            let t2 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 2u64)
+            assert(t2.text_json.contains("\"stuck\":2"))
+            assert(t2.text_json.contains("SCREEN_UNCHANGED_2X"))
+            let p2 = try { std.json.Value.parse(t2.text_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            assert(t3_phone_mcp.bridge.ji64(p2, "stuck") is .Some(2i64))
+            assert((t3_phone_mcp.bridge.jstr(p2, "hint") ?? "").starts_with("SCREEN_UNCHANGED_2X:"))
+
+            // 3rd tap returning same UI -> streak = 3, emits stuck:3 + SCREEN_UNCHANGED_3X
+            let t3 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 3u64)
+            assert(t3.text_json.contains("\"stuck\":3"))
+            assert(t3.text_json.contains("SCREEN_UNCHANGED_3X"))
+
+            // 4th tap returning different UI -> streak resets to 0, no stuck/hint
+            let t4 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 0u64)
+            assert(!t4.text_json.contains("\"stuck\""))
+            assert(!t4.text_json.contains("\"hint\""))
+
+            // Batch containing mutating op participates in stuck detection
+            let b1_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let b1 = t3_phone_mcp.bridge.batch(mut client, b1_args)
+            assert(client.unchanged_streak == 1u64)
+            assert(!b1.text_json.contains("\"stuck\""))
+
+            let b2_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"wait\",\"ms\":10},{\"op\":\"tap\",\"x\":10,\"y\":20}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let b2 = t3_phone_mcp.bridge.batch(mut client, b2_args)
+            assert(client.unchanged_streak == 2u64)
+            assert(b2.text_json.contains("\"stuck\":2"))
+            assert(b2.text_json.contains("SCREEN_UNCHANGED_2X"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv fn serve_v63_empty_and_non_mutating(listen_fd: i32)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let ui_empty = "{\"ok\":true,\"pts\":[390,844],\"elements\":[],\"jpeg_b64\":\"/9j/e\"}"
+    let ui_same = "{\"ok\":true,\"clipboard\":\"hi\",\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Keep\",\"c\":[100,200]}],\"jpeg_b64\":\"/9j/s\"}"
+    let served: u64 = 0u64
+    // 0..2: vision / empty WebView responses (must never trigger stuck)
+    // 3: observe -> ui_same
+    // 4: get_clipboard -> ui_same (non-mutating)
+    // 5: wait -> ui_same (non-mutating)
+    // 6: batch([wait, get_clipboard]) -> ui_same (non-mutating)
+    while served < 7u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let _ = read_full_http_req(cfd)
+        if served < 3u64 {
+            send_json_resp(cfd, "200 OK", ui_empty)
+        } else {
+            send_json_resp(cfd, "200 OK", ui_same)
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v63_stuck_detector_ignores_empty_ui_vision_and_non_mutating_ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+
+        scope {
+            let srv = fork {
+                serve_v63_empty_and_non_mutating(raw_lf)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // Vision-only and empty WebView taps never false-positive "stuck"
+            let vis_tap = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":100,\"y\":200,\"observe\":\"vision\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let v1 = t3_phone_mcp.bridge.act(mut client, vis_tap)
+            let v2 = t3_phone_mcp.bridge.act(mut client, vis_tap)
+            let empty_auto_tap = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":100,\"y\":200}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let v3 = t3_phone_mcp.bridge.act(mut client, empty_auto_tap)
+            assert(client.unchanged_streak == 0u64)
+            assert(!v1.text_json.contains("\"stuck\""))
+            assert(!v2.text_json.contains("\"stuck\""))
+            assert(!v3.text_json.contains("\"stuck\""))
+
+            // Non-mutating get_clipboard / wait / non-mutating batch never increment unchanged_streak
+            let _ = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            let gc = try { std.json.Value.parse("{\"op\":\"get_clipboard\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r_gc = t3_phone_mcp.bridge.act(mut client, gc)
+            assert(client.unchanged_streak == 0u64)
+            assert(!r_gc.text_json.contains("\"stuck\""))
+
+            let wt = try { std.json.Value.parse("{\"op\":\"wait\",\"ms\":10}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r_wt = t3_phone_mcp.bridge.act(mut client, wt)
+            assert(client.unchanged_streak == 0u64)
+            assert(!r_wt.text_json.contains("\"stuck\""))
+
+            let nb = try { std.json.Value.parse("{\"steps\":[{\"op\":\"wait\",\"ms\":5},{\"op\":\"get_clipboard\"}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r_nb = t3_phone_mcp.bridge.batch(mut client, nb)
+            assert(client.unchanged_streak == 0u64)
+            assert(!r_nb.text_json.contains("\"stuck\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+test "v63_mcp_tools_describe_stuck_signal_and_keep_five_tools" {
+    let s = t3_phone_mcp.mcp.compact_tools_schema()
+    assert(s.contains("stuck"))
+    let parsed = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(parsed.is_array() && parsed.len() == 5u64)
+    assert(t3_phone_mcp.mcp.SERVER_VERSION == "5.0.0")
+}
