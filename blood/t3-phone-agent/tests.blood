@@ -731,6 +731,12 @@ test "continuity_async_start_controls_status_and_preflight_without_dialing" {
         let expected = ["accepted","queued","queued","queued","continuity","hangup_requested"]
         let i = 0u64
         while i < requests.len() {
+            if i == 3u64 {
+                let denied = t3_phone_agent.mcp.rpc(c,requests[i],lock,jobs,replies) ?? ""
+                assert(denied.contains("virtual_mic_required") && !denied.contains("Please hold"))
+                assert((lock.with { mut s => s.pending.len() }) == 2u64)
+                lock.with { mut s => s.speech_ready = true }
+            }
             let response = t3_phone_agent.mcp.rpc(c,requests[i],lock,jobs,replies) ?? ""
             assert(response.contains(expected[i]) && !response.contains("2814") && !response.contains("Please hold"))
             i = i+1u64
@@ -771,4 +777,108 @@ test "freeze_variants_require_whole_words_and_collect_only_final_codes" {
     assert(mixed.state == "ssn")
     let reversed = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),["For English press 2. For Spanish press 1."])
     assert(reversed.actions.is_empty())
+}
+
+test "signed_hal_driver_properties_and_loopback" {
+    provide { t3_phone_agent.macos.AudioSys } {
+        assert(t3_phone_agent.macos.AudioSys.hal_test() == 1i32)
+    }
+}
+
+test "transunion_bot_and_verification_in_any_order" {
+    let pb = t3_phone_agent.ivr.builtin_transunion_freeze()
+    let v = t3_phone_agent.ivr.fixture()
+    let prompts = ["Please say or enter your current mailing zip code.", "Enter your SSN.", "Enter your date of birth."]
+    let choices = ["Press or say one", "For English", "Press 1"]
+    let menus = ["How can we help you today?", "What are you calling about?", "Tell me why you're calling."]
+    let i = 0u64
+    while i < 6u64 {
+        let m = t3_phone_agent.ivr.Machine.new(pb)
+        let _ = m.decide(pb,v,choices[i%3u64],0i64,500i64,false)
+        assert(m.state == "menu" && m.actions[0u64] == "dtmf")
+        let idx = m.decide(pb,v,menus[i%3u64],1000i64,500i64,false)
+        assert(idx is .Some(j) && pb.rules[j].action is .Speak { text } && text == "place a security freeze")
+        assert(m.state == "zip_or_ssn")
+        let step = if i < 3u64 { 1u64 } else { 2u64 }
+        let k = 0u64
+        while k < 3u64 {
+            let _ = m.decide(pb,v,prompts[(i+k*step)%3u64],2000i64+k.to_i64()*1000i64,500i64,false)
+            assert(m.actions[2u64+k] == "dtmf_secret")
+            assert(m.state == (if k == 2u64 { "confirm" } else { "verify" }))
+            k = k+1u64
+        }
+        let _ = m.decide(pb,v,"If this is correct press 1",6000i64,500i64,false)
+        let _ = m.decide(pb,v,"Your freeze is now active. PIN number is nine eight four two.",8000i64,2000i64,false)
+        assert(m.status == "freeze_confirmed")
+        i = i+1u64
+    }
+    let repeated = t3_phone_agent.ivr.simulate(pb,v,[choices[0u64].clone(),menus[0u64].clone(),prompts[0u64].clone(),"Say your zip code."])
+    assert(repeated.status == "loop_breaker" && repeated.actions.len() == 3u64)
+}
+
+test "chexsystems_skips_language_and_ends_at_online_or_mail_only" {
+    let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let m = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),[
+        "You're calling about a security freeze. Is that right?",
+        "How do you want to provide this information online or by mail?"
+    ])
+    assert(m.ok() && !m.confirmed && m.status == "online_or_mail_only")
+    assert(m.actions.len() == 2u64 && m.actions[0u64] == "dtmf" && m.actions[1u64] == "hangup")
+    let combined = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),[
+        "Calling about a security freeze", "To place a security freeze, please provide this information online."
+    ])
+    assert(combined.status == "online_or_mail_only" && combined.actions.len() == 2u64)
+}
+
+test "human_introductions_override_bot_cues" {
+    let pb = t3_phone_agent.ivr.builtin_transunion_freeze()
+    let v = t3_phone_agent.ivr.fixture()
+    let m = t3_phone_agent.ivr.simulate(pb,v,["Automated self-service. How may I help you?", "Press 1 for English.",
+        "TransUnion.com. How can we help you today?", "You are speaking with a representative. Press 1."])
+    assert(m.actions.len() == 2u64 && m.status == "human_handoff")
+    assert(t3_phone_agent.ivr.simulate(pb,v,["How may I help you?"]).status == "human_handoff")
+}
+
+test "wait_prompt_timeout_inactive_validation_and_monotonic_redacted_cursor" {
+    provide { std.sys.Host } {
+        let c = t3_phone_agent.mcp.Config.empty()
+        let jobs = std.sync.Channel.new<(str,str,bool)>(1u64)
+        let replies = std.sync.Channel.new<(bool,str)>(1u64)
+        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
+        let bad = [r#"{"afterCount":-1}"#,r#"{"timeoutMs":99}"#,r#"{"timeoutMs":60001}"#,
+            r#"{"timeoutMs":"200"}"#,r#"{"other":1}"#,r#"{"afterCount":1,"afterCount":2}"#]
+        let i = 0u64
+        while i < bad.len() {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call_wait_prompt\",\"arguments\":${bad[i]}}}"
+            let response = t3_phone_agent.mcp.rpc(c,req,lock,jobs,replies) ?? ""
+            assert(response.contains("invalid_arguments"))
+            i = i+1u64
+        }
+        assert(t3_phone_agent.status.wait_prompt(lock,0u64,15000i64).contains("\"timedOut\":false"))
+        assert(t3_phone_agent.status.reserve(lock))
+        let pb = t3_phone_agent.ivr.builtin_transunion_freeze()
+        let v = t3_phone_agent.ivr.fixture()
+        let m = t3_phone_agent.ivr.Machine.new(pb)
+        i = 0u64
+        while i < 130u64 {
+            let _ = m.decide(pb,v,"line ${i} echo 000000000",0i64,500i64,false)
+            i = i+1u64
+        }
+        assert(m.transcript.len() == 128u64 && m.transcript_count == 130u64)
+        t3_phone_agent.status.update(lock,m,"tap",0u64,false)
+        let ready = t3_phone_agent.status.wait_prompt(lock,129u64,15000i64)
+        assert(ready.contains("\"transcriptCount\":130") && ready.contains("\"timedOut\":false") && !ready.contains("000000000"))
+        let timer = std.time.Timer.start()
+        assert(t3_phone_agent.status.wait_prompt(lock,130u64,100i64).contains("\"timedOut\":true"))
+        assert(timer.elapsed_ms() >= 100u64)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        let _ = std.sync.Mutex.into_inner(move lock)
+    }
+}
+
+test "digital_output_resamples_streams_and_wipes_on_barge_in" {
+    provide { t3_phone_agent.macos.AudioSys } {
+        assert(t3_phone_agent.macos.AudioSys.bridge_output_test() == 1i32)
+    }
 }

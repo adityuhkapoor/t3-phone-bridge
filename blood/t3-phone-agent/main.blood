@@ -20,6 +20,9 @@ priv fn run_cli(args: Vec<str>) -> u8
     }
     let cmd = args[0u64]
 
+    if cmd == "--input-guard" {
+        return if t3_phone_agent.macos.AudioSys.input_guard() != 0i32 { 0u8 } else { 1u8 }
+    }
     if cmd == "doctor" { println_str(t3_phone_agent.mcp.doctor()); return 0u8 }
     if cmd == "bench" {
         let (ok,data) = t3_phone_agent.bench.run()

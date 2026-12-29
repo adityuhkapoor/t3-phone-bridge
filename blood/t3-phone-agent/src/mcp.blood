@@ -5,10 +5,11 @@ pub const SCHEMA: str = r#"[
 {"name":"call_list_playbooks","description":"List available playbook aliases.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},
 {"name":"call_dry_run","description":"Simulate the selected playbook locally.","inputSchema":{"type":"object","properties":{"playbook":{"type":"string"}},"required":["playbook"],"additionalProperties":false}},
 {"name":"call_status","description":"Read the current or last call snapshot, including redacted transcript tail and any new confirmation code.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"call_wait_prompt","description":"Wait for a settled redacted utterance after transcriptCount or call end. Returns call_status with timedOut.","inputSchema":{"type":"object","properties":{"afterCount":{"type":"integer","minimum":0,"default":0},"timeoutMs":{"type":"integer","minimum":100,"maximum":60000,"default":15000}},"additionalProperties":false}},
 {"name":"call_start","description":"Place a real call. Use only with authorization. Slot values are bound locally at server startup.","inputSchema":{"type":"object","properties":{"playbook":{"type":"string"},"async":{"type":"boolean"}},"required":["playbook"],"additionalProperties":false}},
 {"name":"call_send_dtmf","description":"Send non-sensitive keypad input on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"digits":{"type":"string"}},"required":["digits"],"additionalProperties":false}},
 {"name":"call_send_secret_dtmf","description":"Send a locally bound numeric slot by name on an active call.","inputSchema":{"type":"object","properties":{"slot":{"type":"string"}},"required":["slot"],"additionalProperties":false}},
-{"name":"call_speak","description":"Speak public text locally on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
+{"name":"call_speak","description":"Speak public text on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
 {"name":"call_hangup","description":"End the active call.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}
 ]"#
 
@@ -107,7 +108,14 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
         _ => "",
     }
     let flags = if name == "call_start" { "|async|" } else { "" }
-    if !t3_phone_agent.json.fields(args,allowed,"",flags,"") { return invalid }
+    let ints = if name == "call_wait_prompt" { "|afterCount|timeoutMs|" } else { "" }
+    if !t3_phone_agent.json.fields(args,allowed,ints,flags,"") { return invalid }
+    if name == "call_wait_prompt" {
+        let after = t3_phone_agent.json.integer(args,"afterCount",0i64)
+        let timeout = t3_phone_agent.json.integer(args,"timeoutMs",15000i64)
+        if after < 0i64 || timeout < 100i64 || timeout > 60000i64 { return invalid }
+        return (true,t3_phone_agent.status.wait_prompt(lock,after.to_u64(),timeout))
+    }
     if name == "call_status" { return (true,t3_phone_agent.status.report(lock)) }
     let busy = (false,"{\"ok\":false,\"status\":\"call_busy\"}")
     let active = lock.with { mut s =>
@@ -132,6 +140,9 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
             _ => {
                 let text = t3_phone_agent.json.string(args,"text")
                 if text.trim().is_empty() || text.len() > 512u64 || t3_phone_agent.vault.redact_text(c.vault,text) != text { return invalid }
+                if c.continuity && !(lock.with { mut s => s.speech_ready }) {
+                    return (false,"{\"ok\":false,\"status\":\"virtual_mic_required\"}")
+                }
                 .Speak { text: text }
             }
         }

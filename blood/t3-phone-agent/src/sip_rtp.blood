@@ -763,7 +763,9 @@ pub fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: M
         } else if decide {
             let text = t3_phone_agent.macos.transcript()
             let quiet = if vad.active { -1i64 } else { vad.silence_ms }
+            let previous_count = m.transcript_count
             let idx = m.decide(pb,vault,text,now.to_i64(),quiet,beeps >= 3u64)
+            if m.transcript_count != previous_count { t3_phone_agent.status.update(lock,m,"rtp",0u64,false) }
             t3_phone_agent.hook.choose(mut m,pb,vault,idx,text,hook)
         } else { .None }
         if decide || manual.is_some() { t3_phone_agent.status.update(lock,m,"rtp",0u64,false) }

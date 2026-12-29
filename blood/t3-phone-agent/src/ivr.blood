@@ -41,6 +41,8 @@ pub struct Machine {
     pub confirmed: bool,
     pub confirmation_code: Option<str> = .None,
     pub transcript: Vec<str> = [],
+    pub transcript_count: u64 = 0u64,
+    pub verified: Vec<str> = [],
     pub unmatched: bool = false,
     pub placed: bool = false,
 }
@@ -84,11 +86,17 @@ priv fn rule(id: str, state: str, next: str, pattern: str, action: IvrAction) ->
 // Match whole words in built-in keypad prompts. A partial match such as
 // "unfreeze your file" or "press 10" must never authorize the 1 key.
 priv fn freeze_match(r: IvrRule, words: str) -> bool {
-    let choices = words.replace(" press one "," press 1 ").replace(" please press "," press ")
+    let choices = words.replace(" press or say one "," press 1 ").replace(" press or say 1 "," press 1 ")
+        .replace(" press one "," press 1 ").replace(" please press "," press ")
     let menu = r.action is .Dtmf { .. } && choices.contains(" press ")
     if menu && !choices.contains(" press 1 ") { return false }
     if menu && r.id == "english" {
-        return choices.contains(" english press 1 ") || choices.contains(" press 1 for english ")
+        if choices.contains(" english press 1 ") || choices.contains(" press 1 for english ") { return true }
+        // A standalone TransUnion key prompt is valid, but never infer
+        // English from the second option of a conflicting language menu.
+        return r.next == "menu" && !choices.contains(" english ") &&
+            (choices.trim() == "press 1" || choices.contains(" to continue press 1 ") ||
+                choices.contains(" press 1 to continue ") || words.contains(" press or say one ") || words.contains(" press or say 1 "))
     }
     let mixed = menu && r.id == "freeze" && matches_any_phrase(choices," lift | remove | thaw | unfreeze | cancel ")
     let phrases = r.any_of.split("|")
@@ -106,10 +114,18 @@ priv fn freeze_match(r: IvrRule, words: str) -> bool {
     false
 }
 
+priv const ONLINE_MAIL: str = "online or by mail|provide this information online"
+
 priv fn freeze(chex: bool) -> IvrPlaybook {
     let rules: Vec<IvrRule> = []
     let prompts: Vec<str> = ["Press one for English."]
     let second = if chex { "identity" } else { "menu" }
+    if chex {
+        rules.push(rule("freeze-intro","start","menu","calling about a security freeze",.Dtmf { digits: "1" }))
+        rules.push(rule("online-mail","*","",ONLINE_MAIL,.Hangup))
+    } else {
+        rules.push(rule("purpose","menu","zip_or_ssn","how can we help you|what are you calling about|tell me why you're calling|tell me why you’re calling",.Speak { text: "place a security freeze" }))
+    }
     rules.push(rule("say-english","start",second,"say english",.Speak { text: "English" }))
     rules.push(rule("english","start",second,"for english|english press 1|english press one|press 1 for english|press one for english",.Dtmf { digits: "1" }))
     let stay = rule("stay",second,"menu","stay on the line|remain on the line",.Wait)
@@ -121,12 +137,18 @@ priv fn freeze(chex: bool) -> IvrPlaybook {
     }
     rules.push(rule("say-freeze","menu","ssn","say place a freeze|say place a security freeze|say add a freeze|say freeze",.Speak { text: "Place a freeze" }))
     rules.push(rule("freeze","menu","ssn","place a security freeze|place a freeze|add a freeze|add a security freeze|freeze your file|freeze your credit|security freeze press 1|security freeze press one",.Dtmf { digits: "1" }))
-    rules.push(rule("say-social","ssn","dob","say your social security number|say your ssn|speak your social security number",.SpeakSecret { slot: "ssn", as_digits: true }))
-    rules.push(rule("say-birth","dob","zip","say your date of birth|say your birth date",.SpeakSecret { slot: "dob_mmddyyyy", as_digits: true }))
-    rules.push(rule("say-postal","zip","confirm","say your zip code|say your postal code",.SpeakSecret { slot: "zip", as_digits: true }))
-    rules.push(rule("social","ssn","dob","social security number|enter your ssn|nine digit social",.DtmfSecret { slot: "ssn", suffix: "" }))
-    rules.push(rule("birth","dob","zip","date of birth|birth date|month day and year",.DtmfSecret { slot: "dob_mmddyyyy", suffix: "" }))
-    rules.push(rule("postal","zip","confirm","zip code|postal code|five digit zip",.DtmfSecret { slot: "zip", suffix: "" }))
+    // TransUnion may start with any slot. Both menu paths share
+    // the same verification rules and retry budget.
+    let social = if chex { "ssn" } else { "verify" }
+    let birth = if chex { "dob" } else { "verify" }
+    let postal = if chex { "zip" } else { "verify" }
+    let after_zip = if chex { "confirm" } else { "verify" }
+    rules.push(rule("say-social",social,birth,"say your social security number|say your ssn|speak your social security number",.SpeakSecret { slot: "ssn", as_digits: true }))
+    rules.push(rule("say-birth",birth,postal,"say your date of birth|say your birth date",.SpeakSecret { slot: "dob_mmddyyyy", as_digits: true }))
+    rules.push(rule("say-postal",postal,after_zip,"say your zip code|say your postal code",.SpeakSecret { slot: "zip", as_digits: true }))
+    rules.push(rule("social",social,birth,"social security number|enter your ssn|nine digit social",.DtmfSecret { slot: "ssn", suffix: "" }))
+    rules.push(rule("birth",birth,postal,"date of birth|birth date|month day and year",.DtmfSecret { slot: "dob_mmddyyyy", suffix: "" }))
+    rules.push(rule("postal",postal,after_zip,"zip code|postal code|five digit zip",.DtmfSecret { slot: "zip", suffix: "" }))
     rules.push(rule("say-yes","confirm","finish","say yes",.Speak { text: "Yes" }))
     rules.push(rule("say-confirm","confirm","finish","say confirm|please confirm your request",.Speak { text: "Confirm" }))
     rules.push(rule("yes","confirm","finish","if this is correct|is that correct|press 1 to confirm|press one to confirm|to confirm press 1|to confirm press one|to continue press 1|to continue press one",.Dtmf { digits: "1" }))
@@ -315,6 +337,7 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
         if n == 0u64 || m.transcript[n-1u64] != safe {
             if n >= 128u64 { m.transcript = m.transcript.slice(1u64,n) }
             m.transcript.push(safe)
+            m.transcript_count = m.transcript_count+1u64
         }
         if extract_confirmation_digits(text) is .Some(code) {
             if t3_phone_agent.vault.redact_text(vault,code) == code {
@@ -327,7 +350,10 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
         m.status = "voicemail_detected"
         return .None
     }
-    if matches_any_phrase(text,"my name is|how may i help|how can i help|how can i assist|you are speaking with|this is a representative|thank you for holding") {
+    let bot = matches_any_phrase(text,"automated|self-service|self service|transunion.com|press")
+    if matches_any_phrase(text,"my name is|you are speaking with|this is a representative") ||
+        (!bot && (matches_any_phrase(text,"how may i help|how can i help|how can i assist|thank you for holding") ||
+            (pb.name != "transunion" && text.contains("how can we help")))) {
         m.status = "human_handoff"
         return .None
     }
@@ -336,15 +362,17 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
     if freeze_call && m.state == "finish" && matches_any_phrase(text,"freeze has been placed|freeze has been added|successfully frozen|freeze is now active") && silence >= 500i64 {
         m.placed = true
     }
+    let online_only = pb.name == "chexsystems" && matches_any_phrase(text,ONLINE_MAIL)
+    let verifying = pb.name == "transunion" && (m.state == "zip_or_ssn" || m.state == "ssn" || m.state == "verify")
     let pass = 0u64
     while pass < 2u64 {
         let i = 0u64
         while i < pb.rules.len() {
             let r = pb.rules[i]
-            let scoped = if pass == 0u64 { r.state == m.state } else { r.state == "*" }
+            let scoped = if pass == 0u64 { r.state == m.state || (verifying && r.state == "verify") } else { r.state == "*" }
             let explicit_confirm = freeze_call && r.id == "say-confirm" && (text.trim() == "confirm" || text.trim() == "confirm.")
             let finishing = freeze_call && r.id == "done" && m.placed
-            if !scoped { i = i+1u64; continue }
+            if !scoped || (online_only && r.id != "online-mail") { i = i+1u64; continue }
             let keypad = freeze_call && (r.action is .Dtmf { .. } || r.action is .DtmfSecret { .. })
             let matched = if keypad { freeze_match(r,words) } else { matches_any_phrase(text,r.any_of) }
             if (explicit_confirm || finishing || (text.is_empty() && r.any_of.is_empty()) ||
@@ -356,12 +384,26 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
                     return .None
                 }
                 if !bound(r.action, vault) { m.status = "missing_secret"; return .None }
+                if verifying && r.state == "verify" {
+                    let key = match r.action {
+                        .DtmfSecret { slot, .. } => slot.clone(),
+                        .SpeakSecret { slot, .. } => slot.clone(),
+                        _ => "",
+                    }
+                    // A rephrased prompt cannot solicit the same slot via
+                    // another modality after its single permitted attempt.
+                    if m.verified.contains(key) { m.status = "loop_breaker"; return .None }
+                    m.verified.push(key)
+                }
                 m.counts[i] = m.counts[i] + 1i64
                 m.last[i] = now
                 if !r.next.is_empty() { m.state = r.next.clone() }
+                if verifying && m.verified.len() == 3u64 { m.state = "confirm" }
                 m.actions.push(kind(r.action))
                 if r.action is .Hangup {
-                    m.status = if r.id == "done" && (pb.name == "chexsystems" || pb.name == "transunion") { "freeze_confirmed" } else { "completed" }
+                    m.status = if r.id == "done" && freeze_call { "freeze_confirmed" }
+                        else if r.id == "online-mail" && pb.name == "chexsystems" { "online_or_mail_only" }
+                        else { "completed" }
                 }
                 if r.action is .Handoff { m.status = "human_handoff" }
                 return .Some(i)
@@ -394,7 +436,7 @@ pub fn fixture() -> t3_phone_agent.vault.SecretVault {
 }
 
 pub fn Machine.ok(m: Machine) -> bool {
-    m.status == "completed" || m.status == "freeze_confirmed" || m.status == "human_handoff" || m.status == "voicemail_detected"
+    m.status == "completed" || m.status == "online_or_mail_only" || m.status == "freeze_confirmed" || m.status == "human_handoff" || m.status == "voicemail_detected"
 }
 
 pub fn Machine.report(m: Machine) -> str {
