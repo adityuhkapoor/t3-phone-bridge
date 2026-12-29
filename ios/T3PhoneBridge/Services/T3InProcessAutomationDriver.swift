@@ -414,17 +414,46 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
-    func pageSourceXML() async throws -> String {
-        try await observe { try await readPageSource() }
+    func pageSourceXML(maxDepth: Int, timeout: TimeInterval) async throws -> String {
+        let clampedDepth = max(1, min(maxDepth, 24))
+        let clampedTimeout = max(0.25, min(timeout, 10.0))
+        let rawXML = try await observe { try await readPageSource(timeout: clampedTimeout) }
+        if clampedDepth < 20 {
+            return VisionOCRTree.pruneXMLDepth(rawXML, maxDepth: clampedDepth)
+        }
+        return rawXML
     }
 
-    private func readPageSource() async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+    private func readPageSource(timeout: TimeInterval) async throws -> String {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            let lock = NSLock()
+            var resumed = false
+
+            let finish: (Result<String, Error>) -> Void = { result in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                guard shouldResume else { return }
+                continuation.resume(with: result)
+            }
+
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + timeout) {
+                let err = NSError(
+                    domain: "dev.t3bridge.inprocess",
+                    code: -66,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Page source snapshot timed out after \(Int((timeout * 1000.0).rounded()))ms"
+                    ]
+                )
+                finish(.failure(err))
+            }
+
             T3InProcessAutomation.fetchPageSourceXML { xml, error in
                 if let error {
-                    continuation.resume(throwing: error)
+                    finish(.failure(error))
                 } else {
-                    continuation.resume(returning: xml ?? "<App/>")
+                    finish(.success(xml ?? "<App/>"))
                 }
             }
         }
