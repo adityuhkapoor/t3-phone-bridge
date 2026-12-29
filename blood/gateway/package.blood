@@ -1,0 +1,6 @@
+Package {
+    name: "t3_bridge_gateway"
+    version: "5.0.0"
+    entry: "t3_bridge_gateway.main"
+    deps: [Dep { name: "cbor", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

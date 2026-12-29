@@ -1,0 +1,1492 @@
+namespace t3_bridge_gateway.server
+
+pub const TOK_PUB_LISTENER: u64 = 1u64
+pub const TOK_WDA_LISTENER: u64 = 2u64
+pub const TOK_CTL_LISTENER: u64 = 3u64
+
+const MAX_STREAM_OUTBOX: u64 = 2_097_152u64 // 2 MiB backpressure cap for MJPEG/SSE viewers
+const BRIDGE_AGENT_HWM: u64 = 65_536u64 // Coalesce agent_state if bridge outbox exceeds 64 KiB
+const MAX_PUBLIC_BODY: u64 = 1_048_576u64 // 1 MiB for auth/ctl JSON requests
+
+@derive(std.Eq, Copy)
+pub enum ListenerRole {
+    Public,
+    Wda,
+    Ctl,
+}
+
+@derive(std.Eq, Copy)
+pub enum ConnMode {
+    Http,
+    WsBridge,
+    MjpgStream,
+    SseStream,
+}
+
+pub struct Conn {
+    pub id: u64,
+    pub fd: i32,
+    pub role: ListenerRole,
+    pub mode: ConnMode,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub close_after_flush: bool,
+    pub ws_session_id: u64,
+    pub ws_last_activity_ns: u64,
+    pub ws_next_ping_ns: u64,
+    pub ws_frag: t3_bridge_gateway.http_wire.WsFragmentState,
+    pub sse_next_ping_ns: u64,
+}
+
+pub fn Conn.new(id: u64, fd: i32, role: ListenerRole, now_ns: u64) -> Conn {
+    Conn {
+        id: id,
+        fd: fd,
+        role: role,
+        mode: .Http,
+        inbox: std.bytes.Bytes.with_capacity(4096u64),
+        outbox: std.bytes.Bytes.with_capacity(4096u64),
+        close_after_flush: false,
+        ws_session_id: 0u64,
+        ws_last_activity_ns: now_ns,
+        ws_next_ping_ns: now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS,
+        ws_frag: t3_bridge_gateway.http_wire.WsFragmentState.new(),
+        sse_next_ping_ns: now_ns + t3_bridge_gateway.state.SSE_KEEPALIVE_NS,
+    }
+}
+
+pub struct BoundListeners {
+    pub pub_fd: i32,
+    pub wda_fd: i32,
+    pub ctl_fd: i32,
+    pub pub_port: u16,
+    pub wda_port: u16,
+    pub ctl_port: u16,
+}
+
+pub struct GatewayServer {
+    pub state: t3_bridge_gateway.state.GatewayState,
+    pub pub_fd: i32,
+    pub wda_fd: i32,
+    pub ctl_fd: i32,
+    pub next_conn_id: u64,
+    pub conns: Map<u64, Conn>,
+}
+
+pub fn parse_socket_addr(raw: str) -> Result<std.sys.SocketAddr, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("empty address")
+    }
+    if s.starts_with("[") {
+        let rb_opt: Option<u64> = try { .Some(s.find("]")?) } catch { std.NotFound { .. } => .None }
+        let .Some(rb) = rb_opt else { return .Err("invalid IPv6 address: ${raw}") }
+        let ip = s[1u64..rb]
+        if rb + 2u64 > s.len() || s.byte(rb + 1u64) != 58u8 {
+            return .Err("missing port in address: ${raw}")
+        }
+        let port_str = s[(rb + 2u64)..s.len()]
+        let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+            std.Malformed { .. } => { return .Err("invalid port in address: ${raw}") }
+            std.Overflow { .. } => { return .Err("invalid port in address: ${raw}") }
+        }
+        if port_u64 > 65535u64 {
+            return .Err("port out of range: ${raw}")
+        }
+        return try {
+            .Ok(std.sys.SocketAddr.parse_ip(ip, port_u64.to_u16())?)
+        } catch {
+            std.Malformed { .. } => .Err("invalid IPv6 host: ${raw}")
+        }
+    }
+    let col_opt: Option<u64> = try { .Some(s.find(":")?) } catch { std.NotFound { .. } => .None }
+    let .Some(col) = col_opt else { return .Err("missing port in address: ${raw}") }
+    let host0 = s[0u64..col]
+    let host = if host0 == "localhost" { "127.0.0.1" } else { host0 }
+    let port_str = s[(col + 1u64)..s.len()]
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+        std.Malformed { .. } => { return .Err("invalid port in address: ${raw}") }
+        std.Overflow { .. } => { return .Err("invalid port in address: ${raw}") }
+    }
+    if port_u64 > 65535u64 {
+        return .Err("port out of range: ${raw}")
+    }
+    try {
+        .Ok(std.sys.SocketAddr.parse_ip(host, port_u64.to_u16())?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid IP address: ${raw}")
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn bind_one(addr_str: str) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let addr = match parse_socket_addr(addr_str) {
+        .Ok(a) => a,
+        .Err(e) => { return .Err(e) }
+    }
+    let opts = std.sys.ListenOptions {}
+    let fd_res: Result<(i32, u16), str> = try {
+        let fd = std.sys.Net.listen(addr, opts)?
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move fd)
+            .Err("set_nonblocking failed on ${addr_str}")
+        } else {
+            let port = try { std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0u16 }
+            .Ok((std.os.into_raw(move fd), port))
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("bind ${addr_str}: ${kind.message()}")
+    }
+    fd_res
+}
+
+pub fn bind_listeners(pub_addr: str, wda_addr: str, ctl_addr: str) -> Result<BoundListeners, str> needs { std.sys.Net } {
+    let (pub_fd, pub_port) = match bind_one(pub_addr) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err("public_addr ${e}") }
+    }
+    let (wda_fd, wda_port) = match bind_one(wda_addr) {
+        .Ok(p) => p,
+        .Err(e) => {
+            close_raw(pub_fd)
+            return .Err("wda_addr ${e}")
+        }
+    }
+    let (ctl_fd, ctl_port) = match bind_one(ctl_addr) {
+        .Ok(p) => p,
+        .Err(e) => {
+            close_raw(pub_fd)
+            close_raw(wda_fd)
+            return .Err("ctl_addr ${e}")
+        }
+    }
+    .Ok(BoundListeners {
+        pub_fd: pub_fd,
+        wda_fd: wda_fd,
+        ctl_fd: ctl_fd,
+        pub_port: pub_port,
+        wda_port: wda_port,
+        ctl_port: ctl_port,
+    })
+}
+
+pub fn GatewayServer.new(
+    bound: BoundListeners,
+    move config: t3_bridge_gateway.state.GatewayConfig,
+    move auth: t3_bridge_gateway.auth.AuthState,
+    now_ns: u64,
+) -> GatewayServer {
+    GatewayServer {
+        state: t3_bridge_gateway.state.GatewayState.new(move config, move auth, now_ns),
+        pub_fd: bound.pub_fd,
+        wda_fd: bound.wda_fd,
+        ctl_fd: bound.ctl_fd,
+        next_conn_id: 10u64,
+        conns: Map.new(),
+    }
+}
+
+priv fn watch_fd(mut poller: std.sys.Poller, fd: i32, token_raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: token_raw }
+    try {
+        std.sys.Poll.modify(mut poller, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Poll.register(mut poller, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of_io(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536u64)?
+        if n == 0u64 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => step_of_io(err)
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        let n = std.sys.Net.send_from(f, tx, from)?
+        .Moved { n: n }
+    } catch {
+        err => step_of_io(err)
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn flush_conn_by_id(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(c) = srv.conns.remove(conn_id) else { return false }
+    let ok = true
+    while !c.outbox.is_empty() {
+        match write_some(c.fd, c.outbox, 0u64) {
+            .Moved { n } => {
+                if n == 0u64 {
+                    break
+                }
+                c.outbox.consume(n)
+            }
+            .Blocked => break,
+            _ => {
+                ok = false
+                break
+            }
+        }
+    }
+
+    if ok && srv.state.active_bridge_conn == .Some(conn_id) && srv.state.bridge_agent_pending && c.outbox.len() < BRIDGE_AGENT_HWM {
+        srv.state.bridge_agent_pending = false
+        let txt = t3_bridge_gateway.protocol.encode_gateway_msg(srv.state.agent.to_command())
+        t3_bridge_gateway.http_wire.write_ws_text(mut c.outbox, txt)
+        while !c.outbox.is_empty() {
+            match write_some(c.fd, c.outbox, 0u64) {
+                .Moved { n } => {
+                    if n == 0u64 { break }
+                    c.outbox.consume(n)
+                }
+                .Blocked => break,
+                _ => {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+
+    if !ok || (c.close_after_flush && c.outbox.is_empty()) {
+        let was_ws = c.mode == .WsBridge
+        let sess = c.ws_session_id
+        let fd = c.fd
+        let _ = try { std.sys.Poll.deregister(mut poller, fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        close_raw(fd)
+        if was_ws {
+            let reason = if !ok { "write_error" } else { "closed" }
+            on_bridge_disconnected(mut srv, mut poller, sess, reason, now_ns)
+        }
+        return false
+    }
+
+    let interest = if !c.outbox.is_empty() {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if !watch_fd(mut poller, c.fd, c.id, interest) {
+        let was_ws = c.mode == .WsBridge
+        let sess = c.ws_session_id
+        let fd = c.fd
+        close_raw(fd)
+        if was_ws {
+            on_bridge_disconnected(mut srv, mut poller, sess, "poll_error", now_ns)
+        }
+        return false
+    }
+
+    srv.conns.insert(conn_id, move c)
+    true
+}
+
+priv fn close_conn_now(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    ws_reason: str,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(c) = srv.conns.remove(conn_id) else { return }
+    let was_ws = c.mode == .WsBridge
+    let sess = c.ws_session_id
+    let fd = c.fd
+    let _ = try { std.sys.Poll.deregister(mut poller, fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    close_raw(fd)
+    if was_ws {
+        on_bridge_disconnected(mut srv, mut poller, sess, ws_reason, now_ns)
+    }
+}
+
+priv fn send_to_active_bridge(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    msg: t3_bridge_gateway.protocol.GatewayToPhone,
+    is_agent_state: bool,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(bconn) = srv.state.active_bridge_conn else { return false }
+    let .Some(c) = srv.conns.remove(bconn) else {
+        srv.state.active_bridge_conn = .None
+        return false
+    }
+    if is_agent_state && c.outbox.len() >= BRIDGE_AGENT_HWM {
+        srv.state.bridge_agent_pending = true
+        srv.conns.insert(bconn, move c)
+        return true
+    }
+    let is_stop = match msg {
+        .Stop => true,
+        _ => false,
+    }
+    let txt = t3_bridge_gateway.protocol.encode_gateway_msg(msg)
+    t3_bridge_gateway.http_wire.write_ws_text(mut c.outbox, txt)
+    if is_stop {
+        t3_bridge_gateway.http_wire.write_ws_close_empty(mut c.outbox)
+        c.close_after_flush = true
+    }
+    srv.conns.insert(bconn, move c)
+    let _ = flush_conn_by_id(mut srv, mut poller, bconn, now_ns)
+    true
+}
+
+priv fn publish_agent_update(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    state: str,
+    summary: str,
+    action: str,
+    target_app: str,
+    auto_decay_secs: Option<u64>,
+    now_ns: u64,
+) -> t3_bridge_gateway.state.AgentActivityState needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let snap = srv.state.update_agent_state(state, summary, action, target_app, auto_decay_secs, now_ns)
+    let _ = send_to_active_bridge(mut srv, mut poller, snap.to_command(), true, now_ns)
+    snap
+}
+
+priv fn finish_agent_action(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    seq: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if srv.state.agent.seq == seq && srv.state.agent.state == "acting" {
+        let _ = publish_agent_update(mut srv, mut poller, "cooking", "", "", "", .Some(15u64), now_ns)
+    }
+}
+
+priv fn respond_json_to_conn(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    status: u16,
+    body_json: str,
+    keep_alive: bool,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(c) = srv.conns.remove(conn_id) else { return }
+    t3_bridge_gateway.http_wire.write_json_response(mut c.outbox, status, body_json, Vec.new(), keep_alive)
+    if !keep_alive {
+        c.close_after_flush = true
+    }
+    srv.conns.insert(conn_id, move c)
+    let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+}
+
+priv fn dispatch_wda_req(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    move req: t3_bridge_gateway.state.PendingWdaReq,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(_) = srv.state.active_bridge_conn else {
+        srv.state.waiting_wda.push(move req)
+        return
+    }
+    let active_sess = srv.state.active_session_id
+    if req.skip_session_id == .Some(active_sess) {
+        srv.state.waiting_wda.push(move req)
+        return
+    }
+
+    if !req.action_inferred {
+        req.action_inferred = true
+        if t3_bridge_gateway.routes_wda.infer_action(req.path_only) is .Some(verb) {
+            let snap = publish_agent_update(mut srv, mut poller, "acting", "", verb, "", .Some(20u64), now_ns)
+            req.action_seq = .Some(snap.seq)
+        }
+    }
+
+    let req_id = srv.state.alloc_req_id()
+    if !req.counted {
+        req.counted = true
+        srv.state.http_proxied = srv.state.http_proxied + 1u64
+    }
+    req.dispatched_session_id = active_sess
+    let msg: t3_bridge_gateway.protocol.GatewayToPhone = .HttpReq {
+        id: req_id.clone(),
+        method: req.method.clone(),
+        path: req.path.clone(),
+        headers: req.headers.clone(),
+        body_b64: req.body_b64.clone(),
+    }
+    srv.state.in_flight_wda.insert(req_id, move req)
+    let _ = send_to_active_bridge(mut srv, mut poller, msg, false, now_ns)
+}
+
+priv fn fail_or_requeue_session_requests(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    dead_session_id: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let wda_keys = srv.state.in_flight_wda.keys_view()
+    let to_move: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < wda_keys.len {
+        let k = wda_keys[i]
+        if srv.state.in_flight_wda.get_view(k) is .Some(r) {
+            if r.dispatched_session_id == dead_session_id {
+                to_move.push(k.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < to_move.len() {
+        if srv.state.in_flight_wda.remove(to_move[j]) is .Some(r) {
+            let wait_until = if r.handoff_deadline_ns < r.req_deadline_ns { r.handoff_deadline_ns } else { r.req_deadline_ns }
+            if r.retries_left > 0u64 && now_ns < wait_until {
+                r.retries_left = r.retries_left - 1u64
+                r.skip_session_id = .Some(dead_session_id)
+                dispatch_wda_req(mut srv, mut poller, move r, now_ns)
+            } else {
+                respond_json_to_conn(
+                    mut srv,
+                    mut poller,
+                    r.client_conn_id,
+                    502u16,
+                    "{\"error\":\"Phone bridge closed before responding\"}",
+                    r.keep_alive,
+                    now_ns,
+                )
+            }
+        }
+        j = j + 1u64
+    }
+
+    let heal_keys = srv.state.in_flight_heal.keys_view()
+    let heal_dead: Vec<str> = Vec.new()
+    let hi: u64 = 0u64
+    while hi < heal_keys.len {
+        let k = heal_keys[hi]
+        if srv.state.in_flight_heal.get_view(k) is .Some(h) {
+            if h.session_id == dead_session_id {
+                heal_dead.push(k.clone())
+            }
+        }
+        hi = hi + 1u64
+    }
+    let hj: u64 = 0u64
+    while hj < heal_dead.len() {
+        if srv.state.in_flight_heal.remove(heal_dead[hj]) is .Some(h) {
+            let st_json = srv.state.status_json(now_ns)
+            let body = t3_bridge_gateway.routes_ctl.build_heal_error_json("Phone bridge closed before heal responded", st_json)
+            respond_json_to_conn(mut srv, mut poller, h.client_conn_id, 502u16, body, h.keep_alive, now_ns)
+        }
+        hj = hj + 1u64
+    }
+}
+
+priv fn drain_waiting_wda(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if srv.state.waiting_wda.is_empty() || srv.state.active_bridge_conn.is_none() {
+        return
+    }
+    let pending = std.mem.replace(mut srv.state.waiting_wda, Vec.new())
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let item = pending[i].clone()
+        dispatch_wda_req(mut srv, mut poller, move item, now_ns)
+        i = i + 1u64
+    }
+}
+
+priv fn register_bridge(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    now_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let session_id = srv.state.next_session_id
+    srv.state.next_session_id = session_id + 1u64
+
+    let old_conn = srv.state.active_bridge_conn
+    let old_sess = srv.state.active_session_id
+
+    srv.state.active_bridge_conn = .Some(conn_id)
+    srv.state.active_session_id = session_id
+    srv.state.bridge_agent_pending = false
+    srv.state.ws_connects = srv.state.ws_connects + 1u64
+    srv.state.rtt_ms = t3_bridge_gateway.state.RTT_UNKNOWN
+    srv.state.meta = t3_bridge_gateway.state.BridgeMeta {
+        session_id: session_id,
+        device: "",
+        ios: "",
+        transport: "",
+        wda_ready: false,
+        wda_authorized: false,
+        connected_at_ns: .Some(now_ns),
+    }
+
+    if srv.state.agent.state != "idle" {
+        let _ = send_to_active_bridge(mut srv, mut poller, srv.state.agent.to_command(), false, now_ns)
+    }
+
+    if old_conn is .Some(prev_cid) {
+        srv.state.ws_replacements = srv.state.ws_replacements + 1u64
+        std.sys.Stdio.eprintln("bridge session=${session_id} replaced previous session=${old_sess}")
+        if srv.conns.remove(prev_cid) is .Some(prev) {
+            t3_bridge_gateway.http_wire.write_ws_close(mut prev.outbox, 1000u16, "replaced")
+            prev.close_after_flush = true
+            srv.conns.insert(prev_cid, move prev)
+            let _ = flush_conn_by_id(mut srv, mut poller, prev_cid, now_ns)
+        }
+        fail_or_requeue_session_requests(mut srv, mut poller, old_sess, now_ns)
+    } else {
+        std.sys.Stdio.eprintln("bridge session=${session_id} connected")
+    }
+
+    drain_waiting_wda(mut srv, mut poller, now_ns)
+    session_id
+}
+
+priv fn on_bridge_disconnected(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    session_id: u64,
+    reason: str,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if session_id == 0u64 || srv.state.active_session_id != session_id {
+        return
+    }
+    srv.state.active_bridge_conn = .None
+    srv.state.active_session_id = 0u64
+    srv.state.bridge_agent_pending = false
+    srv.state.ws_disconnects = srv.state.ws_disconnects + 1u64
+    srv.state.rtt_ms = t3_bridge_gateway.state.RTT_UNKNOWN
+    if srv.state.meta.session_id == session_id {
+        srv.state.meta = t3_bridge_gateway.state.BridgeMeta.empty()
+    }
+    srv.state.diagnostics.last_disconnect_reason = .Some(reason.clone())
+    srv.state.diagnostics.last_disconnect_at_ns = .Some(now_ns)
+    std.sys.Stdio.eprintln("bridge session=${session_id} disconnected reason=${reason}")
+    fail_or_requeue_session_requests(mut srv, mut poller, session_id, now_ns)
+}
+
+priv fn broadcast_mjpg_frame(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    jpeg_bytes: [u8],
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let keys = srv.conns.keys_view()
+    let targets: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < keys.len {
+        let cid = keys[i]
+        if srv.conns.get_view(cid) is .Some(c) {
+            if c.mode == .MjpgStream {
+                targets.push(cid)
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < targets.len() {
+        let cid = targets[j]
+        if srv.conns.remove(cid) is .Some(c) {
+            if c.outbox.len() < MAX_STREAM_OUTBOX {
+                t3_bridge_gateway.routes_ctl.append_mjpg_chunk(mut c.outbox, jpeg_bytes)
+            }
+            srv.conns.insert(cid, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, cid, now_ns)
+        }
+        j = j + 1u64
+    }
+}
+
+priv fn broadcast_syslog_lines(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    lines: Vec<str>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if lines.is_empty() {
+        return
+    }
+    let keys = srv.conns.keys_view()
+    let targets: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < keys.len {
+        let cid = keys[i]
+        if srv.conns.get_view(cid) is .Some(c) {
+            if c.mode == .SseStream {
+                targets.push(cid)
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < targets.len() {
+        let cid = targets[j]
+        if srv.conns.remove(cid) is .Some(c) {
+            if c.outbox.len() < MAX_STREAM_OUTBOX {
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    t3_bridge_gateway.routes_ctl.append_sse_data(mut c.outbox, lines[li])
+                    li = li + 1u64
+                }
+            }
+            srv.conns.insert(cid, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, cid, now_ns)
+        }
+        j = j + 1u64
+    }
+}
+
+priv fn handle_phone_http_resp(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    id: str,
+    status: u16,
+    headers: Vec<t3_bridge_gateway.protocol.HeaderPair>,
+    body_b64: str,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if srv.state.in_flight_wda.remove(id) is .Some(wda_req) {
+        if wda_req.action_seq is .Some(seq) {
+            finish_agent_action(mut srv, mut poller, seq, now_ns)
+        }
+        if srv.conns.remove(wda_req.client_conn_id) is .Some(c) {
+            let resp = t3_bridge_gateway.protocol.HttpRespData { status: status, headers: headers.clone(), body_b64: body_b64.clone() }
+            t3_bridge_gateway.routes_wda.write_wda_proxy_response(mut c.outbox, resp, wda_req.keep_alive)
+            if !wda_req.keep_alive {
+                c.close_after_flush = true
+            }
+            srv.conns.insert(wda_req.client_conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, wda_req.client_conn_id, now_ns)
+        }
+        return
+    }
+
+    if srv.state.in_flight_heal.remove(id) is .Some(heal_req) {
+        let decoded_str = if body_b64.is_empty() {
+            "null"
+        } else {
+            let dec_opt: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec(std.bytes.of_str(body_b64), .Standard)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match dec_opt {
+                .Some(b) => {
+                    let s_opt: Option<str> = try { .Some(std.text.from_utf8(b)?) } catch { std.Malformed { .. } => .None }
+                    match s_opt {
+                        .Some(s) => {
+                            let valid_json = try { let _ = std.json.Doc.parse(s)?; true } catch { std.json.Bad { .. } => false }
+                            if valid_json { s } else { "null" }
+                        }
+                        .None => "null",
+                    }
+                }
+                .None => "null",
+            }
+        }
+        let healed_ok = t3_bridge_gateway.routes_ctl.is_heal_verified_ok(status, decoded_str)
+        if healed_ok {
+            srv.state.mark_wda_healed(heal_req.session_id)
+        }
+        let st_json = srv.state.status_json(now_ns)
+        let body = t3_bridge_gateway.routes_ctl.build_heal_result_json(
+            status < 400u16 && healed_ok,
+            status,
+            heal_req.interactive,
+            decoded_str,
+            st_json,
+        )
+        respond_json_to_conn(mut srv, mut poller, heal_req.client_conn_id, 200u16, body, heal_req.keep_alive, now_ns)
+    }
+}
+
+priv fn handle_ctl_request(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    req: t3_bridge_gateway.http_wire.HttpRequest,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let m = req.method
+    let p = req.path
+    let ka = req.keep_alive
+
+    if m == "GET" && p == "/status" {
+        if srv.conns.remove(conn_id) is .Some(c) {
+            t3_bridge_gateway.routes_ctl.write_status_response(mut c.outbox, srv.state, now_ns, ka)
+            if !ka { c.close_after_flush = true }
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        return
+    }
+
+    if m == "GET" && p == "/agent-state" {
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, srv.state.agent.to_json(), ka, now_ns)
+        return
+    }
+
+    if m == "POST" && p == "/agent-state" {
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            if srv.conns.remove(conn_id) is .Some(c) {
+                t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 400u16, "invalid json", ka)
+                if !ka { c.close_after_flush = true }
+                srv.conns.insert(conn_id, move c)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+            }
+            return
+        }
+        let root = doc.root()
+        let state_str = match root.get("state") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let summary = match root.get("summary") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let action = match root.get("action") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let target_app = match root.get("targetApp") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let valid = state_str == "cooking" || state_str == "acting" || state_str == "needs_user" || state_str == "done" || state_str == "idle"
+        if !valid {
+            if srv.conns.remove(conn_id) is .Some(c) {
+                t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 400u16, "invalid agent state", ka)
+                if !ka { c.close_after_flush = true }
+                srv.conns.insert(conn_id, move c)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+            }
+            return
+        }
+        let decay: Option<u64> = if state_str == "cooking" {
+            .Some(45u64)
+        } else if state_str == "acting" {
+            .Some(20u64)
+        } else {
+            .None
+        }
+        let snap = publish_agent_update(mut srv, mut poller, state_str, summary, action, target_app, decay, now_ns)
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, snap.to_json(), ka, now_ns)
+        return
+    }
+
+    if m == "POST" && p == "/stop" {
+        let sent = send_to_active_bridge(mut srv, mut poller, .Stop, false, now_ns)
+        let body = if sent { "{\"ok\":true,\"stopSent\":true}" } else { "{\"ok\":true,\"stopSent\":false}" }
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, body, ka, now_ns)
+        return
+    }
+
+    if m == "POST" && p == "/heal" {
+        let interactive = t3_bridge_gateway.http_wire.query_param(req.query, "interactive") == .Some("1")
+        let .Some(_) = srv.state.active_bridge_conn else {
+            let st_json = srv.state.status_json(now_ns)
+            let body = t3_bridge_gateway.routes_ctl.build_heal_error_json("No phone bridge connected", st_json)
+            respond_json_to_conn(mut srv, mut poller, conn_id, 503u16, body, ka, now_ns)
+            return
+        }
+        let session_id = srv.state.active_session_id
+        let req_id = srv.state.alloc_req_id()
+        let path = if interactive { "/wda/heal?interactive=1" } else { "/wda/heal" }
+        let body_b64 = std.enc.base64_str(std.bytes.of_str("{}"), .Standard)
+        srv.state.in_flight_heal.insert(req_id.clone(), t3_bridge_gateway.state.PendingHealReq {
+            client_conn_id: conn_id,
+            keep_alive: ka,
+            session_id: session_id,
+            interactive: interactive,
+            deadline_ns: now_ns + t3_bridge_gateway.routes_ctl.heal_timeout_ns(interactive),
+        })
+        let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [t3_bridge_gateway.protocol.HeaderPair { name: "content-type", value: "application/json" }]
+        let msg: t3_bridge_gateway.protocol.GatewayToPhone = .HttpReq {
+            id: req_id,
+            method: "POST",
+            path: path,
+            headers: hdrs,
+            body_b64: body_b64,
+        }
+        let _ = send_to_active_bridge(mut srv, mut poller, msg, false, now_ns)
+        return
+    }
+
+    if m == "GET" && (p == "/frame" || p == "/frame.jpg") {
+        if srv.conns.remove(conn_id) is .Some(c) {
+            t3_bridge_gateway.routes_ctl.write_latest_frame_response(mut c.outbox, srv.state, ka)
+            if !ka { c.close_after_flush = true }
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        return
+    }
+
+    if m == "GET" && p == "/stream.mjpg" {
+        if srv.conns.remove(conn_id) is .Some(c) {
+            c.mode = .MjpgStream
+            c.close_after_flush = false
+            t3_bridge_gateway.routes_ctl.write_mjpg_header(mut c.outbox)
+            if srv.state.latest_frame is .Some(f) {
+                if f.kind == t3_bridge_gateway.protocol.FRAME_KIND_JPEG && !f.bytes.is_empty() {
+                    t3_bridge_gateway.routes_ctl.append_mjpg_chunk(mut c.outbox, f.bytes)
+                }
+            }
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        return
+    }
+
+    if m == "GET" && p == "/view" {
+        if srv.conns.remove(conn_id) is .Some(c) {
+            t3_bridge_gateway.http_wire.write_html_response(mut c.outbox, 200u16, t3_bridge_gateway.routes_ctl.view_html(), ka)
+            if !ka { c.close_after_flush = true }
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        return
+    }
+
+    if m == "GET" && (p == "/syslog" || p == "/syslog/stream") {
+        let wants_sse = p == "/syslog/stream"
+            || t3_bridge_gateway.http_wire.query_param(req.query, "stream") == .Some("1")
+            || match t3_bridge_gateway.http_wire.get_header(req.headers, "accept") {
+                .Some(a) => t3_bridge_gateway.http_wire.ascii_lower(a).contains("text/event-stream"),
+                .None => false,
+            }
+        if wants_sse {
+            if srv.conns.remove(conn_id) is .Some(c) {
+                c.mode = .SseStream
+                c.close_after_flush = false
+                c.sse_next_ping_ns = now_ns + t3_bridge_gateway.state.SSE_KEEPALIVE_NS
+                t3_bridge_gateway.routes_ctl.write_sse_header(mut c.outbox)
+                srv.conns.insert(conn_id, move c)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+            }
+            return
+        }
+        let tail_opt: Option<u64> = match t3_bridge_gateway.http_wire.query_param(req.query, "tail") {
+            .Some(s) => try { .Some(std.num.parse_u64(s)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            },
+            .None => .None,
+        }
+        let body = t3_bridge_gateway.routes_ctl.build_syslog_json(srv.state, tail_opt)
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, body, ka, now_ns)
+        return
+    }
+
+    if srv.conns.remove(conn_id) is .Some(c) {
+        t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 404u16, "Not Found", ka)
+        if !ka { c.close_after_flush = true }
+        srv.conns.insert(conn_id, move c)
+        let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+    }
+}
+
+priv fn handle_wda_request(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    req: t3_bridge_gateway.http_wire.HttpRequest,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let handoff_deadline = now_ns + srv.state.config.wda_hold_ns
+    if srv.state.active_bridge_conn.is_none() && srv.state.config.wda_hold_ns == 0u64 {
+        respond_json_to_conn(
+            mut srv,
+            mut poller,
+            conn_id,
+            503u16,
+            "{\"error\":\"No phone bridge connected\"}",
+            req.keep_alive,
+            now_ns,
+        )
+        return
+    }
+    let body_b64 = if req.body.is_empty() {
+        ""
+    } else {
+        std.enc.base64_str(req.body, .Standard)
+    }
+    let retries = if srv.state.config.wda_hold_ns == 0u64 { 0u64 } else { t3_bridge_gateway.routes_wda.MAX_HANDOFF_RETRIES }
+    let pending = t3_bridge_gateway.state.PendingWdaReq {
+        client_conn_id: conn_id,
+        keep_alive: req.keep_alive,
+        method: req.method.clone(),
+        path: req.target.clone(),
+        path_only: req.path.clone(),
+        headers: t3_bridge_gateway.routes_wda.filter_proxy_headers(req.headers),
+        body_b64: body_b64,
+        handoff_deadline_ns: handoff_deadline,
+        req_deadline_ns: now_ns + srv.state.config.wda_timeout_ns,
+        retries_left: retries,
+        counted: false,
+        action_inferred: false,
+        action_seq: .None,
+        skip_session_id: .None,
+        dispatched_session_id: 0u64,
+    }
+    dispatch_wda_req(mut srv, mut poller, move pending, now_ns)
+}
+
+priv fn process_http_inbox(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while true {
+        let .Some(c) = srv.conns.remove(conn_id) else { return }
+        if c.mode != .Http || c.close_after_flush {
+            srv.conns.insert(conn_id, move c)
+            return
+        }
+        let max_body = if c.role == .Wda { t3_bridge_gateway.routes_wda.MAX_PROXY_BODY } else { MAX_PUBLIC_BODY }
+        match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), max_body) {
+            .NeedMore => {
+                srv.conns.insert(conn_id, move c)
+                return
+            }
+            .TooLarge => {
+                t3_bridge_gateway.http_wire.write_json_response(mut c.outbox, 413u16, "{\"error\":\"Request body too large\"}", Vec.new(), false)
+                c.close_after_flush = true
+                srv.conns.insert(conn_id, move c)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+                return
+            }
+            .BadRequest => {
+                t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 400u16, "Bad Request", false)
+                c.close_after_flush = true
+                srv.conns.insert(conn_id, move c)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+                return
+            }
+            .Complete { req, consumed } => {
+                c.inbox.consume(consumed)
+                let role = c.role
+                if role == .Public {
+                    let action = t3_bridge_gateway.routes_public.handle_public_request(mut srv.state, req, mut c.outbox)
+                    match action {
+                        .Handled => {
+                            if !req.keep_alive {
+                                c.close_after_flush = true
+                            }
+                            srv.conns.insert(conn_id, move c)
+                            if !flush_conn_by_id(mut srv, mut poller, conn_id, now_ns) {
+                                return
+                            }
+                        }
+                        .UpgradeWs { sec_ws_key } => {
+                            let accept = t3_bridge_gateway.http_wire.ws_accept_key(sec_ws_key)
+                            t3_bridge_gateway.http_wire.write_ws_upgrade_response(mut c.outbox, accept)
+                            c.mode = .WsBridge
+                            c.close_after_flush = false
+                            c.ws_last_activity_ns = now_ns
+                            c.ws_next_ping_ns = now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS
+                            srv.conns.insert(conn_id, move c)
+                            let sess = register_bridge(mut srv, mut poller, conn_id, now_ns)
+                            if srv.conns.remove(conn_id) is .Some(c2) {
+                                c2.ws_session_id = sess
+                                srv.conns.insert(conn_id, move c2)
+                            }
+                            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+                            process_ws_inbox(mut srv, mut poller, conn_id, now_ns)
+                            return
+                        }
+                    }
+                } else if role == .Wda {
+                    srv.conns.insert(conn_id, move c)
+                    handle_wda_request(mut srv, mut poller, conn_id, req, now_ns)
+                    return
+                } else {
+                    srv.conns.insert(conn_id, move c)
+                    handle_ctl_request(mut srv, mut poller, conn_id, req, now_ns)
+                    if !srv.conns.contains(conn_id) {
+                        return
+                    }
+                    if srv.conns.get_view(conn_id) is .Some(cv) {
+                        if cv.mode != .Http {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn process_ws_inbox(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    while true {
+        let .Some(c) = srv.conns.remove(conn_id) else { return }
+        if c.mode != .WsBridge {
+            srv.conns.insert(conn_id, move c)
+            return
+        }
+        let step = t3_bridge_gateway.http_wire.try_decode_ws_message(c.inbox.view_of(), mut c.ws_frag)
+        match step {
+            .NeedMore => {
+                srv.conns.insert(conn_id, move c)
+                return
+            }
+            .Fragment { consumed } => {
+                c.inbox.consume(consumed)
+                c.ws_last_activity_ns = now_ns
+                srv.conns.insert(conn_id, move c)
+            }
+            .Error { why } => {
+                let sess = c.ws_session_id
+                std.sys.Stdio.eprintln("bridge session=${sess} ws error: ${why}")
+                srv.conns.insert(conn_id, move c)
+                close_conn_now(mut srv, mut poller, conn_id, "read_error", now_ns)
+                return
+            }
+            .Msg { msg, consumed } => {
+                c.inbox.consume(consumed)
+                c.ws_last_activity_ns = now_ns
+                let sess = c.ws_session_id
+                match msg {
+                    .Text { text } => {
+                        srv.conns.insert(conn_id, move c)
+                        if t3_bridge_gateway.protocol.decode_phone_msg(text) is .Some(env) {
+                            match env {
+                                .Hello { device, ios, wda_ready, wda_authorized, transport } => {
+                                    let authz = wda_authorized ?? wda_ready
+                                    srv.state.set_hello(sess, device, ios, wda_ready, authz, transport)
+                                }
+                                .HttpResp { id, status, headers, body_b64 } => {
+                                    handle_phone_http_resp(mut srv, mut poller, id, status, headers, body_b64, now_ns)
+                                }
+                                .Syslog { lines } => {
+                                    srv.state.push_syslog(lines)
+                                    broadcast_syslog_lines(mut srv, mut poller, lines, now_ns)
+                                }
+                                .Ping { ts } => {
+                                    if srv.state.active_bridge_conn == .Some(conn_id) {
+                                        let _ = send_to_active_bridge(mut srv, mut poller, .Pong { ts: ts }, false, now_ns)
+                                    }
+                                }
+                                .Pong { ts } => {
+                                    if ts > 0u64 {
+                                        let now_ms = t3_bridge_gateway.auth.unix_ms()
+                                        if now_ms >= ts {
+                                            srv.state.rtt_ms = now_ms - ts
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Binary { data } => {
+                        srv.conns.insert(conn_id, move c)
+                        if t3_bridge_gateway.protocol.decode_binary_frame(data) is .Ok(df) {
+                            let k = df.header.kind
+                            if (k == t3_bridge_gateway.protocol.FRAME_KIND_JPEG || k == t3_bridge_gateway.protocol.FRAME_KIND_H264) && !df.payload.is_empty() {
+                                let snap = srv.state.push_frame(k, df.header.width, df.header.height, move df.payload, now_ns)
+                                if k == t3_bridge_gateway.protocol.FRAME_KIND_JPEG {
+                                    broadcast_mjpg_frame(mut srv, mut poller, snap.bytes, now_ns)
+                                }
+                            }
+                        }
+                    }
+                    .Ping { data } => {
+                        t3_bridge_gateway.http_wire.write_ws_pong(mut c.outbox, data)
+                        srv.conns.insert(conn_id, move c)
+                        if !flush_conn_by_id(mut srv, mut poller, conn_id, now_ns) {
+                            return
+                        }
+                    }
+                    .Pong { .. } => {
+                        srv.conns.insert(conn_id, move c)
+                    }
+                    .Close { .. } => {
+                        t3_bridge_gateway.http_wire.write_ws_close_empty(mut c.outbox)
+                        c.close_after_flush = true
+                        srv.conns.insert(conn_id, move c)
+                        let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+                        close_conn_now(mut srv, mut poller, conn_id, "client_close", now_ns)
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn accept_all(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    listen_fd: i32,
+    role: ListenerRole,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let lf = std.os.from_raw(listen_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(lf)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move lf)
+        let .Some(cfd) = accepted else { break }
+        let raw_fd = std.os.into_raw(move cfd)
+        let cid = srv.next_conn_id
+        srv.next_conn_id = cid + 1u64
+        if watch_fd(mut poller, raw_fd, cid, std.sys.Interest.of(.Readable)) {
+            srv.conns.insert(cid, Conn.new(cid, raw_fd, role, now_ns))
+        } else {
+            close_raw(raw_fd)
+        }
+    }
+}
+
+priv fn tick_timers(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if srv.state.agent.decay_at_ns is .Some(at_ns) {
+        if now_ns >= at_ns {
+            let _ = publish_agent_update(mut srv, mut poller, "idle", "", "", "", .None, now_ns)
+        }
+    }
+
+    if srv.state.active_bridge_conn is .Some(bconn) {
+        let dead = false
+        let need_ping = false
+        if srv.conns.get_view(bconn) is .Some(c) {
+            if now_ns >= c.ws_last_activity_ns && (now_ns - c.ws_last_activity_ns) >= t3_bridge_gateway.state.WS_DEAD_TIMEOUT_NS {
+                dead = true
+            } else if now_ns >= c.ws_next_ping_ns {
+                need_ping = true
+            }
+        }
+        if dead {
+            close_conn_now(mut srv, mut poller, bconn, "dead_timeout", now_ns)
+        } else if need_ping {
+            if srv.conns.remove(bconn) is .Some(c) {
+                c.ws_next_ping_ns = now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS
+                srv.conns.insert(bconn, move c)
+            }
+            let _ = send_to_active_bridge(mut srv, mut poller, .Ping { ts: t3_bridge_gateway.auth.unix_ms() }, false, now_ns)
+        }
+    }
+
+    if !srv.state.waiting_wda.is_empty() {
+        let prev = std.mem.replace(mut srv.state.waiting_wda, Vec.new())
+        let i: u64 = 0u64
+        while i < prev.len() {
+            let r = prev[i].clone()
+            let deadline = if r.handoff_deadline_ns < r.req_deadline_ns { r.handoff_deadline_ns } else { r.req_deadline_ns }
+            if now_ns >= deadline {
+                if !r.counted && r.skip_session_id.is_none() {
+                    respond_json_to_conn(mut srv, mut poller, r.client_conn_id, 503u16, "{\"error\":\"No phone bridge connected\"}", r.keep_alive, now_ns)
+                } else {
+                    respond_json_to_conn(mut srv, mut poller, r.client_conn_id, 502u16, "{\"error\":\"Phone bridge closed before responding\"}", r.keep_alive, now_ns)
+                }
+            } else {
+                srv.state.waiting_wda.push(move r)
+            }
+            i = i + 1u64
+        }
+    }
+
+    let wkeys = srv.state.in_flight_wda.keys_view()
+    let wexpired: Vec<str> = Vec.new()
+    let wi: u64 = 0u64
+    while wi < wkeys.len {
+        let k = wkeys[wi]
+        if srv.state.in_flight_wda.get_view(k) is .Some(r) {
+            if now_ns >= r.req_deadline_ns {
+                wexpired.push(k.clone())
+            }
+        }
+        wi = wi + 1u64
+    }
+    let wj: u64 = 0u64
+    while wj < wexpired.len() {
+        if srv.state.in_flight_wda.remove(wexpired[wj]) is .Some(r) {
+            respond_json_to_conn(mut srv, mut poller, r.client_conn_id, 504u16, "{\"error\":\"WDA proxy request timed out\"}", r.keep_alive, now_ns)
+        }
+        wj = wj + 1u64
+    }
+
+    let hkeys = srv.state.in_flight_heal.keys_view()
+    let hexpired: Vec<str> = Vec.new()
+    let hi: u64 = 0u64
+    while hi < hkeys.len {
+        let k = hkeys[hi]
+        if srv.state.in_flight_heal.get_view(k) is .Some(h) {
+            if now_ns >= h.deadline_ns {
+                hexpired.push(k.clone())
+            }
+        }
+        hi = hi + 1u64
+    }
+    let hj: u64 = 0u64
+    while hj < hexpired.len() {
+        if srv.state.in_flight_heal.remove(hexpired[hj]) is .Some(h) {
+            let st_json = srv.state.status_json(now_ns)
+            let body = t3_bridge_gateway.routes_ctl.build_heal_error_json("Timed out waiting for phone heal", st_json)
+            respond_json_to_conn(mut srv, mut poller, h.client_conn_id, 504u16, body, h.keep_alive, now_ns)
+        }
+        hj = hj + 1u64
+    }
+
+    let ckeys = srv.conns.keys_view()
+    let sse_due: Vec<u64> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < ckeys.len {
+        let cid = ckeys[ci]
+        if srv.conns.get_view(cid) is .Some(c) {
+            if c.mode == .SseStream && now_ns >= c.sse_next_ping_ns {
+                sse_due.push(cid)
+            }
+        }
+        ci = ci + 1u64
+    }
+    let cj: u64 = 0u64
+    while cj < sse_due.len() {
+        let cid = sse_due[cj]
+        if srv.conns.remove(cid) is .Some(c) {
+            c.sse_next_ping_ns = now_ns + t3_bridge_gateway.state.SSE_KEEPALIVE_NS
+            if c.outbox.len() < MAX_STREAM_OUTBOX {
+                t3_bridge_gateway.routes_ctl.append_sse_ping(mut c.outbox)
+            }
+            srv.conns.insert(cid, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, cid, now_ns)
+        }
+        cj = cj + 1u64
+    }
+}
+
+priv fn compute_poll_timeout_ns(srv: GatewayServer, now_ns: u64) -> u64 {
+    let max_wait = 100_000_000u64
+    let best = max_wait
+    if srv.state.agent.decay_at_ns is .Some(at) {
+        let rem = if at > now_ns { at - now_ns } else { 1_000_000u64 }
+        if rem < best { best = rem }
+    }
+    let i: u64 = 0u64
+    while i < srv.state.waiting_wda.len() {
+        let r = srv.state.waiting_wda[i]
+        let dl = if r.handoff_deadline_ns < r.req_deadline_ns { r.handoff_deadline_ns } else { r.req_deadline_ns }
+        let rem = if dl > now_ns { dl - now_ns } else { 1_000_000u64 }
+        if rem < best { best = rem }
+        i = i + 1u64
+    }
+    if best < 1_000_000u64 { 1_000_000u64 } else { best }
+}
+
+pub fn GatewayServer.stop_all(mut srv: GatewayServer) needs { std.sys.Net } {
+    close_raw(srv.pub_fd)
+    close_raw(srv.wda_fd)
+    close_raw(srv.ctl_fd)
+    let keys = srv.conns.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len {
+        if srv.conns.get_view(keys[i]) is .Some(c) {
+            close_raw(c.fd)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn GatewayServer.run(
+    mut srv: GatewayServer,
+    stop_flag: std.sync.Atomic<bool>,
+    watch_signals: bool,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals } {
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(poller) = poller_opt else {
+        srv.stop_all()
+        return .Err("Poll.open failed")
+    }
+
+    let ok1 = watch_fd(mut poller, srv.pub_fd, TOK_PUB_LISTENER, std.sys.Interest.of(.Readable))
+    let ok2 = watch_fd(mut poller, srv.wda_fd, TOK_WDA_LISTENER, std.sys.Interest.of(.Readable))
+    let ok3 = watch_fd(mut poller, srv.ctl_fd, TOK_CTL_LISTENER, std.sys.Interest.of(.Readable))
+    if !ok1 || !ok2 || !ok3 {
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        srv.stop_all()
+        return .Err("failed to register listener fds in poller")
+    }
+
+    let sig_opt: Option<std.sys.SignalWatcher> = if watch_signals {
+        try {
+            let sigs: Vec<std.sys.Signal> = [.Int]
+            .Some(std.sys.Signals.open(sigs)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    } else {
+        .None
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+
+    while !stop_flag.load(.Acquire) {
+        if sig_opt is .Some(sw) {
+            let got_sig = try { std.sys.Signals.try_recv(sw)? } catch { std.sys.IoError { .. } => .None }
+            if got_sig.is_some() {
+                std.sys.Stdio.eprintln("shutting down")
+                let now_s = std.sys.Clock.now()
+                let _ = send_to_active_bridge(mut srv, mut poller, .Stop, false, now_s)
+                break
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let timeout_ns = compute_poll_timeout_ns(srv, now_ns)
+        events.clear()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .Other { code } => code == std.os.EINTR,
+                _ => false,
+            }
+        }
+        if !wait_ok {
+            break
+        }
+
+        let ev_now = std.sys.Clock.now()
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev = events[ei]
+            let tok = ev.token.raw
+            if tok == TOK_PUB_LISTENER {
+                accept_all(mut srv, mut poller, srv.pub_fd, .Public, ev_now)
+            } else if tok == TOK_WDA_LISTENER {
+                accept_all(mut srv, mut poller, srv.wda_fd, .Wda, ev_now)
+            } else if tok == TOK_CTL_LISTENER {
+                accept_all(mut srv, mut poller, srv.ctl_fd, .Ctl, ev_now)
+            } else if srv.conns.contains(tok) {
+                if ev.error {
+                    close_conn_now(mut srv, mut poller, tok, "read_error", ev_now)
+                } else {
+                    let alive = true
+                    if ev.writable {
+                        alive = flush_conn_by_id(mut srv, mut poller, tok, ev_now)
+                    }
+                    if alive && (ev.readable || ev.hangup) {
+                        if srv.conns.remove(tok) is .Some(c) {
+                            let step = read_some(c.fd, mut c.inbox)
+                            match step {
+                                .Moved { .. } => {
+                                    let mode = c.mode
+                                    if mode == .WsBridge && c.inbox.len() > t3_bridge_gateway.http_wire.MAX_WS_MESSAGE_BYTES + 1024u64 {
+                                        srv.conns.insert(tok, move c)
+                                        close_conn_now(mut srv, mut poller, tok, "read_error", ev_now)
+                                    } else {
+                                        srv.conns.insert(tok, move c)
+                                        if mode == .Http {
+                                            process_http_inbox(mut srv, mut poller, tok, ev_now)
+                                        } else if mode == .WsBridge {
+                                            process_ws_inbox(mut srv, mut poller, tok, ev_now)
+                                        }
+                                    }
+                                }
+                                .Blocked => {
+                                    srv.conns.insert(tok, move c)
+                                }
+                                .Ended => {
+                                    srv.conns.insert(tok, move c)
+                                    close_conn_now(mut srv, mut poller, tok, "read_eof", ev_now)
+                                }
+                                .Failed => {
+                                    srv.conns.insert(tok, move c)
+                                    close_conn_now(mut srv, mut poller, tok, "read_error", ev_now)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+
+        tick_timers(mut srv, mut poller, std.sys.Clock.now())
+    }
+
+    match move sig_opt {
+        .Some(sw) => {
+            let _ = try { std.sys.Signals.close(move sw)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        }
+        .None => ()
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    srv.stop_all()
+    .Ok(())
+}

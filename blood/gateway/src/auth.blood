@@ -1,0 +1,945 @@
+namespace t3_bridge_gateway.auth
+
+pub const REFRESH_TTL_SEC: u64 = 604_800u64 // 7 * 86_400
+pub const CHALLENGE_TTL_NS: u64 = 300_000_000_000u64 // 300s
+
+@derive(std.Json)
+pub struct StoredPasskey {
+    pub id: str,
+    pub label: str,
+    pub pub_x_b64u: str,
+    pub pub_y_b64u: str,
+    pub sign_count: u32,
+    pub created_at: u64,
+}
+
+@derive(std.Json)
+pub struct JwtClaims {
+    pub sub: str,
+    pub iat: u64,
+    pub exp: u64,
+    pub jti: str,
+    @std.Json(omit_empty: true)
+    pub typ: Option<str> = .None,
+}
+
+@derive(std.Eq, Copy)
+pub enum ChallengeKind {
+    Register,
+    Login,
+}
+
+pub struct PendingChallenge {
+    pub kind: ChallengeKind,
+    pub redirect: str,
+    pub label: str,
+    pub created_at_ns: u64,
+}
+
+pub struct AuthState {
+    secret: Vec<u8>,
+    jwt_ttl_sec: u64,
+    passkeys_path: str,
+    rp_id: str,
+    origin: str,
+    dev_pin: Option<str>,
+    enroll_token: Option<str>,
+    passkeys: Vec<StoredPasskey>,
+    challenges: Map<str, PendingChallenge>,
+}
+
+pub struct AuthResult {
+    pub sub: str,
+    pub redirect: str,
+}
+
+pub struct TokenPair {
+    pub jwt: str,
+    pub refresh: str,
+}
+
+pub fn unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+pub fn unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn random_bytes(n: u64) -> Result<Vec<u8>, str> needs { std.sys.Random } {
+    try {
+        .Ok(std.sys.Random.bytes(n)?)
+    } catch {
+        std.os.Errno { .. } => .Err("os random failed")
+    }
+}
+
+priv fn b64u_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+priv fn b64u_decode(s: str) -> Result<Vec<u8>, str> {
+    let raw = std.bytes.of_str(s.trim())
+    try {
+        .Ok(std.enc.base64_decode_vec(raw, .UrlNoPad)?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid base64url")
+    }
+}
+
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab, bb)
+}
+
+pub fn AuthState.load(
+    data_dir: str,
+    rp_id: str,
+    origin: str,
+    jwt_ttl_sec: u64,
+    move dev_pin: Option<str>,
+    move enroll_token: Option<str>,
+) -> Result<AuthState, str> needs { std.sys.Fs, std.sys.Random } {
+    let mk_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("create data dir: ${kind.message()}")
+    }
+    if mk_res is .Err(e) {
+        return .Err(e)
+    }
+
+    let secret_path = std.path.join(data_dir, "jwt_secret.key")
+    let secret_exists = try { std.sys.Fs.exists(secret_path)? } catch { std.sys.IoError { .. } => false }
+    let secret: Vec<u8> = if secret_exists {
+        let raw_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(secret_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("read jwt_secret.key: ${kind.message()}")
+            std.Malformed { .. } => .Err("read jwt_secret.key: invalid utf-8")
+        }
+        let raw = match raw_res {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        match b64u_decode(raw.trim()) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err("decode jwt_secret.key: invalid base64url") }
+        }
+    } else {
+        let buf = match random_bytes(32u64) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        let encoded = b64u_encode(buf)
+        let wr_res: Result<(), str> = try {
+            std.sys.Fs.write(secret_path, std.bytes.of_str(encoded))?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("write jwt_secret.key: ${kind.message()}")
+        }
+        if wr_res is .Err(e) {
+            return .Err(e)
+        }
+        buf
+    }
+
+    if secret.len() < 16u64 {
+        return .Err("jwt_secret.key must be at least 16 bytes")
+    }
+
+    let passkeys_path = std.path.join(data_dir, "passkeys.json")
+    let pk_exists = try { std.sys.Fs.exists(passkeys_path)? } catch { std.sys.IoError { .. } => false }
+    let passkeys: Vec<StoredPasskey> = if pk_exists {
+        let raw_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(passkeys_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("read passkeys.json: ${kind.message()}")
+            std.Malformed { .. } => .Err("read passkeys.json: invalid utf-8")
+        }
+        let raw = match raw_res {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        let parsed: Result<Vec<StoredPasskey>, str> = try {
+            .Ok(std.json.decode<Vec<StoredPasskey>>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err("parse passkeys.json: invalid json")
+        }
+        match parsed {
+            .Ok(list) => list,
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        Vec.new()
+    }
+
+    .Ok(AuthState {
+        secret: secret,
+        jwt_ttl_sec: jwt_ttl_sec,
+        passkeys_path: passkeys_path,
+        rp_id: rp_id.clone(),
+        origin: origin.clone(),
+        dev_pin: dev_pin,
+        enroll_token: enroll_token,
+        passkeys: passkeys,
+        challenges: Map.new(),
+    })
+}
+
+pub fn AuthState.rp_id(a: AuthState) -> str {
+    a.rp_id.clone()
+}
+
+pub fn AuthState.origin(a: AuthState) -> str {
+    a.origin.clone()
+}
+
+pub fn AuthState.dev_pin_enabled(a: AuthState) -> bool {
+    a.dev_pin.is_some()
+}
+
+pub fn AuthState.passkey_count(a: AuthState) -> u64 {
+    a.passkeys.len()
+}
+
+pub fn AuthState.allow_registration(a: AuthState, enroll_token: Option<str>) -> bool {
+    if a.passkeys.is_empty() {
+        return true
+    }
+    if enroll_token is .Some(got) {
+        if a.enroll_token is .Some(expected) {
+            return ct_eq_str(expected, got)
+        }
+        if a.dev_pin is .Some(pin) {
+            return ct_eq_str(pin, got)
+        }
+    }
+    false
+}
+
+pub fn AuthState.verify_dev_pin(a: AuthState, pin: str) -> bool {
+    match a.dev_pin {
+        .Some(expected) => !expected.is_empty() && ct_eq_str(expected, pin),
+        .None => false,
+    }
+}
+
+pub fn AuthState.issue_challenge(
+    mut a: AuthState,
+    kind: ChallengeKind,
+    redirect: str,
+    label: str,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Clock } {
+    let raw = match random_bytes(32u64) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let challenge = b64u_encode(raw)
+    let now = std.sys.Clock.now()
+
+    // Prune expired challenges
+    let keys = a.challenges.keys_view()
+    let expired: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < keys.len {
+        let k = keys[i]
+        if a.challenges.get_view(k) is .Some(entry) {
+            if now >= entry.created_at_ns && (now - entry.created_at_ns) >= CHALLENGE_TTL_NS {
+                expired.push(k.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < expired.len() {
+        let _ = a.challenges.remove(expired[j])
+        j = j + 1u64
+    }
+
+    a.challenges.insert(challenge.clone(), PendingChallenge {
+        kind: kind,
+        redirect: redirect.clone(),
+        label: label.clone(),
+        created_at_ns: now,
+    })
+    .Ok(challenge)
+}
+
+pub fn AuthState.take_challenge(
+    mut a: AuthState,
+    challenge: str,
+    expected: ChallengeKind,
+) -> Option<(str, str)> needs { std.sys.Clock } {
+    let .Some(entry) = a.challenges.remove(challenge) else { return .None }
+    let now = std.sys.Clock.now()
+    if entry.kind != expected {
+        return .None
+    }
+    if now >= entry.created_at_ns && (now - entry.created_at_ns) >= CHALLENGE_TTL_NS {
+        return .None
+    }
+    .Some((entry.redirect, entry.label))
+}
+
+pub fn AuthState.list_credential_ids(a: AuthState) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.passkeys.len())
+    let i: u64 = 0u64
+    while i < a.passkeys.len() {
+        out.push(a.passkeys[i].id.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv struct ClientData {
+    kind: str,
+    challenge: str,
+    origin: str,
+}
+
+priv fn parse_client_data(bytes: [u8]) -> Result<ClientData, str> {
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse_bytes(bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(doc) = doc_opt else { return .Err("invalid clientDataJSON") }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err("invalid clientDataJSON")
+    }
+    let .Some(k_node) = root.get("type") else { return .Err("invalid clientDataJSON") }
+    let .Some(kind) = k_node.as_str() else { return .Err("invalid clientDataJSON") }
+    let .Some(c_node) = root.get("challenge") else { return .Err("invalid clientDataJSON") }
+    let .Some(challenge) = c_node.as_str() else { return .Err("invalid clientDataJSON") }
+    let .Some(o_node) = root.get("origin") else { return .Err("invalid clientDataJSON") }
+    let .Some(origin) = o_node.as_str() else { return .Err("invalid clientDataJSON") }
+    .Ok(ClientData { kind: kind, challenge: challenge, origin: origin })
+}
+
+priv struct ParsedAuthData {
+    rp_id_hash: Vec<u8>,
+    flags: u8,
+    sign_count: u32,
+    cred_id: Option<Vec<u8>>,
+    pub_x: Option<Vec<u8>>,
+    pub_y: Option<Vec<u8>>,
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    ((data[off].to_u16()) << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    ((data[off].to_u32()) << 24u32)
+        | ((data[off + 1u64].to_u32()) << 16u32)
+        | ((data[off + 2u64].to_u32()) << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    if s.len > 0u64 {
+        b.push_bytes(s)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_cose_es256_key(cose_bytes: [u8]) -> Result<(Vec<u8>, Vec<u8>), str> {
+    let doc_opt: Option<cbor.Doc> = try {
+        .Some(cbor.Doc.parse(cose_bytes)?)
+    } catch {
+        cbor.Error { .. } => .None
+    }
+    let .Some(doc) = doc_opt else { return .Err("invalid COSE public key CBOR") }
+    let root = doc.root()
+    let kty: Option<i64> = .None
+    let alg: Option<i64> = .None
+    let crv: Option<i64> = .None
+    let pub_x: Option<Vec<u8>> = .None
+    let pub_y: Option<Vec<u8>> = .None
+
+    let it = doc.map_iter(root)
+    while true {
+        let .Some((k_id, v_id)) = it.next(doc) else { break }
+        if doc.as_i64(k_id) is .Some(key_int) {
+            if key_int == 1i64 {
+                kty = doc.as_i64(v_id)
+            } else if key_int == 3i64 {
+                alg = doc.as_i64(v_id)
+            } else if key_int == -1i64 {
+                crv = doc.as_i64(v_id)
+            } else if key_int == -2i64 {
+                if doc.as_bytes(v_id, cose_bytes) is .Some(xb) {
+                    pub_x = .Some(slice_to_vec(xb))
+                }
+            } else if key_int == -3i64 {
+                if doc.as_bytes(v_id, cose_bytes) is .Some(yb) {
+                    pub_y = .Some(slice_to_vec(yb))
+                }
+            }
+        }
+    }
+
+    if kty != .Some(2i64) || alg != .Some(-7i64) || crv != .Some(1i64) {
+        return .Err("only ES256 (P-256) passkeys are supported")
+    }
+    let .Some(x) = pub_x else { return .Err("missing COSE x coordinate") }
+    let .Some(y) = pub_y else { return .Err("missing COSE y coordinate") }
+    if x.len() != 32u64 || y.len() != 32u64 {
+        return .Err("COSE P-256 coordinates must be 32 bytes each")
+    }
+    .Ok((x, y))
+}
+
+priv fn parse_auth_data(data: [u8], expect_attested: bool) -> Result<ParsedAuthData, str> {
+    if data.len < 37u64 {
+        return .Err("authenticatorData too short")
+    }
+    let rp_id_hash = slice_to_vec(data[0u64..32u64])
+    let flags = data[32u64]
+    let sign_count = read_u32_be(data, 33u64)
+
+    if !expect_attested {
+        return .Ok(ParsedAuthData {
+            rp_id_hash: rp_id_hash,
+            flags: flags,
+            sign_count: sign_count,
+            cred_id: .None,
+            pub_x: .None,
+            pub_y: .None,
+        })
+    }
+
+    if (flags & 0x40u8) == 0u8 {
+        return .Err("AT flag missing in registration authData")
+    }
+    if data.len < 55u64 {
+        return .Err("attested credential data too short")
+    }
+    let cred_len = read_u16_be(data, 53u64).to_u64()
+    let cred_end = 55u64 + cred_len
+    if data.len < cred_end {
+        return .Err("credential ID truncated")
+    }
+    let cred_id = slice_to_vec(data[55u64..cred_end])
+    let cose_slice = data[cred_end..data.len]
+    let (x, y) = match parse_cose_es256_key(cose_slice) {
+        .Ok(pair) => pair,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(ParsedAuthData {
+        rp_id_hash: rp_id_hash,
+        flags: flags,
+        sign_count: sign_count,
+        cred_id: .Some(cred_id),
+        pub_x: .Some(x),
+        pub_y: .Some(y),
+    })
+}
+
+priv fn verify_rp_id_hash(got: [u8], rp_id: str) -> Result<(), str> {
+    let expected = std.crypto.sha256(std.bytes.of_str(rp_id))
+    let exp_buf = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32 {
+        exp_buf.push_byte(expected[i])
+    }
+    if !std.crypto.ct_eq(got, exp_buf.view_of()) {
+        return .Err("rpIdHash mismatch")
+    }
+    .Ok(())
+}
+
+priv fn build_sec1_point(x: [u8], y: [u8]) -> Result<Vec<u8>, str> {
+    if x.len != 32u64 || y.len != 32u64 {
+        return .Err("invalid P-256 point")
+    }
+    let pt = std.bytes.Bytes.with_capacity(65u64)
+    pt.push_byte(0x04u8)
+    pt.push_bytes(x)
+    pt.push_bytes(y)
+    if !tls.ec_point_valid(tls.Curve.P256, pt.view_of()) {
+        return .Err("invalid P-256 verifying key")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move pt))
+}
+
+priv fn save_passkeys(path: str, list: Vec<StoredPasskey>) -> Result<(), str> needs { std.sys.Fs } {
+    let json = std.json.encode_pretty<Vec<StoredPasskey>>(list)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write passkeys.json: ${kind.message()}")
+    }
+}
+
+pub fn AuthState.authenticate_registration(
+    mut a: AuthState,
+    client_data_json_b64u: str,
+    attestation_object_b64u: str,
+    expected_id_b64u: str,
+    override_label: Option<str>,
+) -> Result<AuthResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    let client_bytes = match b64u_decode(client_data_json_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid clientDataJSON base64url") }
+    }
+    let client = match parse_client_data(client_bytes) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err(e) }
+    }
+    if client.kind != "webauthn.create" {
+        return .Err("unexpected clientData type")
+    }
+    if client.origin != a.origin {
+        return .Err("origin mismatch: expected ${a.origin}")
+    }
+    let .Some((redirect, stored_label)) = a.take_challenge(client.challenge, .Register) else {
+        return .Err("invalid or expired registration challenge")
+    }
+
+    let att_bytes = match b64u_decode(attestation_object_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid attestationObject base64url") }
+    }
+    let att_doc_opt: Option<cbor.Doc> = try {
+        .Some(cbor.Doc.parse(att_bytes)?)
+    } catch {
+        cbor.Error { .. } => .None
+    }
+    let .Some(att_doc) = att_doc_opt else { return .Err("invalid attestationObject CBOR") }
+    let .Some(auth_node) = att_doc.get_text(att_doc.root(), att_bytes, "authData") else {
+        return .Err("missing authData in attestationObject")
+    }
+    let .Some(auth_data) = att_doc.as_bytes(auth_node, att_bytes) else {
+        return .Err("missing authData in attestationObject")
+    }
+
+    let parsed = match parse_auth_data(auth_data, true) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(e) }
+    }
+    if verify_rp_id_hash(parsed.rp_id_hash, a.rp_id) is .Err(e) {
+        return .Err(e)
+    }
+    if (parsed.flags & 0x01u8) == 0u8 {
+        return .Err("user presence flag not set")
+    }
+    if (parsed.flags & 0x04u8) == 0u8 {
+        return .Err("user verification (Face ID/PIN) flag not set")
+    }
+
+    let .Some(cred_id) = parsed.cred_id else { return .Err("missing attested credential data") }
+    let .Some(pub_x) = parsed.pub_x else { return .Err("missing attested credential data") }
+    let .Some(pub_y) = parsed.pub_y else { return .Err("missing attested credential data") }
+
+    let cred_id_b64u = b64u_encode(cred_id)
+    if !expected_id_b64u.is_empty() && expected_id_b64u != cred_id_b64u {
+        return .Err("credential ID mismatch")
+    }
+
+    if build_sec1_point(pub_x, pub_y) is .Err(e) {
+        return .Err(e)
+    }
+
+    let label = match override_label {
+        .Some(s) => if !s.trim().is_empty() { s.clone() } else if !stored_label.trim().is_empty() { stored_label } else { "Passkey" },
+        .None => if !stored_label.trim().is_empty() { stored_label } else { "Passkey" },
+    }
+
+    let pk = StoredPasskey {
+        id: cred_id_b64u.clone(),
+        label: label,
+        pub_x_b64u: b64u_encode(pub_x),
+        pub_y_b64u: b64u_encode(pub_y),
+        sign_count: parsed.sign_count,
+        created_at: unix_secs(),
+    }
+
+    let next_list: Vec<StoredPasskey> = Vec.with_capacity(a.passkeys.len() + 1u64)
+    let i: u64 = 0u64
+    while i < a.passkeys.len() {
+        if a.passkeys[i].id != pk.id {
+            next_list.push(a.passkeys[i].clone())
+        }
+        i = i + 1u64
+    }
+    next_list.push(pk)
+    if save_passkeys(a.passkeys_path, next_list) is .Err(e) {
+        return .Err(e)
+    }
+    a.passkeys = next_list
+    .Ok(AuthResult { sub: cred_id_b64u, redirect: redirect })
+}
+
+pub fn AuthState.finish_registration(
+    mut a: AuthState,
+    client_data_json_b64u: str,
+    attestation_object_b64u: str,
+    expected_id_b64u: str,
+    override_label: Option<str>,
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = match a.authenticate_registration(
+        client_data_json_b64u,
+        attestation_object_b64u,
+        expected_id_b64u,
+        override_label,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(e) }
+    }
+    let jwt = match a.mint_jwt(res.sub) {
+        .Ok(t) => t,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok((jwt, res.redirect))
+}
+
+pub fn AuthState.authenticate_login(
+    mut a: AuthState,
+    credential_id_b64u: str,
+    client_data_json_b64u: str,
+    auth_data_b64u: str,
+    signature_b64u: str,
+) -> Result<AuthResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    let client_bytes = match b64u_decode(client_data_json_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid clientDataJSON base64url") }
+    }
+    let client = match parse_client_data(client_bytes) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err(e) }
+    }
+    if client.kind != "webauthn.get" {
+        return .Err("unexpected clientData type")
+    }
+    if client.origin != a.origin {
+        return .Err("origin mismatch: expected ${a.origin}")
+    }
+    let .Some((redirect, _)) = a.take_challenge(client.challenge, .Login) else {
+        return .Err("invalid or expired login challenge")
+    }
+
+    let auth_data = match b64u_decode(auth_data_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid authenticatorData base64url") }
+    }
+    let sig_bytes = match b64u_decode(signature_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid signature base64url") }
+    }
+
+    let parsed = match parse_auth_data(auth_data, false) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(e) }
+    }
+    if verify_rp_id_hash(parsed.rp_id_hash, a.rp_id) is .Err(e) {
+        return .Err(e)
+    }
+    if (parsed.flags & 0x01u8) == 0u8 {
+        return .Err("user presence flag not set")
+    }
+    if (parsed.flags & 0x04u8) == 0u8 {
+        return .Err("user verification (Face ID/PIN) flag not set")
+    }
+
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < a.passkeys.len() {
+        if a.passkeys[i].id == credential_id_b64u {
+            found_idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(idx) = found_idx else { return .Err("unknown passkey credential") }
+    let pk = a.passkeys[idx].clone()
+
+    let x = match b64u_decode(pk.pub_x_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("corrupt stored key x") }
+    }
+    let y = match b64u_decode(pk.pub_y_b64u) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("corrupt stored key y") }
+    }
+    let point = match build_sec1_point(x, y) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(e) }
+    }
+
+    let client_hash = std.crypto.sha256(client_bytes)
+    let signed_msg = std.bytes.Bytes.with_capacity(auth_data.len() + 32u64)
+    signed_msg.push_bytes(auth_data)
+    for k in 0..32 {
+        signed_msg.push_byte(client_hash[k])
+    }
+    let msg_digest = std.crypto.sha256(signed_msg.view_of())
+    let digest_buf = std.bytes.Bytes.with_capacity(32u64)
+    for k in 0..32 {
+        digest_buf.push_byte(msg_digest[k])
+    }
+
+    let verify_ok = try {
+        tls.ecdsa_verify(tls.Curve.P256, point, digest_buf.view_of(), sig_bytes)?
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+    if !verify_ok {
+        return .Err("passkey signature verification failed")
+    }
+
+    if (parsed.sign_count > 0u32 || pk.sign_count > 0u32) && parsed.sign_count <= pk.sign_count {
+        return .Err("authenticator signCount regression detected")
+    }
+    if parsed.sign_count > pk.sign_count {
+        let updated = StoredPasskey {
+            id: pk.id.clone(),
+            label: pk.label.clone(),
+            pub_x_b64u: pk.pub_x_b64u.clone(),
+            pub_y_b64u: pk.pub_y_b64u.clone(),
+            sign_count: parsed.sign_count,
+            created_at: pk.created_at,
+        }
+        let next_list: Vec<StoredPasskey> = Vec.with_capacity(a.passkeys.len())
+        let m: u64 = 0u64
+        while m < a.passkeys.len() {
+            if m == idx {
+                next_list.push(updated.clone())
+            } else {
+                next_list.push(a.passkeys[m].clone())
+            }
+            m = m + 1u64
+        }
+        if save_passkeys(a.passkeys_path, next_list) is .Err(e) {
+            return .Err(e)
+        }
+        a.passkeys = next_list
+    }
+
+    .Ok(AuthResult { sub: pk.id.clone(), redirect: redirect })
+}
+
+pub fn AuthState.finish_login(
+    mut a: AuthState,
+    credential_id_b64u: str,
+    client_data_json_b64u: str,
+    auth_data_b64u: str,
+    signature_b64u: str,
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = match a.authenticate_login(
+        credential_id_b64u,
+        client_data_json_b64u,
+        auth_data_b64u,
+        signature_b64u,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(e) }
+    }
+    let jwt = match a.mint_jwt(res.sub) {
+        .Ok(t) => t,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok((jwt, res.redirect))
+}
+
+pub fn AuthState.mint_jwt(a: AuthState, sub: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    a.issue_token(sub, move .Some("access"), a.jwt_ttl_sec)
+}
+
+pub fn AuthState.issue_refresh_token(a: AuthState, sub: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    a.issue_token(sub, move .Some("refresh"), REFRESH_TTL_SEC)
+}
+
+pub fn AuthState.issue_token(
+    a: AuthState,
+    sub: str,
+    move typ: Option<str>,
+    ttl: u64,
+) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    let now = unix_secs()
+    let jti_raw = match random_bytes(12u64) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let claims = JwtClaims {
+        sub: sub.clone(),
+        iat: now,
+        exp: now + ttl,
+        jti: b64u_encode(jti_raw),
+        typ: typ,
+    }
+    let header_b64 = b64u_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+    let payload_json = std.json.encode<JwtClaims>(claims)
+    let payload_b64 = b64u_encode(std.bytes.of_str(payload_json))
+    let signing_input = "${header_b64}.${payload_b64}"
+
+    let mac = std.crypto.hmac_sha256(a.secret, std.bytes.of_str(signing_input))
+    let sig_buf = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32 {
+        sig_buf.push_byte(mac[i])
+    }
+    let sig_b64 = b64u_encode(sig_buf.view_of())
+    .Ok("${signing_input}.${sig_b64}")
+}
+
+pub fn AuthState.verify_jwt(a: AuthState, token: str) -> Result<JwtClaims, str> needs { std.sys.Clock } {
+    let claims = match a.verify_refresh_or_access(token) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err(e) }
+    }
+    if claims.typ is .Some(t) {
+        if t == "refresh" {
+            return .Err("access token required")
+        }
+    }
+    .Ok(claims)
+}
+
+pub fn AuthState.verify_refresh_or_access(a: AuthState, token: str) -> Result<JwtClaims, str> needs { std.sys.Clock } {
+    let parts = token.split(".")
+    if parts.len() != 3u64 {
+        return .Err("malformed jwt")
+    }
+    let header_b64 = parts[0u64]
+    let payload_b64 = parts[1u64]
+    let sig_b64 = parts[2u64]
+
+    let signing_input = "${header_b64}.${payload_b64}"
+    let got_sig = match b64u_decode(sig_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid jwt signature encoding") }
+    }
+    if !std.crypto.hmac_sha256_verify(a.secret, std.bytes.of_str(signing_input), got_sig) {
+        return .Err("invalid jwt signature")
+    }
+
+    let header_bytes = match b64u_decode(header_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid jwt header") }
+    }
+    let hdr_doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse_bytes(header_bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(hdr_doc) = hdr_doc_opt else { return .Err("invalid jwt header json") }
+    let alg_ok = match hdr_doc.root().get("alg") {
+        .Some(v) => v.as_str() == .Some("HS256"),
+        .None => false,
+    }
+    if !alg_ok {
+        return .Err("unsupported jwt alg")
+    }
+
+    let payload_bytes = match b64u_decode(payload_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err("invalid jwt payload") }
+    }
+    let claims_opt: Option<JwtClaims> = try {
+        .Some(std.json.decode_bytes<JwtClaims>(payload_bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(claims) = claims_opt else { return .Err("invalid jwt claims") }
+
+    if claims.typ is .Some(t) {
+        if t != "access" && t != "refresh" {
+            return .Err("invalid jwt type")
+        }
+    }
+    if claims.exp <= unix_secs() {
+        return .Err("jwt expired")
+    }
+    .Ok(claims)
+}
+
+pub fn sanitize_redirect(raw: Option<str>) -> str {
+    let def = "t3bridge://auth"
+    let .Some(r0) = raw else { return def }
+    let r = r0.trim()
+    if r.is_empty() {
+        return def
+    }
+    if r.starts_with("t3bridge://") {
+        return r
+    }
+    def
+}
+
+pub fn percent_encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 // '-'
+            || b == 95u8 // '_'
+            || b == 46u8 // '.'
+            || b == 126u8 // '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+pub fn percent_decode_query(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43u8 { // '+'
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < s.len() {
+            if hex_val(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_val(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn build_redirect_url(base: str, jwt: str, gateway_wss_url: str) -> str {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let ejwt = percent_encode_query(jwt)
+    let egw = percent_encode_query(gateway_wss_url)
+    "${base}${sep}jwt=${ejwt}&gateway=${egw}"
+}
