@@ -248,6 +248,9 @@ pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snaps
     if before == "unavailable" { return "continuity_unavailable" }
     if before != "idle" && before != "ended" { return "already_in_call" }
     if (lock.with { mut s => s.hangup }) { return "cancelled" }
+    let route = t3_phone_agent.macos.AudioSys.continuity_route()
+    if route < 0i32 { return "virtual_mic_failed" }
+    if (lock.with { mut s => s.speech_ready = route > 0i32; s.hangup }) { return "cancelled" }
     if t3_phone_agent.macos.AudioSys.continuity_dial(digits) == 0i32 { return "dial_failed" }
     let clock = std.time.Timer.start()
     let confirmed = false

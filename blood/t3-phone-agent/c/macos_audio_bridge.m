@@ -2,6 +2,8 @@
 // and Keychain/file secret bridge for t3-phone-agent.
 // Zero third-party dependencies: uses only Apple system frameworks.
 
+#import "input_route.h"
+#import "bridge_output.h"
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -149,6 +151,7 @@ uint64_t t3pa_sys_doctor(void) {
             @"speechAvailable": @(avail),
             @"onDeviceSttAvailable": @(onDev),
             @"locale": @"en-US",
+            @"virtualBridgeAvailable": t3pa_sys_virtual_bridge_available() ? @YES : @NO,
             @"processTapAPI": @(tapAvailable),
             @"tapTargets": targets,
             @"axTrusted": AXIsProcessTrusted() ? @YES : @NO,
@@ -183,7 +186,8 @@ static BOOL failed, rollover;
 static AudioObjectID tap, aggregate;
 static NSDictionary<NSNumber *, NSString *> *attached;
 static NSUUID *tapUUID;
-static BOOL tapRequired;
+static BOOL tapRequired, continuity, speakerOptIn;
+static AudioDeviceID bridgeDevice;
 static AudioDeviceIOProcID proc;
 static int64_t suppressUntil, nextTapCheck;
 static AVSpeechSynthesizer *synth;
@@ -292,6 +296,8 @@ API_AVAILABLE(macos(14.2))
 static CATapDescription *tapDescription(NSDictionary *targets) {
     CATapDescription *desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:targets.allKeys];
     desc.privateTap = YES;
+    if (continuity && ![NSProcessInfo.processInfo.environment[@"T3_PHONE_MUTE_CALL"] isEqual:@"0"])
+        desc.muteBehavior = CATapMutedWhenTapped;
     desc.UUID = tapUUID;
     return desc;
 }
@@ -351,6 +357,17 @@ static BOOL startMic(void) {
     engine = [AVAudioEngine new];
     AVAudioInputNode *input = engine.inputNode;
     [input setVoiceProcessingEnabled:YES error:NULL];
+    // Explicit mic capture must not follow the later default-input switch
+    // and feed the virtual mic back into recognition.
+    if (continuity && t3pa_sys_virtual_bridge_available()) {
+        AudioDeviceID mic = 0;
+        if (!property(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice, &mic, sizeof(mic)) ||
+            !mic || !input.audioUnit || AudioUnitSetProperty(input.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global, 0, &mic, sizeof(mic))) {
+            engine = nil;
+            return NO;
+        }
+    }
     AVAudioFormat *fmt = [input outputFormatForBus:0];
     if (!fmt.channelCount || fmt.sampleRate < 8000 || fmt.commonFormat != AVAudioPCMFormatFloat32) {
         engine = nil;
@@ -577,7 +594,29 @@ int32_t t3pa_sys_continuity_dial(const uint8_t *digits, uint64_t len) {
     }
 }
 
+// Called after the idle/banner checks and immediately before dialing.
+// 0 = listen/keypad only, 1 = speech ready, -1 = installed route failed.
+int32_t t3pa_sys_continuity_route(void) {
+    if (!continuity) return -1;
+    AudioDeviceID id = t3paBridgeDevice();
+    if (!id) {
+        speakerOptIn = [NSProcessInfo.processInfo.environment[@"T3_PHONE_ALLOW_SPEAKER_TTS"] isEqual:@"1"];
+        return speakerOptIn;
+    }
+    if (!bridgeOpen(id) || !t3paAcquireInput(id)) {
+        bridgeClose();
+        return -1;
+    }
+    bridgeDevice = id;
+    return 1;
+}
+
+int32_t t3pa_sys_continuity_speech_ready(void) {
+    return continuity && (bridgeDevice ? t3paInputMatches(bridgeDevice) : speakerOptIn);
+}
+
 void t3pa_sys_tts_stop(void) {
+    if (bridgeDevice) bridgeStop();
     [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     synth = nil;
     suppressUntil = nowMs() + 180;
@@ -588,6 +627,10 @@ void t3pa_sys_stt_stop(void) {
     @autoreleasepool {
         ++generation;
         t3pa_sys_tts_stop();
+        bridgeClose();
+        t3paReleaseInput();
+        bridgeDevice = kAudioObjectUnknown;
+        continuity = speakerOptIn = tapRequired = NO;
         endTap();
         if (engine) {
             [engine.inputNode removeTapOnBus:0];
@@ -605,7 +648,7 @@ void t3pa_sys_stt_stop(void) {
     }
 }
 
-// 1 = gateway with authorized mic fallback, 2 = RTP, 3 = tap only.
+// 1 = gateway with authorized mic fallback, 2 = RTP, 3 = Continuity tap, 4 = explicit Continuity mic.
 int32_t t3pa_sys_stt_start(int32_t onDevice) {
     @autoreleasepool {
         if (!onDevice || [SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return 0;
@@ -623,6 +666,7 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
         failed = NO;
         transcript = @"";
         tapRequired = onDevice == 3;
+        continuity = tapRequired || onDevice == 4;
         if (onDevice == 2) {
             format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000 channels:1];
             recognize();
@@ -670,8 +714,7 @@ int32_t t3pa_sys_frame(uint8_t *dst, uint64_t len) {
             BOOL known = property(aggregate, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof(alive));
             if (tapRequired && (!known || !alive)) return -1;
             // A banner can precede the call renderer registering with HAL.
-            if (tapRequired && ![attached.allValues containsObject:@"com.apple.avconferenced"] &&
-                !t3pa_sys_refresh_tap()) return -1;
+            if (tapRequired && !t3pa_sys_refresh_tap()) return -1;
             if (known && !alive) {
                 endTap();
                 discardAudio();
@@ -713,11 +756,12 @@ uint64_t t3pa_sys_stt_poll(void) {
 int32_t t3pa_sys_tts_begin(const uint8_t *ptr, uint64_t len) {
     @autoreleasepool {
         NSString *text = t3pa_nsstring(ptr, len);
-        if (!text.length || synth) return 0;
+        if (!text.length || synth || (continuity && !t3pa_sys_continuity_speech_ready())) return 0;
         synth = [AVSpeechSynthesizer new];
         AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
         utt.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
         utt.rate = 0.48f;
+        if (bridgeDevice) return bridgeSpeak(synth, utt);
         [synth speakUtterance:utt];
         return synth != nil;
     }
@@ -727,6 +771,11 @@ int32_t t3pa_sys_tts_busy(void) {
     @autoreleasepool {
         pump();
         if (!synth) return 0;
+        if (bridgeDevice) {
+            int busy = bridgeBusy();
+            if (busy <= 0) t3pa_sys_tts_stop();
+            return busy;
+        }
         if (synth.speaking) return 1;
         t3pa_sys_tts_stop();
         return 0;
@@ -746,6 +795,7 @@ int32_t t3pa_sys_tts_speak(const uint8_t *ptr, uint64_t len, int64_t maxWait) {
 int32_t t3pa_sys_play_pcm_i16(const uint8_t *pcm_bytes, uint64_t byte_len, int32_t sample_rate) {
     @autoreleasepool {
         if (!pcm_bytes || byte_len < 2 || sample_rate <= 0) return 0;
+        if (continuity && (!t3pa_sys_continuity_speech_ready() || synth)) return 0;
         AVAudioFrameCount frames = (AVAudioFrameCount)(byte_len / 2);
         AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:(double)sample_rate channels:1];
         if (!fmt) return 0;
@@ -756,6 +806,15 @@ int32_t t3pa_sys_play_pcm_i16(const uint8_t *pcm_bytes, uint64_t byte_len, int32
         const int16_t *src = (const int16_t *)pcm_bytes;
         for (AVAudioFrameCount i = 0; i < frames; i++) {
             dst[i] = (float)src[i] / 32768.0f;
+        }
+        if (bridgeDevice) {
+            BOOL ok = bridgePCM(buf);
+            memset_s(dst, frames * sizeof(float), 0, frames * sizeof(float));
+            int64_t deadline = nowMs() + 1500 + (int64_t)frames * 1000 / sample_rate;
+            while (ok && bridgeBusy() > 0 && nowMs() < deadline) pump();
+            ok &= bridgeBusy() == 0;
+            bridgeStop();
+            return ok;
         }
         AVAudioEngine *engine = [[AVAudioEngine alloc] init];
         AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];

@@ -11,6 +11,9 @@ pub struct Snapshot {
     pub state: str = "idle",
     pub status: str = "idle",
     pub code: Option<str> = .None,
+    pub transcript_count: u64 = 0u64,
+    pub last_prompt_ms: u64 = 0u64,
+    pub speech_ready: bool = false,
     pub tail: Vec<str> = [],
     pub drops: u64 = 0u64,
     pub stop_ns: u64 = 0u64,
@@ -73,6 +76,10 @@ pub fn update(lock: std.sync.Mutex<Snapshot>, m: t3_phone_agent.ivr.Machine, sou
         s.state = m.state.clone()
         s.status = if done { m.status.clone() } else { "running" }
         s.code = m.confirmation_code.clone()
+        if m.transcript_count > s.transcript_count {
+            s.transcript_count = m.transcript_count
+            s.last_prompt_ms = s.elapsed
+        }
         s.tail = tail.clone()
         if !source.is_empty() { s.source = source.clone() }
         s.drops = drops
@@ -80,13 +87,33 @@ pub fn update(lock: std.sync.Mutex<Snapshot>, m: t3_phone_agent.ivr.Machine, sou
 }
 
 pub fn report(lock: std.sync.Mutex<Snapshot>) -> str needs { std.sys.Clock } {
-    let snap = lock.with { mut s => s.clone() }
+    encode(lock.with { mut s => s.clone() },.None)
+}
+
+// Only the MCP reader sleeps. Capture the winning snapshot under the same
+// lock as the predicate, then serialize it outside the critical section.
+pub fn wait_prompt(lock: std.sync.Mutex<Snapshot>, after: u64, timeout: i64) -> str needs { std.sys.Clock } {
+    let clock = std.time.Timer.start()
+    while true {
+        let remaining = timeout-clock.elapsed_ms().to_i64()
+        let snapshot: Option<Snapshot> = lock.with { mut s =>
+            if !s.active || s.transcript_count > after || remaining <= 0i64 { .Some(s.clone()) } else { .None }
+        }
+        if snapshot is .Some(s) { return encode(s,.Some(s.active && s.transcript_count <= after)) }
+        std.time.sleep(std.time.millis(if remaining < 20i64 { remaining } else { 20i64 }))
+    }
+    ""
+}
+
+priv fn encode(snap: Snapshot, timeout: Option<bool>) -> str needs { std.sys.Clock } {
     let ms = if snap.active { (std.sys.Clock.now()-snap.start)/1000000u64 } else { snap.elapsed }
     let code = match snap.code { .Some(s) => std.json.encode(s), .None => "null" }
     let out = "{\"ok\":true,\"active\":${snap.active},\"elapsedMs\":${ms},\"audioSource\":${std.json.encode(snap.source)},"
     out.push("\"transport\":${std.json.encode(snap.transport)},")
     out.push("\"state\":${std.json.encode(snap.state)},\"status\":${std.json.encode(snap.status)},\"overflowDrops\":${snap.drops},")
     out.push("\"bargeIns\":${snap.barge_ins},\"actions\":${std.json.encode(snap.actions)},")
+    if timeout is .Some(expired) { out.push("\"timedOut\":${expired},") }
+    out.push("\"transcriptCount\":${snap.transcript_count},\"lastPromptMs\":${snap.last_prompt_ms},")
     out.push("\"confirmationCode\":${code},\"transcript\":${std.json.encode(snap.tail)}}")
     out
 }

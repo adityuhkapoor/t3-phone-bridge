@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>org.t3-phone.virtual-bridge</string>
+    <key>CFBundleExecutable</key><string>T3PhoneBridge</string>
+    <key>CFBundleName</key><string>T3 Phone Agent Bridge</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFPlugInDynamicRegistration</key><false/>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>CA857D2B-3B50-4D27-A4BB-4603EAA4F13C</key><string>T3PhoneBridgeFactory</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array><string>CA857D2B-3B50-4D27-A4BB-4603EAA4F13C</string></array>
+    </dict>
+</dict>
+</plist>

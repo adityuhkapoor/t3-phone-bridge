@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 umask 077
 bin=.build/t3-phone-agent
 test -x "$bin"
+.build/hal/test_hal
 dir=$(mktemp -d .build/smoke.XXXXXXXX)
 mock=''
 cleanup() {
@@ -48,12 +49,13 @@ reject_bundle "$dir/malformed"
 {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"call_hangup"}}
 RPC
 [[ $(wc -l <"$dir/rpc") -eq 11 ]]
-[[ $(grep -o '"name":"call_[a-z_]*"' "$dir/rpc" | wc -l) -eq 9 ]]
+[[ $(grep -o '"name":"call_[a-z_]*"' "$dir/rpc" | wc -l) -eq 10 ]]
 grep -q human_handoff "$dir/rpc"
 grep -q invalid_arguments "$dir/rpc"
 grep -q missing_secret "$dir/rpc"
 grep -q audioSource "$dir/rpc"
 grep -q speechAuth "$dir/rpc"
+grep -Eq 'virtualBridgeAvailable\\":(true|false)' "$dir/rpc"
 grep -q playbooks "$dir/rpc"
 [[ $(grep -c gateway_failed "$dir/rpc") -eq 3 ]]
 ! grep -qE '1010|PRIVATE_MARKER' "$dir/rpc" || exit 1

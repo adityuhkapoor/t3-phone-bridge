@@ -63,6 +63,7 @@ priv fn try_dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_age
     }
     if !text.is_empty() {
         if continuity {
+            if t3_phone_agent.macos.AudioSys.continuity_speech_ready() == 0i32 { return "virtual_mic_required" }
             let check = t3_phone_agent.continuity.control_snapshot(false).call_status()
             if !check.is_empty() { return check }
         }
@@ -109,7 +110,7 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
     }
     if !t3_phone_agent.ivr.valid_dial(pb.dial_number) { m.status = "missing_dial"; return m }
     let tap_only = continuity && (std.sys.Env.var("T3_PHONE_AUDIO_MODE") ?? "") != "mic"
-    if !t3_phone_agent.macos.stt_start(tap_only) { m.status = "stt_unavailable"; return m }
+    if !t3_phone_agent.macos.stt_start(continuity,tap_only) { m.status = "stt_unavailable"; return m }
     defer t3_phone_agent.macos.AudioSys.continuity_clear()
     defer t3_phone_agent.macos.stt_stop()
     let source = t3_phone_agent.macos.audio_source()
@@ -146,12 +147,17 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
             break
         }
         if now >= seconds*1000i64 { m.status = "timeout"; break }
+        if speaking && now - speak_start > 15000i64 { m.status = "tts_timeout"; break }
         let poll = now >= check_at
         if poll {
             t3_phone_agent.status.update(lock,m,source,t3_phone_agent.macos.AudioSys.overflow_drops(),false)
             check_at = now + 1000i64
         }
         if continuity && (poll || (speaking && now >= guard_at)) {
+            if (lock.with { mut s => s.speech_ready }) && t3_phone_agent.macos.AudioSys.continuity_speech_ready() == 0i32 {
+                m.status = "virtual_mic_failed"
+                break
+            }
             let state = t3_phone_agent.continuity.snapshot("").call_status()
             let check = continuity_check(mut misses,state)
             if !check.is_empty() { m.status = check; break }
@@ -201,20 +207,26 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
             last_frame = now
             let _ = vad.feed(pcm,8000u64)
             if misses > 0u64 { continue }
+            if speaking {
+                if vad.barge_in() {
+                    let start = std.sys.Clock.now()
+                    t3_phone_agent.macos.AudioSys.tts_stop()
+                    t3_phone_agent.status.barge_in(lock,std.sys.Clock.now()-start)
+                    speaking = false
+                } else {
+                    let busy = t3_phone_agent.macos.AudioSys.tts_busy()
+                    if busy < 0i32 { m.status = "tts_failed"; break }
+                    if busy > 0i32 { continue }
+                    speaking = false
+                }
+            }
             let tone = t3_phone_agent.dtmf_dsp.progress(pcm,8000u64)
             beeps = if tone == "voicemail_beep" { beeps + 1i64 } else { 0i64 }
-            if speaking {
-                if now - speak_start > 15000i64 { m.status = "tts_timeout"; break }
-                if t3_phone_agent.macos.AudioSys.tts_busy() == 0i32 { speaking = false }
-                else if vad.barge_in() {
-                    t3_phone_agent.macos.AudioSys.tts_stop()
-                    t3_phone_agent.status.barge_in(lock,0u64)
-                    speaking = false
-                } else { continue }
-            }
             let text = t3_phone_agent.macos.transcript()
             let silence = if vad.end_of_turn(0i64) { vad.silence_ms } else { -1i64 }
+            let previous_count = m.transcript_count
             let idx = m.decide(pb,v,text,now,silence,beeps >= 3i64)
+            if m.transcript_count != previous_count { t3_phone_agent.status.update(lock,m,source,t3_phone_agent.macos.AudioSys.overflow_drops(),false) }
             t3_phone_agent.hook.choose(mut m,pb,v,idx,text,hook)
         }
         if selected is .Some(action) {
