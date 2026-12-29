@@ -1224,3 +1224,124 @@ test "v63_mcp_tools_describe_stuck_signal_and_keep_five_tools" {
     assert(parsed.is_array() && parsed.len() == 5u64)
     assert(t3_phone_mcp.mcp.SERVER_VERSION == "5.0.0")
 }
+
+priv fn serve_v63_unobserved_reset(listen_fd: i32)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let ui_a = "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Continue\",\"c\":[195,700]}],\"jpeg_b64\":\"/9j/a\"}"
+    let ui_vis = "{\"ok\":true,\"pts\":[390,844],\"elements\":[],\"jpeg_b64\":\"/9j/v\"}"
+    let ok_only = "{\"ok\":true}"
+    let served: u64 = 0u64
+    while served < 19u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let _ = read_full_http_req(cfd)
+        if served == 2u64 || served == 5u64 {
+            send_json_resp(cfd, "200 OK", ui_vis)
+        } else if served == 8u64 || served == 11u64 || served == 14u64 || served == 17u64 {
+            send_json_resp(cfd, "200 OK", ok_only)
+        } else {
+            send_json_resp(cfd, "200 OK", ui_a)
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v63_stuck_detector_resets_across_unobserved_vision_and_none_calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+
+        scope {
+            let srv = fork {
+                serve_v63_unobserved_reset(raw_lf)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            let tap_args = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":195,\"y\":700}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let tap_vis = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":195,\"y\":700,\"observe\":\"vision\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let tap_none = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":195,\"y\":700,\"observe\":\"none\",\"settleMs\":0}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let batch_none = try { std.json.Value.parse("{\"observe\":\"none\",\"settleMs\":0,\"steps\":[{\"op\":\"tap\",\"x\":195,\"y\":700}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+
+            // 1. act(tap, observe="vision") resets hash/streak
+            let _ = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 1u64)
+
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_vis)
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            let r1 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r1.text_json.contains("\"stuck\""))
+
+            // 2. observe("vision") resets hash/streak
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+
+            let _ = t3_phone_mcp.bridge.observe(mut client, "vision", 480i64, 0.55, "")
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            let r2 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r2.text_json.contains("\"stuck\""))
+
+            // 3. act(tap, observe="none") fused path resets hash/streak
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_none)
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            let r3 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r3.text_json.contains("\"stuck\""))
+
+            // 4. act(tap, observe="none") sequential fallback path resets hash/streak
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+
+            client.has_batch_endpoint = false
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_none)
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            client.has_batch_endpoint = true
+            let r4 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r4.text_json.contains("\"stuck\""))
+
+            // 5. batch([tap], observe="none") fused path resets hash/streak
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+
+            let _ = t3_phone_mcp.bridge.batch(mut client, batch_none)
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            let r5 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r5.text_json.contains("\"stuck\""))
+
+            // 6. batch([tap], observe="none") sequential fallback path resets hash/streak
+            let _ = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.unchanged_streak == 1u64)
+
+            client.has_batch_endpoint = false
+            let _ = t3_phone_mcp.bridge.batch(mut client, batch_none)
+            assert(!client.has_last_ui_hash && client.unchanged_streak == 0u64)
+
+            client.has_batch_endpoint = true
+            let r6 = t3_phone_mcp.bridge.act(mut client, tap_args)
+            assert(client.has_last_ui_hash && client.unchanged_streak == 0u64)
+            assert(!r6.text_json.contains("\"stuck\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

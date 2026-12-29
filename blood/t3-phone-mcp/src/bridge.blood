@@ -52,6 +52,8 @@ pub fn is_ui_mutating_op(op: str) -> bool {
 
 pub fn record_ui_state(mut b: BridgeClient, ui_compact: str, is_mutation: bool) -> u64 {
     if ui_compact.is_empty() {
+        b.unchanged_streak = 0u64
+        b.has_last_ui_hash = false
         return 0u64
     }
     let h = fnv1a_64(ui_compact)
@@ -1579,6 +1581,10 @@ priv fn exec_fused_batch(
                     let want_elems = obs_mode != "vision" && obs_mode != "jpeg" && obs_mode != "jpg"
                     let got_elems = if want_elems { parse_elements_cache(mut b, val) } else { false }
                     if obs_mode == "none" {
+                        if is_mutation {
+                            b.unchanged_streak = 0u64
+                            b.has_last_ui_hash = false
+                        }
                         let ms = t0.elapsed_ms()
                         return .Done {
                             obs: Observation {
@@ -1597,6 +1603,10 @@ priv fn exec_fused_batch(
                 .None => {
                     let ms = t0.elapsed_ms()
                     if obs_mode == "none" {
+                        if is_mutation {
+                            b.unchanged_streak = 0u64
+                            b.has_last_ui_hash = false
+                        }
                         return .Done {
                             obs: Observation {
                                 text_json: "{${ok_prefix_kv},\"ms\":${ms}}",
@@ -1698,6 +1708,10 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     }
 
     if obs_mode == "none" {
+        if is_mutation {
+            b.unchanged_streak = 0u64
+            b.has_last_ui_hash = false
+        }
         let ms = t0.elapsed_ms()
         return Observation {
             text_json: "{${extra_prefix},\"ms\":${ms}}",
@@ -1829,6 +1843,10 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     let fallback_prefix = try { extra_buf.to_str()? } catch { std.Malformed { .. } => "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false" }
 
     if obs_mode == "none" {
+        if batch_is_mutation {
+            b.unchanged_streak = 0u64
+            b.has_last_ui_hash = false
+        }
         let ms = t0.elapsed_ms()
         return Observation {
             text_json: "{${fallback_prefix},\"ms\":${ms}}",
