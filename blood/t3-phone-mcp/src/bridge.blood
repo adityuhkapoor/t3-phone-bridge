@@ -29,6 +29,719 @@ pub struct BridgeClient {
     last_ui_hash: u64,
     has_last_ui_hash: bool,
     unchanged_streak: u64,
+    allow_hybrid_mirror: bool,
+}
+
+// ============================================================================
+// v9 Hybrid Dark-Phone Continuity Auto-Routing (t3-phone AX eyes + bgcua hands)
+// ============================================================================
+
+pub struct MirrorWindow {
+    pub wid: i64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub enum MirrorTreeState {
+    Connected
+    ConnectReady { button_id: str }
+    AuthRequired
+    PhoneInUse
+    Connecting
+    Disconnected
+}
+
+pub fn parse_mirror_window_json(windows_json: str) -> Option<MirrorWindow> {
+    let parsed = try {
+        std.json.Value.parse(windows_json)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if !parsed.is_array() {
+        return .None
+    }
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(win) {
+            let bundle_id = jstr(win, "bundleId") ?? ""
+            let title = jstr(win, "title") ?? ""
+            let w = jf64(win, "w") ?? 0.0
+            let h = jf64(win, "h") ?? 0.0
+            let wid = ji64(win, "wid") ?? 0i64
+            if bundle_id == "com.apple.ScreenContinuity"
+                && title == "iPhone Mirroring"
+                && wid > 0i64
+                && w > 0.0
+                && h > 0.0
+            {
+                return .Some(MirrorWindow { wid: wid, w: w, h: h })
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn parse_mirror_tree_state(tree_json: str) -> MirrorTreeState {
+    let parsed = try {
+        std.json.Value.parse(tree_json)?
+    } catch {
+        std.json.Bad { .. } => { return .Disconnected }
+    }
+    let .Some(nodes) = parsed.get_view("nodes") else {
+        return .Disconnected
+    }
+    if !nodes.is_array() {
+        return .Disconnected
+    }
+    let n = nodes.len()
+    if n == 0u64 {
+        return .Disconnected
+    }
+    if n == 1u64 {
+        if nodes.at_view(0u64) is .Some(only) {
+            let role = jstr(only, "role") ?? ""
+            if role == "AXWindow" {
+                return .Connected
+            }
+        }
+    }
+
+    let connect_btn_id: Option<str> = .None
+    let saw_phone_in_use = false
+    let saw_connecting = false
+
+    let i: u64 = 0u64
+    while i < n {
+        if nodes.at_view(i) is .Some(node) {
+            let role = jstr(node, "role") ?? ""
+            let subrole = jstr(node, "subrole") ?? ""
+            let desc = jstr(node, "desc") ?? ""
+            let val = jstr(node, "value") ?? ""
+            if val.contains("iPhone Mirroring Is Locked")
+                || role == "AXSecureTextField"
+                || subrole == "AXSecureTextField"
+            {
+                return .AuthRequired
+            }
+            if connect_btn_id.is_none() && desc == "Connect" && role == "AXButton" {
+                if jstr(node, "id") is .Some(id) {
+                    if !id.is_empty() {
+                        connect_btn_id = .Some(id)
+                    }
+                }
+            }
+            if val.contains("iPhone in Use") {
+                saw_phone_in_use = true
+            }
+            if val.contains("Connecting") {
+                saw_connecting = true
+            }
+        }
+        i = i + 1u64
+    }
+
+    if connect_btn_id is .Some(bid) {
+        return .ConnectReady { button_id: bid }
+    }
+    if saw_phone_in_use {
+        return .PhoneInUse
+    }
+    if saw_connecting {
+        return .Connecting
+    }
+    .Disconnected
+}
+
+priv fn round_tenths(x: f64) -> f64 {
+    let scaled = x * 10.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_f64()
+    } else {
+        (scaled - 0.5).to_i64().to_f64()
+    }
+    rounded / 10.0
+}
+
+priv fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5).to_i64()
+    } else {
+        (x - 0.5).to_i64()
+    }
+}
+
+priv fn fmt_tenths(x: f64) -> str {
+    let scaled = round_i64(x * 10.0)
+    let neg = scaled < 0i64
+    let abs_v = if neg { -scaled } else { scaled }
+    let whole = abs_v / 10i64
+    let frac = abs_v % 10i64
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0i64 {
+        "${prefix}${whole}"
+    } else {
+        "${prefix}${whole}.${frac}"
+    }
+}
+
+pub fn map_ios_pt_to_mirror(
+    x: f64,
+    y: f64,
+    pts_w: f64,
+    pts_h: f64,
+    win_w: f64,
+    win_h: f64,
+) -> (f64, f64) {
+    let pw = if pts_w <= 0.0 { 402.0 } else { pts_w }
+    let ph = if pts_h <= 0.0 { 874.0 } else { pts_h }
+    let cx = if x < 0.0 { 0.0 } else if x > pw { pw } else { x }
+    let cy = if y < 0.0 { 0.0 } else if y > ph { ph } else { y }
+    (round_tenths((cx / pw) * win_w), round_tenths((cy / ph) * win_h))
+}
+
+pub fn is_hybrid_mirror_op(op: str) -> bool {
+    match op {
+        "tap" | "tap_ref" | "tap_label" | "double_tap" | "swipe" | "keys" | "tap_and_type" | "button" | "wait" => true,
+        _ => false,
+    }
+}
+
+pub fn is_hybrid_mirror_step(step: std.json.Value) -> bool {
+    let .Some(op) = jstr(step, "op") else { return false }
+    if !is_hybrid_mirror_op(op) {
+        return false
+    }
+    if op == "button" {
+        let btn = t3_phone_mcp.http.ascii_lower(jstr(step, "button") ?? jstr(step, "name") ?? "home")
+        return btn == "home" || btn == "switcher" || btn == "spotlight"
+    }
+    true
+}
+
+priv fn step_needs_elements(step: std.json.Value) -> bool {
+    let .Some(op) = jstr(step, "op") else { return false }
+    if op == "tap_ref" || op == "tap_label" {
+        return true
+    }
+    if op == "tap_and_type" {
+        if jstr(step, "ref") is .Some(r) {
+            if !r.is_empty() { return true }
+        }
+        if jstr(step, "label") is .Some(lbl) {
+            if !lbl.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn lookup_ref_pure(elements: Vec<CachedElement>, ref_id: str) -> Option<(f64, f64)> {
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        if el.ref_id == ref_id {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn lookup_label_pure(elements: Vec<CachedElement>, needle: str) -> Option<(f64, f64)> {
+    let low = t3_phone_mcp.http.ascii_lower(needle)
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        if t3_phone_mcp.http.ascii_lower(el.label) == low || t3_phone_mcp.http.ascii_lower(el.name) == low {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < elements.len() {
+        let el = elements[j]
+        if t3_phone_mcp.http.ascii_lower(el.label).contains(low) || t3_phone_mcp.http.ascii_lower(el.name).contains(low) {
+            return .Some((el.cx, el.cy))
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+priv fn resolve_hybrid_step_xy(
+    step: std.json.Value,
+    elements: Vec<CachedElement>,
+    allow_xy_fallback: bool,
+) -> Result<(f64, f64), str> {
+    let op = jstr(step, "op") ?? ""
+    if op == "tap_ref" {
+        let .Some(r) = jstr(step, "ref") else {
+            return Result<(f64, f64), str>.Err("missing ref")
+        }
+        if r.is_empty() {
+            return Result<(f64, f64), str>.Err("missing ref")
+        }
+        return match lookup_ref_pure(elements, r) {
+            .Some(pt) => Result<(f64, f64), str>.Ok(pt),
+            .None => Result<(f64, f64), str>.Err("element not found for tap_ref: ${r}"),
+        }
+    }
+    if op == "tap_label" {
+        let .Some(lbl) = jstr(step, "label") else {
+            return Result<(f64, f64), str>.Err("missing label")
+        }
+        if lbl.is_empty() {
+            return Result<(f64, f64), str>.Err("missing label")
+        }
+        return match lookup_label_pure(elements, lbl) {
+            .Some(pt) => Result<(f64, f64), str>.Ok(pt),
+            .None => Result<(f64, f64), str>.Err("element not found for tap_label: ${lbl}"),
+        }
+    }
+    if allow_xy_fallback {
+        if jstr(step, "ref") is .Some(r) {
+            if !r.is_empty() {
+                return match lookup_ref_pure(elements, r) {
+                    .Some(pt) => Result<(f64, f64), str>.Ok(pt),
+                    .None => Result<(f64, f64), str>.Err("element not found for tap_and_type ref: ${r}"),
+                }
+            }
+        }
+        if jstr(step, "label") is .Some(lbl) {
+            if !lbl.is_empty() {
+                return match lookup_label_pure(elements, lbl) {
+                    .Some(pt) => Result<(f64, f64), str>.Ok(pt),
+                    .None => Result<(f64, f64), str>.Err("element not found for tap_and_type label: ${lbl}"),
+                }
+            }
+        }
+    }
+    let .Some(x) = jf64(step, "x") else {
+        return Result<(f64, f64), str>.Err(if allow_xy_fallback { "missing x/y, ref, or label" } else { "missing x" })
+    }
+    let .Some(y) = jf64(step, "y") else {
+        return Result<(f64, f64), str>.Err("missing y")
+    }
+    Result<(f64, f64), str>.Ok((x, y))
+}
+
+pub fn build_hybrid_bgcua_step(
+    step: std.json.Value,
+    elements: Vec<CachedElement>,
+    pts_w: f64,
+    pts_h: f64,
+    win: MirrorWindow,
+) -> Result<Vec<str>, str> {
+    let .Some(op) = jstr(step, "op") else {
+        return Result<Vec<str>, str>.Err("missing op")
+    }
+    let out: Vec<str> = []
+
+    if op == "tap" || op == "tap_ref" || op == "tap_label" {
+        let (x, y) = match resolve_hybrid_step_xy(step, elements, false) {
+            .Ok(pt) => pt,
+            .Err(e) => { return Result<Vec<str>, str>.Err(e) }
+        }
+        let (rx, ry) = map_ios_pt_to_mirror(x, y, pts_w, pts_h, win.w, win.h)
+        out.push("{\"op\":\"click_at\",\"x\":${fmt_tenths(rx)},\"y\":${fmt_tenths(ry)}}")
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "double_tap" {
+        let (x, y) = match resolve_hybrid_step_xy(step, elements, false) {
+            .Ok(pt) => pt,
+            .Err(e) => { return Result<Vec<str>, str>.Err(e) }
+        }
+        let (rx, ry) = map_ios_pt_to_mirror(x, y, pts_w, pts_h, win.w, win.h)
+        out.push("{\"op\":\"click_at\",\"x\":${fmt_tenths(rx)},\"y\":${fmt_tenths(ry)},\"doubleClick\":true}")
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "swipe" {
+        let .Some(fx) = jf64(step, "fromX") else {
+            return Result<Vec<str>, str>.Err("missing fromX")
+        }
+        let .Some(fy) = jf64(step, "fromY") else {
+            return Result<Vec<str>, str>.Err("missing fromY")
+        }
+        let .Some(tx) = jf64(step, "toX") else {
+            return Result<Vec<str>, str>.Err("missing toX")
+        }
+        let .Some(ty) = jf64(step, "toY") else {
+            return Result<Vec<str>, str>.Err("missing toY")
+        }
+        let pw = if pts_w <= 0.0 { 402.0 } else { pts_w }
+        let ph = if pts_h <= 0.0 { 874.0 } else { pts_h }
+        let (mfx, mfy) = map_ios_pt_to_mirror(fx, fy, pw, ph, win.w, win.h)
+        let (mtx, mty) = map_ios_pt_to_mirror(tx, ty, pw, ph, win.w, win.h)
+        let mx = round_tenths((mfx + mtx) * 0.5)
+        let my = round_tenths((mfy + mty) * 0.5)
+        let scale_x = win.w / pw
+        let scale_y = win.h / ph
+        let dx = clamp_i64(round_i64((tx - fx) * scale_x), -1200i64, 1200i64)
+        let dy = clamp_i64(round_i64((ty - fy) * scale_y), -1200i64, 1200i64)
+        out.push("{\"op\":\"scroll\",\"x\":${fmt_tenths(mx)},\"y\":${fmt_tenths(my)},\"deltaX\":${dx},\"deltaY\":${dy}}")
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "keys" {
+        let .Some(text) = jstr(step, "text") else {
+            return Result<Vec<str>, str>.Err("missing text")
+        }
+        let submit = jbool(step, "submit") ?? false
+        if text.is_empty() {
+            if !submit {
+                return Result<Vec<str>, str>.Err("keys requires non-empty text or submit=true")
+            }
+            out.push("{\"op\":\"key\",\"key\":\"return\"}")
+            return Result<Vec<str>, str>.Ok(out)
+        }
+        out.push("{\"op\":\"type\",\"text\":${std.json.encode(text)}}")
+        if submit {
+            out.push("{\"op\":\"key\",\"key\":\"return\"}")
+        }
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "tap_and_type" {
+        let .Some(text) = jstr(step, "text") else {
+            return Result<Vec<str>, str>.Err("missing text")
+        }
+        let (x, y) = match resolve_hybrid_step_xy(step, elements, true) {
+            .Ok(pt) => pt,
+            .Err(e) => { return Result<Vec<str>, str>.Err(e) }
+        }
+        let (rx, ry) = map_ios_pt_to_mirror(x, y, pts_w, pts_h, win.w, win.h)
+        let delay_ms = clamp_i64(ji64(step, "delayMs") ?? 80i64, 0i64, 2000i64)
+        out.push("{\"op\":\"click_at\",\"x\":${fmt_tenths(rx)},\"y\":${fmt_tenths(ry)}}")
+        if !text.is_empty() {
+            out.push("{\"op\":\"sleep\",\"ms\":${delay_ms}}")
+            out.push("{\"op\":\"type\",\"text\":${std.json.encode(text)}}")
+        }
+        if jbool(step, "submit") ?? false {
+            out.push("{\"op\":\"key\",\"key\":\"return\"}")
+        }
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "button" {
+        let btn = t3_phone_mcp.http.ascii_lower(jstr(step, "button") ?? jstr(step, "name") ?? "home")
+        let key_opt: Option<str> = match btn {
+            "home" => .Some("1"),
+            "switcher" => .Some("2"),
+            "spotlight" => .Some("3"),
+            _ => .None,
+        }
+        let .Some(k) = key_opt else {
+            return Result<Vec<str>, str>.Err("button not supported in hybrid mirror mode: ${btn}")
+        }
+        out.push("{\"op\":\"key\",\"key\":\"${k}\",\"modifiers\":[\"cmd\"]}")
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    if op == "wait" {
+        let ms = clamp_i64(ji64(step, "ms") ?? 250i64, 0i64, 30000i64)
+        out.push("{\"op\":\"sleep\",\"ms\":${ms}}")
+        return Result<Vec<str>, str>.Ok(out)
+    }
+
+    Result<Vec<str>, str>.Err("op not supported in hybrid mirror mode: ${op}")
+}
+
+pub fn parse_bgcua_batch_error(stdout_str: str) -> Option<str> {
+    let trimmed = stdout_str.trim()
+    if trimmed.is_empty() {
+        return .Some("bgcua batch returned empty output")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => { return .Some("bgcua batch returned invalid JSON") }
+    }
+    if parsed.is_array() {
+        let n = parsed.len()
+        let i: u64 = 0u64
+        while i < n {
+            if parsed.at_view(i) is .Some(item) {
+                if jbool(item, "ok") is .Some(false) {
+                    return .Some(jstr(item, "message") ?? jstr(item, "error") ?? "bgcua step ${i} failed")
+                }
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    if parsed.is_object() {
+        if jbool(parsed, "ok") is .Some(false) {
+            return .Some(jstr(parsed, "message") ?? jstr(parsed, "error") ?? "bgcua batch failed")
+        }
+        return .None
+    }
+    .Some("bgcua batch returned unexpected JSON")
+}
+
+priv fn is_hybrid_mirror_enabled() -> bool needs { std.sys.Env } {
+    match read_nonempty_env("T3_PHONE_HYBRID_MIRROR") {
+        .Some(v) => {
+            let low = t3_phone_mcp.http.ascii_lower(v)
+            low != "0" && low != "false"
+        }
+        .None => true,
+    }
+}
+
+priv fn resolve_hybrid_bgcua_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !is_hybrid_mirror_enabled() {
+        return .None
+    }
+    let is_macos = try {
+        std.sys.Fs.exists("/usr/libexec/ApplicationFirewall/socketfilterfw")?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_macos {
+        return .None
+    }
+    if read_nonempty_env("HOME") is .Some(home) {
+        let cand = "${home}/.local/bin/bgcua"
+        let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return .Some(cand)
+        }
+    }
+    if read_nonempty_env("PATH") is .Some(path_env) {
+        let parts = path_env.split(":")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let dir = parts[i].trim()
+            if !dir.is_empty() {
+                let cand = "${dir}/bgcua"
+                let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    return .Some(cand)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn run_bgcua_cmd(
+    bgcua_bin: str,
+    subcmd: str,
+    arg_json_opt: Option<str>,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bgcua_bin)
+    std.sys.arg(mut cmd, subcmd)
+    if arg_json_opt is .Some(arg_json) {
+        std.sys.arg(mut cmd, arg_json)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } if code == 0u8 => .Some(o.stdout.trim().clone()),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn probe_mirror_window_and_state(bgcua_bin: str) -> Option<(MirrorWindow, MirrorTreeState)>
+    needs { std.sys.Process }
+{
+    let .Some(win_json) = run_bgcua_cmd(bgcua_bin, "windows", .None, 1500u64) else {
+        return .None
+    }
+    let .Some(win) = parse_mirror_window_json(win_json) else {
+        return .None
+    }
+    let tree_arg = "{\"wid\":${win.wid}}"
+    let .Some(tree_json) = run_bgcua_cmd(bgcua_bin, "tree", .Some(tree_arg), 1500u64) else {
+        return .None
+    }
+    let state = parse_mirror_tree_state(tree_json)
+    .Some((win, state))
+}
+
+priv fn probe_connected_mirror_window(bgcua_bin: str) -> Option<MirrorWindow>
+    needs { std.sys.Process }
+{
+    match probe_mirror_window_and_state(bgcua_bin) {
+        .Some((win, st)) => match st {
+            .Connected => .Some(win),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_ctl_shield_lock(status_json: str) -> Option<(str, str)> {
+    let parsed = try {
+        std.json.Value.parse(status_json)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let bridge_ok = jbool(parsed, "bridgeConnected") ?? false
+    if !bridge_ok {
+        return .None
+    }
+    if jbool(parsed, "paused") ?? false {
+        return .Some(("paused_by_user", "The user paused the session. Wait until they resume."))
+    }
+    if jbool(parsed, "locked") ?? false {
+        return .Some(("locked", "Phone is paused or locked."))
+    }
+    .None
+}
+
+priv fn precheck_hybrid_privacy_shield(mut b: BridgeClient, t0: std.time.Timer) -> Option<Observation>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if ctl_req(mut b, "GET", "/status", "", 1500u64) is .Some(sr) {
+        if sr.status == 423u16 {
+            return .Some(Observation {
+                text_json: format_locked_json(sr, t0.elapsed_ms()),
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            })
+        }
+        if sr.status == 200u16 {
+            let body_str = try { sr.body.to_str()? } catch { std.Malformed { .. } => "" }
+            if parse_ctl_shield_lock(body_str) is .Some((err_code, err_msg)) {
+                let ms = t0.elapsed_ms()
+                return .Some(Observation {
+                    text_json: "{\"ok\":false,\"httpStatus\":423,\"error\":${std.json.encode(err_code)},\"message\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn exec_hybrid_mirror_steps(
+    mut b: BridgeClient,
+    mw: MirrorWindow,
+    bgcua_bin: str,
+    steps: Vec<std.json.Value>,
+    args: std.json.Value,
+    obs_mode: str,
+    max_dim: i64,
+    quality: f64,
+    is_mutation: bool,
+    extra_base_kv: str,
+    t0: std.time.Timer,
+) -> (Observation, u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let needs_elems = false
+    let si: u64 = 0u64
+    while si < steps.len() {
+        if step_needs_elements(steps[si]) {
+            needs_elems = true
+            break
+        }
+        si = si + 1u64
+    }
+    if needs_elems && (b.elements.is_empty() || b.pts_w <= 0i64 || b.pts_h <= 0i64) {
+        let refresh = observe_with_min_ts_inner(mut b, "elements", max_dim, quality, "", 0i64, false)
+        if is_locked_observation(refresh) {
+            return (refresh, 0u64)
+        }
+    }
+
+    let bg_steps: Vec<str> = []
+    let i: u64 = 0u64
+    while i < steps.len() {
+        match build_hybrid_bgcua_step(steps[i], b.elements, b.pts_w.to_f64(), b.pts_h.to_f64(), mw) {
+            .Ok(emitted) => {
+                let j: u64 = 0u64
+                while j < emitted.len() {
+                    bg_steps.push(emitted[j].clone())
+                    j = j + 1u64
+                }
+            }
+            .Err(err_msg) => {
+                let ms = t0.elapsed_ms()
+                return (Observation {
+                    text_json: "{\"ok\":false,\"route\":\"hybrid_mirror\",\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                }, 0u64)
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Fast privacy-shield pre-check before touching bgcua Continuity hands.
+    if precheck_hybrid_privacy_shield(mut b, t0) is .Some(locked_obs) {
+        return (locked_obs, 0u64)
+    }
+
+    let batch_buf = std.bytes.Bytes.with_capacity(bg_steps.len() * 64u64 + 48u64)
+    batch_buf.push_str("{\"wid\":${mw.wid},\"steps\":[")
+    let k: u64 = 0u64
+    while k < bg_steps.len() {
+        if k > 0u64 {
+            batch_buf.push_byte(44u8)
+        }
+        batch_buf.push_str(bg_steps[k])
+        k = k + 1u64
+    }
+    batch_buf.push_str("]}")
+    let payload = try { batch_buf.to_str()? } catch { std.Malformed { .. } => "{\"wid\":${mw.wid},\"steps\":[]}" }
+
+    let .Some(out_str) = run_bgcua_cmd(bgcua_bin, "batch", .Some(payload), 15000u64) else {
+        let ms = t0.elapsed_ms()
+        return (Observation {
+            text_json: "{\"ok\":false,\"route\":\"hybrid_mirror\",\"error\":\"bgcua batch failed or timed out\",\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }, 0u64)
+    }
+    if parse_bgcua_batch_error(out_str) is .Some(err_msg) {
+        let ms = t0.elapsed_ms()
+        return (Observation {
+            text_json: "{\"ok\":false,\"route\":\"hybrid_mirror\",\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }, 0u64)
+    }
+
+    // Once bgcua batch executes, mark executed >= 1 so callers never re-execute on post-action 423.
+    let executed_count: u64 = if steps.is_empty() { 1u64 } else { steps.len() }
+
+    let settle_ms = clamp_i64(ji64(args, "settleMs") ?? 180i64, 0i64, 5000i64)
+    if settle_ms > 0i64 {
+        std.time.sleep(std.time.millis(settle_ms))
+    }
+
+    let prefix_kv = if extra_base_kv.is_empty() {
+        "\"ok\":true,\"route\":\"hybrid_mirror\""
+    } else {
+        "${extra_base_kv},\"route\":\"hybrid_mirror\""
+    }
+    if obs_mode == "none" {
+        if is_mutation {
+            b.unchanged_streak = 0u64
+            b.has_last_ui_hash = false
+        }
+        let ms = t0.elapsed_ms()
+        return (Observation {
+            text_json: "{${prefix_kv},\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }, executed_count)
+    }
+
+    let post_obs = observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, prefix_kv, 0i64, is_mutation)
+    (post_obs, executed_count)
 }
 
 pub fn fnv1a_64(s: str) -> u64 {
@@ -246,6 +959,7 @@ pub fn BridgeClient.new() -> BridgeClient needs { std.sys.Env, std.sys.Net } {
         last_ui_hash: 0u64,
         has_last_ui_hash: false,
         unchanged_streak: 0u64,
+        allow_hybrid_mirror: true,
     }
 }
 
@@ -266,6 +980,7 @@ pub fn BridgeClient.new_with_endpoints(
         last_ui_hash: 0u64,
         has_last_ui_hash: false,
         unchanged_streak: 0u64,
+        allow_hybrid_mirror: false,
     }
 }
 
@@ -1132,7 +1847,7 @@ priv fn wait_until_unlocked(
     wait_ms: i64,
     reason_hint: str,
 ) -> (bool, u64)
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let clamped = clamp_i64(wait_ms, 0i64, 120000i64)
     if clamped <= 0i64 {
@@ -1141,6 +1856,22 @@ priv fn wait_until_unlocked(
     let t0 = std.time.Timer.start()
     let agent_payload = "{\"state\":\"needs_user\",\"summary\":${std.json.encode(reason_hint)}}"
     let _ = ctl_req(mut b, "POST", "/agent-state", agent_payload, 1500u64)
+
+    // Best-effort one-shot auto-connect when iPhone Mirroring shows a Connect button.
+    // STRICT: NEVER touch Mac login/Touch ID (AuthRequired) or interrupt PhoneInUse.
+    if b.allow_hybrid_mirror && clamped >= 1500i64 {
+        if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+            if probe_mirror_window_and_state(bgcua_bin) is .Some((mw, st)) {
+                match st {
+                    .ConnectReady { .. } => {
+                        let conn_payload = "{\"wid\":${mw.wid},\"steps\":[{\"op\":\"tree\"},{\"op\":\"press\",\"role\":\"AXButton\",\"text\":\"Connect\"}]}"
+                        let _ = run_bgcua_cmd(bgcua_bin, "batch", .Some(conn_payload), 5000u64)
+                    }
+                    .AuthRequired | .PhoneInUse | .Connected | .Connecting | .Disconnected => ()
+                }
+            }
+        }
+    }
 
     let budget_ms = clamped.to_u64()
     while true {
@@ -2012,7 +2743,7 @@ priv fn exec_fused_batch(
     }
 }
 
-priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
+priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
@@ -2027,6 +2758,19 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     let is_mutation = is_ui_mutating_op(op)
     let base_ok_kv = if is_lock_op { "\"ok\":true,\"locked\":true" } else { "\"ok\":true" }
 
+    // 0. Hybrid Dark-Phone Continuity Auto-Routing (t3-phone AX eyes + bgcua Continuity hands)
+    if b.allow_hybrid_mirror && is_hybrid_mirror_step(args) {
+        if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+            if probe_connected_mirror_window(bgcua_bin) is .Some(mw) {
+                let args_owned = try { std.json.Value.parse(args.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                let single_steps: Vec<std.json.Value> = [args_owned]
+                return exec_hybrid_mirror_steps(
+                    mut b, mw, bgcua_bin, single_steps, args, obs_mode, max_dim, quality, is_mutation, base_ok_kv, t0,
+                )
+            }
+        }
+    }
+
     // 1. Single-RTT fused POST /wda/batch (action + smart waitSettled + observe)
     // Bypass batch when observe="none" on pure wait or get_clipboard (direct GET /wda/pasteboard).
     let bypass_batch_for_none = (op == "wait" || op == "get_clipboard") && obs_mode == "none"
@@ -2035,16 +2779,16 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         let step_count: u64 = 0u64
         if append_normalized_step(mut steps_buf, args, mut step_count, true) is .Some(err_msg) {
             let ms = t0.elapsed_ms()
-            return Observation {
+            return (Observation {
                 text_json: "{\"ok\":false,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
                 image_b64: .None,
                 image_mime: "image/jpeg",
-            }
+            }, 0u64)
         }
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, op == "wait" || op == "get_clipboard")
         match exec_fused_batch(mut b, body_str, obs_mode, base_ok_kv, 35000u64, t0, is_mutation) {
-            .Done { obs, .. } => { return obs }
+            .Done { obs, executed } => { return (obs, executed) }
             .Fallback404 => ()
         }
     }
@@ -2061,27 +2805,27 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         .OkClipboard { text } => "\"ok\":true,\"clipboard\":${std.json.encode(text)}",
         .OkStealth { enabled } => "\"ok\":true,\"stealth\":${enabled}",
         .Locked { json } => {
-            return Observation {
+            return (Observation {
                 text_json: json,
                 image_b64: .None,
                 image_mime: "image/jpeg",
-            }
+            }, 0u64)
         }
         .Err { msg } => {
             let ms = t0.elapsed_ms()
-            return Observation {
+            return (Observation {
                 text_json: "{\"ok\":false,\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
                 image_b64: .None,
                 image_mime: "image/jpeg",
-            }
+            }, 0u64)
         }
         .ErrUnauth { msg } => {
             let ms = t0.elapsed_ms()
-            return Observation {
+            return (Observation {
                 text_json: "{\"ok\":false,\"wdaAuthorized\":false,\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
                 image_b64: .None,
                 image_mime: "image/jpeg",
-            }
+            }, 0u64)
         }
     }
 
@@ -2091,36 +2835,38 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
             b.has_last_ui_hash = false
         }
         let ms = t0.elapsed_ms()
-        return Observation {
+        return (Observation {
             text_json: "{${extra_prefix},\"ms\":${ms}}",
             image_b64: .None,
             image_mime: "image/jpeg",
-        }
+        }, 1u64)
     }
 
     let post_action_ms = std.time.wall_ns() / 1_000_000i64
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms, is_mutation)
+    (observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms, is_mutation), 1u64)
 }
 
 pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let res = act_inner(mut b, args)
-    if is_unauthorized_wda_observation(res) {
+    let (res, executed) = act_inner(mut b, args)
+    if executed == 0u64 && is_unauthorized_wda_observation(res) {
         if try_silent_auto_heal(mut b) {
-            return act_inner(mut b, args)
+            let (retry_res, _) = act_inner(mut b, args)
+            return retry_res
         }
         return res
     }
     let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
-    if wait_ms > 0i64 && is_locked_observation(res) {
+    if executed == 0u64 && wait_ms > 0i64 && is_locked_observation(res) {
         let op = jstr(args, "op") ?? "act"
         let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_act (${op})")
         if unlocked {
-            return act_inner(mut b, args)
+            let (retry_res, _) = act_inner(mut b, args)
+            return retry_res
         }
         return Observation {
             text_json: inject_waited_ms(res.text_json, waited),
@@ -2155,6 +2901,38 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
 
     let n = steps_arr.len()
     let batch_is_mutation = false
+    let all_hybrid = n > 0u64
+    let owned_steps: Vec<std.json.Value> = []
+    let hi: u64 = 0u64
+    while hi < n {
+        if steps_arr.at_view(hi) is .Some(st) {
+            let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            if !is_hybrid_mirror_step(st_owned) {
+                all_hybrid = false
+            }
+            if jstr(st_owned, "op") is .Some(sop) {
+                if is_ui_mutating_op(sop) {
+                    batch_is_mutation = true
+                }
+            }
+            owned_steps.push(st_owned)
+        } else {
+            all_hybrid = false
+        }
+        hi = hi + 1u64
+    }
+
+    // 0. Hybrid Dark-Phone Continuity Auto-Routing (only when ALL steps are Continuity-safe UI ops)
+    if b.allow_hybrid_mirror && all_hybrid {
+        if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+            if probe_connected_mirror_window(bgcua_bin) is .Some(mw) {
+                let ok_kv = "\"ok\":true,\"executed\":${n}"
+                return exec_hybrid_mirror_steps(
+                    mut b, mw, bgcua_bin, owned_steps, args, obs_mode, max_dim, quality, batch_is_mutation, ok_kv, t0,
+                )
+            }
+        }
+    }
 
     // 1. Single-RTT fused POST /wda/batch (steps + smart waitSettled + observe)
     if b.has_batch_endpoint && n > 0u64 {
@@ -2325,7 +3103,28 @@ pub fn build_mirroring_doctor_json(awdl_active: bool, stealth_on: bool, app_runn
     }
 }
 
-priv fn probe_mirroring_doctor_json() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+pub fn build_mirroring_doctor_json_with_hybrid(
+    awdl_active: bool,
+    stealth_on: bool,
+    app_running: bool,
+    hybrid_active: bool,
+) -> str {
+    let ready = awdl_active && !stealth_on
+    if ready {
+        "{\"ready\":true,\"awdlActive\":true,\"stealthMode\":false,\"appRunning\":${app_running},\"hybridMirrorActive\":${hybrid_active}}"
+    } else {
+        let hint = if stealth_on && !awdl_active {
+            "Firewall Stealth Mode is enabled and awdl0 is inactive; run scripts/t3-phone-doctor.sh --fix to restore iPhone Mirroring."
+        } else if stealth_on {
+            "Firewall Stealth Mode is enabled (blocks peer-to-peer mirroring); run scripts/t3-phone-doctor.sh --fix to disable it."
+        } else {
+            "awdl0 is inactive (Wi-Fi/AWDL required for iPhone Mirroring); toggle Wi-Fi or run scripts/t3-phone-doctor.sh --fix."
+        }
+        "{\"ready\":false,\"awdlActive\":${awdl_active},\"stealthMode\":${stealth_on},\"appRunning\":${app_running},\"hybridMirrorActive\":${hybrid_active},\"hint\":${std.json.encode(hint)}}"
+    }
+}
+
+priv fn probe_mirroring_doctor_json() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let fw_path = "/usr/libexec/ApplicationFirewall/socketfilterfw"
     let is_macos = try { std.sys.Fs.exists(fw_path)? } catch { std.sys.IoError { .. } => false }
     if !is_macos {
@@ -2362,7 +3161,15 @@ priv fn probe_mirroring_doctor_json() -> Option<str> needs { std.sys.Fs, std.sys
     let awdl_active = bytes[0u64] == 49u8
     let stealth_on = bytes[2u64] == 49u8
     let app_running = bytes[4u64] == 49u8
-    .Some(build_mirroring_doctor_json(awdl_active, stealth_on, app_running))
+    let hybrid_active = if app_running {
+        match resolve_hybrid_bgcua_bin() {
+            .Some(bgcua_bin) => probe_connected_mirror_window(bgcua_bin).is_some(),
+            .None => false,
+        }
+    } else {
+        false
+    }
+    .Some(build_mirroring_doctor_json_with_hybrid(awdl_active, stealth_on, app_running, hybrid_active))
 }
 
 pub fn status(mut b: BridgeClient) -> str

@@ -2165,3 +2165,297 @@ test "v8_batch_partial_failure_does_not_auto_heal_or_reexecute" {
         assert(tap_hits.load(.Acquire) == 5u64)
     }
 }
+
+test "v9_parse_mirror_window_json_filters_accurately" {
+    let windows_json = r#"[
+        {"wid":100,"pid":500,"app":"System Settings","bundleId":"com.apple.systempreferences","title":"iPhone Mirroring","x":0,"y":0,"w":700,"h":600},
+        {"wid":200,"pid":600,"app":"iPhone Mirroring","bundleId":"com.apple.ScreenContinuity","title":"Welcome to iPhone Mirroring","x":100,"y":100,"w":640,"h":662},
+        {"wid":300,"pid":600,"app":"iPhone Mirroring","bundleId":"com.apple.ScreenContinuity","title":"iPhone Mirroring","x":100,"y":100,"w":0,"h":720},
+        {"wid":400,"pid":600,"app":"iPhone Mirroring","bundleId":"com.apple.ScreenContinuity","title":"iPhone Mirroring","x":753,"y":195,"w":326.5,"h":720.0}
+    ]"#
+    let hit = t3_phone_mcp.bridge.parse_mirror_window_json(windows_json)
+    assert(hit is .Some(mw) && mw.wid == 400i64 && mw.w == 326.5 && mw.h == 720.0)
+
+    let only_welcome = r#"[{"wid":200,"bundleId":"com.apple.ScreenContinuity","title":"Welcome to iPhone Mirroring","w":640,"h":662}]"#
+    assert(t3_phone_mcp.bridge.parse_mirror_window_json(only_welcome).is_none())
+
+    let zero_wid = r#"[{"wid":0,"bundleId":"com.apple.ScreenContinuity","title":"iPhone Mirroring","w":326,"h":720}]"#
+    assert(t3_phone_mcp.bridge.parse_mirror_window_json(zero_wid).is_none())
+
+    assert(t3_phone_mcp.bridge.parse_mirror_window_json("not-json").is_none())
+    assert(t3_phone_mcp.bridge.parse_mirror_window_json("{}").is_none())
+}
+
+test "v9_parse_mirror_tree_state_all_variants" {
+    let connected_json = r#"{"nodes":[{"id":"e1","role":"AXWindow","subrole":"AXStandardWindow","title":"iPhone Mirroring"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(connected_json) is .Connected)
+
+    let single_non_window = r#"{"nodes":[{"id":"e1","role":"AXStaticText","value":"Other"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(single_non_window) is .Disconnected)
+
+    let connect_ready = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e4","role":"AXStaticText","value":"Lock your iPhone before connecting."},{"id":"e5","role":"AXButton","desc":"Connect"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(connect_ready) is .ConnectReady { button_id } && button_id == "e5")
+
+    let auth_text = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXStaticText","value":"iPhone Mirroring Is Locked"},{"id":"e3","role":"AXButton","desc":"Connect"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(auth_text) is .AuthRequired)
+
+    let auth_secure_field = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXTextField","subrole":"AXSecureTextField"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(auth_secure_field) is .AuthRequired)
+
+    let phone_in_use = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXStaticText","value":"iPhone in Use"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(phone_in_use) is .PhoneInUse)
+
+    let connecting = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXStaticText","value":"Connecting to iPhone..."}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(connecting) is .Connecting)
+
+    let disconnected_prose = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXStaticText","value":"Timed out while connecting."}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(disconnected_prose) is .Disconnected)
+
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state("{\"nodes\":[]}") is .Disconnected)
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state("bad-json") is .Disconnected)
+}
+
+test "v9_map_ios_pt_to_mirror_scales_clamps_and_fallbacks" {
+    let (mx1, my1) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 326.0, 720.0)
+    assert(mx1 == 163.0 && my1 == 360.0)
+
+    // Out-of-bounds clamping
+    let (mx2, my2) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(-50.0, 9999.0, 402.0, 874.0, 326.0, 720.0)
+    assert(mx2 == 0.0 && my2 == 720.0)
+
+    // Fallback to 402 x 874 when pts_w / pts_h <= 0
+    let (mx3, my3) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(402.0, 437.0, 0.0, 0.0, 326.0, 720.0)
+    assert(mx3 == 326.0 && my3 == 360.0)
+
+    // Rounding to 1 decimal place
+    let (mx4, my4) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(100.0, 100.0, 402.0, 874.0, 326.0, 720.0)
+    assert(mx4 == 81.1 && my4 == 82.4)
+}
+
+test "v9_is_hybrid_mirror_op_and_step_classification" {
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("tap"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("tap_ref"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("tap_label"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("double_tap"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("swipe"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("keys"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("tap_and_type"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("button"))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_op("wait"))
+
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("lock"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("stealth"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("get_clipboard"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("set_clipboard"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("open_url"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("launch"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("activate"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("scroll_to"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("long_press"))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_op("wait_settled"))
+
+    let btn_home = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"home\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let btn_sw = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"switcher\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let btn_spot = try { std.json.Value.parse("{\"op\":\"button\",\"name\":\"spotlight\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let btn_lock = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"lock\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let btn_vol = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"volumeUp\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_step(btn_home))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_step(btn_sw))
+    assert(t3_phone_mcp.bridge.is_hybrid_mirror_step(btn_spot))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_step(btn_lock))
+    assert(!t3_phone_mcp.bridge.is_hybrid_mirror_step(btn_vol))
+}
+
+test "v9_build_hybrid_bgcua_step_all_ops" {
+    let win = t3_phone_mcp.bridge.MirrorWindow { wid: 37672i64, w: 326.0, h: 720.0 }
+    let elems: Vec<t3_phone_mcp.bridge.CachedElement> = [
+        t3_phone_mcp.bridge.CachedElement {
+            ref_id: "e1",
+            elem_type: "Btn",
+            label: "Search",
+            name: "search_field",
+            value: "",
+            cx: 201.0,
+            cy: 437.0,
+        },
+        t3_phone_mcp.bridge.CachedElement {
+            ref_id: "e2",
+            elem_type: "Btn",
+            label: "Send Message",
+            name: "",
+            value: "",
+            cx: 402.0,
+            cy: 874.0,
+        },
+    ]
+
+    // tap
+    let tap_v = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":201,\"y\":437}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tap_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tap_v, elems, 402.0, 874.0, win)
+    assert(tap_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+
+    // tap_ref
+    let ref_v = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"e1\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let ref_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(ref_v, elems, 402.0, 874.0, win)
+    assert(ref_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+
+    // tap_ref missing -> Err
+    let ref_miss = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"e99\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(ref_miss, elems, 402.0, 874.0, win) is .Err(_))
+
+    // tap_label (case-insensitive substring)
+    let lbl_v = try { std.json.Value.parse("{\"op\":\"tap_label\",\"label\":\"message\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let lbl_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(lbl_v, elems, 402.0, 874.0, win)
+    assert(lbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":326,\"y\":720}")
+
+    // double_tap
+    let dbl_v = try { std.json.Value.parse("{\"op\":\"double_tap\",\"x\":201,\"y\":437}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let dbl_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(dbl_v, elems, 402.0, 874.0, win)
+    assert(dbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360,\"doubleClick\":true}")
+
+    // swipe (normal + delta clamp)
+    let sw_v = try { std.json.Value.parse("{\"op\":\"swipe\",\"fromX\":201,\"fromY\":600,\"toX\":201,\"toY\":200}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let sw_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(sw_v, elems, 402.0, 874.0, win)
+    assert(sw_r is .Ok(v) && v.len() == 1u64 && v[0u64].contains("\"op\":\"scroll\"") && v[0u64].contains("\"deltaX\":0") && v[0u64].contains("\"deltaY\":-330"))
+
+    let sw_clamp_v = try { std.json.Value.parse("{\"op\":\"swipe\",\"fromX\":0,\"fromY\":0,\"toX\":5000,\"toY\":-5000}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let sw_clamp_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(sw_clamp_v, elems, 402.0, 874.0, win)
+    assert(sw_clamp_r is .Ok(v) && v.len() == 1u64 && v[0u64].contains("\"deltaX\":1200") && v[0u64].contains("\"deltaY\":-1200"))
+
+    // keys without and with submit
+    let k1_v = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"hi \\\"there\\\"\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let k1_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(k1_v, elems, 402.0, 874.0, win)
+    assert(k1_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"type\",\"text\":\"hi \\\"there\\\"\"}")
+
+    let k2_v = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"go\",\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let k2_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(k2_v, elems, 402.0, 874.0, win)
+    assert(k2_r is .Ok(v) && v.len() == 2u64 && v[0u64] == "{\"op\":\"type\",\"text\":\"go\"}" && v[1u64] == "{\"op\":\"key\",\"key\":\"return\"}")
+
+    // tap_and_type without submit (default delayMs=80)
+    let tt1_v = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"ref\":\"e1\",\"text\":\"abc\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tt1_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt1_v, elems, 402.0, 874.0, win)
+    assert(tt1_r is .Ok(v) && v.len() == 3u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}" && v[1u64] == "{\"op\":\"sleep\",\"ms\":80}" && v[2u64] == "{\"op\":\"type\",\"text\":\"abc\"}")
+
+    // tap_and_type with submit and clamped delayMs
+    let tt2_v = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"xyz\",\"delayMs\":9999,\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tt2_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt2_v, elems, 402.0, 874.0, win)
+    assert(tt2_r is .Ok(v) && v.len() == 4u64 && v[1u64] == "{\"op\":\"sleep\",\"ms\":2000}" && v[3u64] == "{\"op\":\"key\",\"key\":\"return\"}")
+
+    // buttons: home / switcher / spotlight / lock(Err)
+    let bh = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"home\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(bh, elems, 402.0, 874.0, win) is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"key\",\"key\":\"1\",\"modifiers\":[\"cmd\"]}")
+
+    let bs = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"switcher\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(bs, elems, 402.0, 874.0, win) is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"key\",\"key\":\"2\",\"modifiers\":[\"cmd\"]}")
+
+    let bsp = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"spotlight\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(bsp, elems, 402.0, 874.0, win) is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"key\",\"key\":\"3\",\"modifiers\":[\"cmd\"]}")
+
+    let bl = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"lock\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(bl, elems, 402.0, 874.0, win) is .Err(_))
+
+    // wait
+    let w_v = try { std.json.Value.parse("{\"op\":\"wait\",\"ms\":450}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(w_v, elems, 402.0, 874.0, win) is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"sleep\",\"ms\":450}")
+
+    // unsupported ops rejected
+    let lock_v = try { std.json.Value.parse("{\"op\":\"lock\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(lock_v, elems, 402.0, 874.0, win) is .Err(_))
+    let open_v = try { std.json.Value.parse("{\"op\":\"open_url\",\"url\":\"https://example.com\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(open_v, elems, 402.0, 874.0, win) is .Err(_))
+}
+
+test "v9_parse_bgcua_batch_error_handles_array_and_object" {
+    assert(t3_phone_mcp.bridge.parse_bgcua_batch_error("[{\"op\":\"click_at\",\"ok\":true},{\"op\":\"sleep\",\"ok\":true}]").is_none())
+    assert(t3_phone_mcp.bridge.parse_bgcua_batch_error("[{\"op\":\"click_at\",\"ok\":true},{\"op\":\"type\",\"ok\":false,\"message\":\"Unknown op: type\"}]") is .Some(m) && m == "Unknown op: type")
+    assert(t3_phone_mcp.bridge.parse_bgcua_batch_error("{\"ok\":false,\"error\":\"boom\"}") is .Some(m) && m == "boom")
+    assert(t3_phone_mcp.bridge.parse_bgcua_batch_error("").is_some())
+    assert(t3_phone_mcp.bridge.parse_bgcua_batch_error("not-json").is_some())
+}
+
+test "v9_mirroring_doctor_hybrid_field_and_mcp_schema_docs" {
+    let m_on = t3_phone_mcp.bridge.build_mirroring_doctor_json_with_hybrid(true, false, true, true)
+    let p_on = try { std.json.Value.parse(m_on)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(p_on.is_object())
+    assert(t3_phone_mcp.bridge.jbool(p_on, "ready") is .Some(true))
+    assert(t3_phone_mcp.bridge.jbool(p_on, "hybridMirrorActive") is .Some(true))
+
+    let m_off = t3_phone_mcp.bridge.build_mirroring_doctor_json_with_hybrid(true, true, true, false)
+    let p_off = try { std.json.Value.parse(m_off)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(p_off.is_object())
+    assert(t3_phone_mcp.bridge.jbool(p_off, "ready") is .Some(false))
+    assert(t3_phone_mcp.bridge.jbool(p_off, "hybridMirrorActive") is .Some(false))
+    assert(t3_phone_mcp.bridge.jstr(p_off, "hint").is_some())
+
+    let schema_str = t3_phone_mcp.mcp.compact_tools_schema()
+    let parsed = try { std.json.Value.parse(schema_str)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(parsed.is_array() && parsed.len() == 5u64)
+
+    let saw_act_hybrid = false
+    let saw_batch_hybrid = false
+    let saw_btn_docs = false
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        if parsed.at_view(i) is .Some(tool) {
+            let name = t3_phone_mcp.bridge.jstr(tool, "name") ?? ""
+            let desc = t3_phone_mcp.bridge.jstr(tool, "description") ?? ""
+            if name == "phone_act" {
+                saw_act_hybrid = desc.contains("Hybrid Dark-Phone mode")
+                if tool.get_view("inputSchema") is .Some(sc) {
+                    if sc.get_view("properties") is .Some(props) {
+                        if props.get_view("button") is .Some(bp) {
+                            let bd = t3_phone_mcp.bridge.jstr(bp, "description") ?? ""
+                            saw_btn_docs = bd.contains("home") && bd.contains("switcher") && bd.contains("spotlight") && bd.contains("lock")
+                        }
+                    }
+                }
+            } else if name == "phone_batch" {
+                saw_batch_hybrid = desc.contains("Hybrid Dark-Phone mode")
+            }
+        }
+        i = i + 1u64
+    }
+    assert(saw_act_hybrid)
+    assert(saw_batch_hybrid)
+    assert(saw_btn_docs)
+}
+
+test "v9_hybrid_empty_text_keys_and_tap_and_type" {
+    let win = t3_phone_mcp.bridge.MirrorWindow { wid: 37672i64, w: 326.0, h: 720.0 }
+    let elems: Vec<t3_phone_mcp.bridge.CachedElement> = []
+
+    // keys(text="", submit=true) emits ONLY return (no empty type)
+    let k_sub = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"\",\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let k_sub_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(k_sub, elems, 402.0, 874.0, win)
+    assert(k_sub_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"key\",\"key\":\"return\"}")
+
+    // keys(text="", submit=false) returns Err
+    let k_empty = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"\",\"submit\":false}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(k_empty, elems, 402.0, 874.0, win) is .Err(_))
+
+    // keys(text="") (submit omitted => false) returns Err
+    let k_omitted = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(t3_phone_mcp.bridge.build_hybrid_bgcua_step(k_omitted, elems, 402.0, 874.0, win) is .Err(_))
+
+    // tap_and_type(text="", submit=true) emits click_at + return (no sleep, no empty type)
+    let tt_sub = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"\",\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tt_sub_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt_sub, elems, 402.0, 874.0, win)
+    assert(tt_sub_r is .Ok(v) && v.len() == 2u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}" && v[1u64] == "{\"op\":\"key\",\"key\":\"return\"}")
+
+    // tap_and_type(text="", submit=false) emits only click_at
+    let tt_empty = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"\",\"submit\":false}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tt_empty_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt_empty, elems, 402.0, 874.0, win)
+    assert(tt_empty_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+}
+
+test "v9_parse_mirror_tree_state_secure_role_and_shield_lock" {
+    let auth_secure_role = r#"{"nodes":[{"id":"e1","role":"AXWindow"},{"id":"e2","role":"AXSecureTextField"}]}"#
+    assert(t3_phone_mcp.bridge.parse_mirror_tree_state(auth_secure_role) is .AuthRequired)
+
+    // Shield pre-check JSON classification
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":true,\"paused\":true,\"locked\":false}") is .Some((e, _)) && e == "paused_by_user")
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":true,\"paused\":false,\"locked\":true}") is .Some((e, _)) && e == "locked")
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":true,\"paused\":false,\"locked\":false}").is_none())
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":false,\"paused\":true,\"locked\":true}").is_none())
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("not-json").is_none())
+}
