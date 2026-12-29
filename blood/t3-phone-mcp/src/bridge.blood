@@ -26,6 +26,49 @@ pub struct BridgeClient {
     has_observe_endpoint: bool,
     has_batch_endpoint: bool,
     seq: u64,
+    last_ui_hash: u64,
+    has_last_ui_hash: bool,
+    unchanged_streak: u64,
+}
+
+pub fn fnv1a_64(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = std.u64.wrapping_mul(h, 0x100000001b3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn is_ui_mutating_op(op: str) -> bool {
+    match op {
+        "tap" | "tap_ref" | "tap_label" | "double_tap" | "long_press" | "swipe" | "keys" | "tap_and_type" | "button" | "launch" | "activate" | "open_url" | "scroll_to" => true,
+        _ => false,
+    }
+}
+
+pub fn record_ui_state(mut b: BridgeClient, ui_compact: str, is_mutation: bool) -> u64 {
+    if ui_compact.is_empty() {
+        b.unchanged_streak = 0u64
+        b.has_last_ui_hash = false
+        return 0u64
+    }
+    let h = fnv1a_64(ui_compact)
+    if is_mutation {
+        if b.has_last_ui_hash && h == b.last_ui_hash {
+            b.unchanged_streak = b.unchanged_streak + 1u64
+        } else {
+            b.unchanged_streak = 0u64
+        }
+    } else {
+        b.unchanged_streak = 0u64
+    }
+    b.last_ui_hash = h
+    b.has_last_ui_hash = true
+    b.unchanged_streak
 }
 
 pub fn jstr(v: std.json.Value, key: str) -> Option<str> {
@@ -200,6 +243,9 @@ pub fn BridgeClient.new() -> BridgeClient needs { std.sys.Env, std.sys.Net } {
         has_observe_endpoint: true,
         has_batch_endpoint: true,
         seq: 0u64,
+        last_ui_hash: 0u64,
+        has_last_ui_hash: false,
+        unchanged_streak: 0u64,
     }
 }
 
@@ -217,6 +263,9 @@ pub fn BridgeClient.new_with_endpoints(
         has_observe_endpoint: true,
         has_batch_endpoint: true,
         seq: 0u64,
+        last_ui_hash: 0u64,
+        has_last_ui_hash: false,
+        unchanged_streak: 0u64,
     }
 }
 
@@ -737,17 +786,24 @@ priv fn fetch_image(
 }
 
 priv fn build_obs_result(
-    b: BridgeClient,
+    mut b: BridgeClient,
     got_elements: bool,
     move img_b64: Option<str>,
     img_mime: str,
     img_src: str,
     ms: u64,
     extra_prefix_kv: str,
+    is_mutation: bool,
 ) -> Observation {
     let ui_str = if got_elements { format_elements_compact(b) } else { "" }
+    let streak = record_ui_state(mut b, ui_str, is_mutation)
     let prefix = if extra_prefix_kv.is_empty() { "" } else { "${extra_prefix_kv}," }
-    let text = "{${prefix}\"pts\":[${b.pts_w},${b.pts_h}],\"ui\":${std.json.encode(ui_str)},\"img\":\"${img_src}\",\"ms\":${ms}}"
+    let stuck_kv = if is_mutation && streak >= 2u64 {
+        ",\"stuck\":${streak},\"hint\":\"SCREEN_UNCHANGED_${streak}X: UI did not change after ${streak} consecutive actions. Stop retrying the same tap; switch strategy (open_url/scroll_to/vision) or escalate to advisor.\""
+    } else {
+        ""
+    }
+    let text = "{${prefix}\"pts\":[${b.pts_w},${b.pts_h}],\"ui\":${std.json.encode(ui_str)},\"img\":\"${img_src}\",\"ms\":${ms}${stuck_kv}}"
     Observation {
         text_json: text,
         image_b64: img_b64,
@@ -762,13 +818,14 @@ priv fn extract_jpeg_b64(val: std.json.Value) -> Option<str> {
     }
 }
 
-pub fn observe_with_min_ts(
+priv fn observe_with_min_ts_inner(
     mut b: BridgeClient,
     mode: str,
     max_dim: i64,
     quality: f64,
     extra_prefix_kv: str,
     min_ts_ms: i64,
+    is_mutation: bool,
 ) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -797,7 +854,7 @@ pub fn observe_with_min_ts(
                     let got_elems = if want_elems { parse_elements_cache(mut b, val) } else { false }
                     let jb64 = extract_jpeg_b64(val)
                     let img_src = if jb64.is_some() { "observe" } else { "none" }
-                    return build_obs_result(b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), extra_prefix_kv)
+                    return build_obs_result(mut b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), extra_prefix_kv, is_mutation)
                 }
                 let ms = t0.elapsed_ms()
                 return Observation {
@@ -876,7 +933,20 @@ pub fn observe_with_min_ts(
         }
     }
 
-    build_obs_result(b, got_elements, move img_b64, img_mime, img_src, t0.elapsed_ms(), extra_prefix_kv)
+    build_obs_result(mut b, got_elements, move img_b64, img_mime, img_src, t0.elapsed_ms(), extra_prefix_kv, is_mutation)
+}
+
+pub fn observe_with_min_ts(
+    mut b: BridgeClient,
+    mode: str,
+    max_dim: i64,
+    quality: f64,
+    extra_prefix_kv: str,
+    min_ts_ms: i64,
+) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    observe_with_min_ts_inner(mut b, mode, max_dim, quality, extra_prefix_kv, min_ts_ms, false)
 }
 
 pub fn observe(
@@ -1468,6 +1538,7 @@ priv fn exec_fused_batch(
     ok_prefix_kv: str,
     timeout_ms: u64,
     t0: std.time.Timer,
+    is_mutation: bool,
 ) -> BatchHttpOutcome
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -1507,8 +1578,13 @@ priv fn exec_fused_batch(
                     }
                     let merged_prefix = append_extra_fields(ok_prefix_kv, val)
                     update_pts_from_field(mut b, val)
-                    let got_elems = parse_elements_cache(mut b, val)
+                    let want_elems = obs_mode != "vision" && obs_mode != "jpeg" && obs_mode != "jpg"
+                    let got_elems = if want_elems { parse_elements_cache(mut b, val) } else { false }
                     if obs_mode == "none" {
+                        if is_mutation {
+                            b.unchanged_streak = 0u64
+                            b.has_last_ui_hash = false
+                        }
                         let ms = t0.elapsed_ms()
                         return .Done {
                             obs: Observation {
@@ -1521,12 +1597,16 @@ priv fn exec_fused_batch(
                     let jb64 = extract_jpeg_b64(val)
                     let img_src = if jb64.is_some() { "observe" } else { "none" }
                     .Done {
-                        obs: build_obs_result(b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), merged_prefix)
+                        obs: build_obs_result(mut b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), merged_prefix, is_mutation)
                     }
                 }
                 .None => {
                     let ms = t0.elapsed_ms()
                     if obs_mode == "none" {
+                        if is_mutation {
+                            b.unchanged_streak = 0u64
+                            b.has_last_ui_hash = false
+                        }
                         return .Done {
                             obs: Observation {
                                 text_json: "{${ok_prefix_kv},\"ms\":${ms}}",
@@ -1576,6 +1656,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     let max_dim = ji64(args, "maxDim") ?? 480i64
     let quality = jf64(args, "quality") ?? 0.55
     let op = jstr(args, "op") ?? ""
+    let is_mutation = is_ui_mutating_op(op)
 
     // 1. Single-RTT fused POST /wda/batch (action + smart waitSettled + observe)
     // Bypass batch when observe="none" on pure wait or get_clipboard (direct GET /wda/pasteboard).
@@ -1593,7 +1674,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
         }
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, op == "wait" || op == "get_clipboard")
-        match exec_fused_batch(mut b, body_str, obs_mode, "\"ok\":true", 35000u64, t0) {
+        match exec_fused_batch(mut b, body_str, obs_mode, "\"ok\":true", 35000u64, t0, is_mutation) {
             .Done { obs } => { return obs }
             .Fallback404 => ()
         }
@@ -1627,6 +1708,10 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     }
 
     if obs_mode == "none" {
+        if is_mutation {
+            b.unchanged_streak = 0u64
+            b.has_last_ui_hash = false
+        }
         let ms = t0.elapsed_ms()
         return Observation {
             text_json: "{${extra_prefix},\"ms\":${ms}}",
@@ -1639,7 +1724,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms)
+    observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms, is_mutation)
 }
 
 pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
@@ -1665,6 +1750,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     }
 
     let n = steps_arr.len()
+    let batch_is_mutation = false
 
     // 1. Single-RTT fused POST /wda/batch (steps + smart waitSettled + observe)
     if b.has_batch_endpoint && n > 0u64 {
@@ -1674,6 +1760,11 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
         while i < n {
             if steps_arr.at_view(i) is .Some(st) {
                 let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                if jstr(st_owned, "op") is .Some(sop) {
+                    if is_ui_mutating_op(sop) {
+                        batch_is_mutation = true
+                    }
+                }
                 if append_normalized_step(mut steps_buf, st_owned, mut step_count, false) is .Some(err_msg) {
                     let ms = t0.elapsed_ms()
                     return Observation {
@@ -1688,7 +1779,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, false)
         let ok_kv = "\"ok\":true,\"executed\":${n},\"nativeBatch\":true"
-        match exec_fused_batch(mut b, body_str, obs_mode, ok_kv, 35000u64, t0) {
+        match exec_fused_batch(mut b, body_str, obs_mode, ok_kv, 35000u64, t0, batch_is_mutation) {
             .Done { obs } => { return obs }
             .Fallback404 => ()
         }
@@ -1702,6 +1793,11 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     while i < n {
         if steps_arr.at_view(i) is .Some(st) {
             let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            if jstr(st_owned, "op") is .Some(sop) {
+                if is_ui_mutating_op(sop) {
+                    batch_is_mutation = true
+                }
+            }
             match exec_single_wda_op(mut b, st_owned, false) {
                 .Ok => {
                     executed = executed + 1u64
@@ -1747,6 +1843,10 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     let fallback_prefix = try { extra_buf.to_str()? } catch { std.Malformed { .. } => "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false" }
 
     if obs_mode == "none" {
+        if batch_is_mutation {
+            b.unchanged_streak = 0u64
+            b.has_last_ui_hash = false
+        }
         let ms = t0.elapsed_ms()
         return Observation {
             text_json: "{${fallback_prefix},\"ms\":${ms}}",
@@ -1759,7 +1859,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms)
+    observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms, batch_is_mutation)
 }
 
 pub fn status(mut b: BridgeClient) -> str
