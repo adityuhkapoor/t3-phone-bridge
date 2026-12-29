@@ -43,8 +43,38 @@ const NET_CHANGE_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 const HOT_PROMOTE_INTERVAL: Duration = Duration::from_secs(5);
 const LOCAL_POOL_MAX_IDLE: usize = 4;
 
+const AUTH_EXPIRED_ERROR: &str = "HTTP 401: session expired";
+
+#[derive(Debug, Deserialize)]
+struct AgentActivity {
+    state: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    action: String,
+    #[serde(rename = "targetApp", default)]
+    target_app: String,
+    #[serde(default)]
+    ts: u64,
+}
+
+impl Default for AgentActivity {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            summary: String::new(),
+            action: String::new(),
+            target_app: String::new(),
+            ts: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
+    agent: Mutex<AgentActivity>,
+    agent_seq: AtomicU64,
+    auth_expired: AtomicBool,
     state: Mutex<String>,
     transport: Mutex<String>,
     last_error: Mutex<String>,
@@ -113,6 +143,12 @@ impl Metrics {
         }
     }
 
+    fn set_agent(&self, activity: AgentActivity) {
+        let mut agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
+        *agent = activity;
+        self.agent_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn set_state(&self, s: &str) {
         if let Ok(mut g) = self.state.lock() {
             *g = s.to_string();
@@ -161,8 +197,17 @@ impl Metrics {
             .unwrap_or(0);
         let ws = self.ws_connected.load(Ordering::Relaxed);
         let ap = self.adaptive();
+        // Local WDA diagnostics can change while the socket waits for credentials.
+        let expired = self.auth_expired.load(Ordering::Acquire);
+        let agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
         json!({
-            "state": state,
+            "agent_state": agent.state,
+            "agent_summary": agent.summary,
+            "agent_action": agent.action,
+            "agent_target_app": agent.target_app,
+            "agent_updated_ms": agent.ts,
+            "agent_seq": self.agent_seq.load(Ordering::Relaxed),
+            "state": if expired { "auth_expired" } else { &state },
             "transport": transport,
             "wda_ready": self.wda_ready.load(Ordering::Relaxed),
             "wda_authorized": self.wda_authorized.load(Ordering::Relaxed),
@@ -179,7 +224,7 @@ impl Metrics {
             "max_dim": ap.max_dim,
             "quality": ap.quality,
             "uptime_sec": uptime_sec,
-            "last_error": last_error,
+            "last_error": if expired { AUTH_EXPIRED_ERROR } else { &last_error },
         })
         .to_string()
     }
@@ -218,6 +263,8 @@ fn global() -> &'static GlobalState {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum GatewayMsg {
+    #[serde(rename = "agent_state")]
+    AgentState(AgentActivity),
     #[serde(rename = "http_req")]
     HttpReq {
         id: String,
@@ -1978,6 +2025,20 @@ async fn run_wss_once(
     .await
     {
         Ok(Ok((ws, _))) => ws,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
+            if response.status().as_u16() == 401 =>
+        {
+            metrics.set_error(AUTH_EXPIRED_ERROR);
+            metrics.set_state("auth_expired");
+            metrics.auth_expired.store(true, Ordering::Release);
+            let stop = tokio::select! {
+                _ = cancel_rx.changed() => true,
+                changed = net_rx.changed() => changed.is_err(),
+            };
+            metrics.auth_expired.store(false, Ordering::Release);
+            metrics.set_error("");
+            return (stop, !stop);
+        }
         Ok(Err(e)) => {
             metrics.set_error(format!("WSS connect failed: {e}"));
             return (false, false);
@@ -2164,6 +2225,7 @@ async fn run_wss_once(
                                         metrics.record_rtt_ms(rtt);
                                     }
                                 }
+                                GatewayMsg::AgentState(activity) => metrics.set_agent(activity),
                                 GatewayMsg::Stop => {
                                     let _ = cancel_tx.send(true);
                                     remote_stop = true;
@@ -2184,6 +2246,8 @@ async fn run_wss_once(
     drop(log_tx);
     let _ = w_task.await;
     metrics.ws_connected.store(false, Ordering::Relaxed);
+    // Reconnects replay non-idle activity only, so discard the previous socket's snapshot.
+    metrics.set_agent(AgentActivity::default());
     (remote_stop, net_triggered)
 }
 
@@ -2226,9 +2290,10 @@ async fn run_session(
     // 3. Auto-reconnecting outbound WSS loop (0ms on network switch / first retry, backoff up to 5s)
     let mut attempt: u32 = 0;
     while !*cancel_rx.borrow() {
+        // Observe notifications first so rotation racing a handshake cannot be lost.
+        let _ = net_rx.borrow_and_update();
         let cur_jwt = jwt.lock().map(|g| g.clone()).unwrap_or_default();
         let connected_start = Instant::now();
-        let _ = net_rx.borrow_and_update();
         let (stop, net_triggered) = run_wss_once(
             &cfg.gateway_wss_url,
             &cur_jwt,
@@ -2329,7 +2394,11 @@ pub extern "C" fn t3bridge_update_jwt(jwt_token: *const c_char) -> i32 {
     let Ok(guard) = global().session.lock() else { return -2 };
     let Some(ref sess) = *guard else { return -3 };
     if let Ok(mut g) = sess.jwt.lock() {
-        *g = new_jwt;
+        if *g != new_jwt {
+            *g = new_jwt;
+            let next_gen = sess.net_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let _ = sess.net_tx.send(next_gen);
+        }
         0
     } else {
         -4
@@ -2441,6 +2510,7 @@ pub extern "C" fn t3bridge_stop_session() -> i32 {
     global().metrics.ws_connected.store(false, Ordering::Relaxed);
     global().metrics.wda_ready.store(false, Ordering::Relaxed);
     global().metrics.wda_authorized.store(false, Ordering::Relaxed);
+    global().metrics.set_agent(AgentActivity::default());
     global().metrics.set_state("idle");
     0
 }
@@ -2448,6 +2518,170 @@ pub extern "C" fn t3bridge_stop_session() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawn_socket(
+        addr: SocketAddr,
+        metrics: Arc<Metrics>,
+        mut net_rx: watch::Receiver<u64>,
+        cancel_tx: watch::Sender<bool>,
+    ) -> tokio::task::JoinHandle<(bool, bool)> {
+        let mut cancel_rx = cancel_tx.subscribe();
+        tokio::spawn(async move {
+            let (_logs, mut log_rx) = mpsc::channel(1);
+            let (_frames, mut frame_rx) = watch::channel(None);
+            let (_promos, mut promo_rx) = watch::channel(0);
+            run_wss_once(
+                &format!("ws://{addr}/ws/bridge"),
+                "initial",
+                metrics,
+                &mut log_rx,
+                &mut frame_rx,
+                &mut promo_rx,
+                &mut net_rx,
+                &cancel_tx,
+                &mut cancel_rx,
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn agent_frames_update_one_consistent_snapshot() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let snapshot =
+            || serde_json::from_str::<serde_json::Value>(&metrics.snapshot_json()).unwrap();
+        assert_eq!(snapshot()["agent_state"], "idle");
+        assert_eq!(snapshot()["agent_seq"], 0);
+        let (_net, net_rx) = watch::channel(0);
+        let (cancel, _) = watch::channel(false);
+        let task = spawn_socket(
+            listener.local_addr().unwrap(),
+            metrics.clone(),
+            net_rx,
+            cancel.clone(),
+        );
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap();
+        assert!(hello.to_text().unwrap().contains("hello"));
+
+        for (index, activity) in [
+            json!({"type":"agent_state","state":"acting","summary":"Selecting","action":"tap",
+                "targetApp":"Calendar","ts":12345}),
+            json!({"type":"agent_state","state":"done"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ws.send(Message::Text(activity.to_string().into()))
+                .await
+                .unwrap();
+            // The pong is a barrier for processing the preceding activity frame.
+            let ping = json!({"type":"ping","ts":1});
+            ws.send(Message::Text(ping.to_string().into()))
+                .await
+                .unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(pong.to_text().unwrap().contains("pong"));
+            let saved = snapshot();
+            assert_eq!(saved["agent_seq"], index + 1);
+            assert_eq!(saved["agent_state"], activity["state"]);
+            assert_eq!(
+                saved["agent_summary"],
+                activity["summary"].as_str().unwrap_or_default()
+            );
+            assert_eq!(
+                saved["agent_action"],
+                activity["action"].as_str().unwrap_or_default()
+            );
+            assert_eq!(
+                saved["agent_target_app"],
+                activity["targetApp"].as_str().unwrap_or_default()
+            );
+            assert_eq!(
+                saved["agent_updated_ms"],
+                activity["ts"].as_u64().unwrap_or_default()
+            );
+        }
+        cancel.send(true).unwrap();
+        assert_eq!(task.await.unwrap(), (true, false));
+        assert_eq!(snapshot()["agent_state"], "idle");
+    }
+
+    #[tokio::test]
+    async fn unauthorized_waits_for_jwt_update_or_stop() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        for stop in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let metrics = Arc::new(Metrics::new());
+            let (net_tx, net_rx) = watch::channel(0);
+            let (cancel_tx, _) = watch::channel(false);
+            let jwt = Arc::new(Mutex::new("initial".to_owned()));
+            let mut task = spawn_socket(
+                listener.local_addr().unwrap(),
+                metrics.clone(),
+                net_rx,
+                cancel_tx.clone(),
+            );
+            *global().session.lock().unwrap() = Some(ActiveSession {
+                cancel_tx,
+                latest_frame_tx: watch::channel(None).0,
+                jwt: jwt.clone(),
+                net_notify: Arc::new(Notify::new()),
+                net_gen: Arc::new(AtomicU64::new(0)),
+                net_tx,
+                thread: None,
+            });
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let rejected =
+                tokio_tungstenite::accept_hdr_async(socket, |_: &Request, _: Response| {
+                    let mut error = ErrorResponse::new(None);
+                    *error.status_mut() =
+                        tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+                    Err(error)
+                })
+                .await;
+            assert!(rejected.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut task)
+                    .await
+                    .is_err()
+            );
+            let status: serde_json::Value = serde_json::from_str(&metrics.snapshot_json()).unwrap();
+            assert_eq!(status["state"], "auth_expired");
+            assert_eq!(status["last_error"], "HTTP 401: session expired");
+            assert_eq!(status["gateway_connected"], false);
+            if stop {
+                global().metrics.set_agent(AgentActivity {
+                    state: "acting".into(),
+                    ..AgentActivity::default()
+                });
+                assert_eq!(t3bridge_stop_session(), 0);
+                let saved: serde_json::Value =
+                    serde_json::from_str(&global().metrics.snapshot_json()).unwrap();
+                assert_eq!(saved["agent_state"], "idle");
+            } else {
+                let token = CString::new("replacement").unwrap();
+                assert_eq!(t3bridge_update_jwt(token.as_ptr()), 0);
+                assert_eq!(*jwt.lock().unwrap(), "replacement");
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome, (stop, !stop));
+            if !stop {
+                assert_eq!(t3bridge_stop_session(), 0);
+            }
+        }
+    }
 
     #[test]
     fn parse_wda_status_health_distinguishes_unauthorized_inproc_from_ready() {

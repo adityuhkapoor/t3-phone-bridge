@@ -41,6 +41,7 @@ final class InProcessWDAServer {
     private var listener: NWListener?
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
+    var onHeal: (() -> Void)?
 
     init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol) {
         self.port = port
@@ -367,6 +368,19 @@ final class InProcessWDAServer {
                 try await driver.ensureSession()
                 let result = try await driver.authorizeAutomationMode()
                 return ok([
+                    "result": result,
+                    "authorized": driver.isAuthorized,
+                    "authError": driver.lastAuthError,
+                    "pid": driver.currentPID,
+                    "sessionUUID": driver.sessionUUID
+                ], sessionId: sid)
+
+            case ("POST", "/wda/heal"):
+                onHeal?()
+                try await driver.ensureSession()
+                let result = (try? await driver.authorizeAutomationMode()) ?? driver.lastStatusDetail
+                return ok([
+                    "healed": true,
                     "result": result,
                     "authorized": driver.isAuthorized,
                     "authError": driver.lastAuthError,

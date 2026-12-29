@@ -11,7 +11,9 @@ use serde::Deserialize;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::auth::{build_redirect_url, percent_encode_query, sanitize_redirect, ChallengeKind};
+use crate::auth::{
+    build_redirect_url, percent_encode_query, sanitize_redirect, ChallengeKind, REFRESH_TTL_SEC,
+};
 use crate::protocol::{
     BinaryFrameHeader, GatewayToPhone, HttpRespData, PhoneToGateway, FRAME_KIND_H264,
     FRAME_KIND_JPEG,
@@ -19,7 +21,7 @@ use crate::protocol::{
 use crate::state::{unix_ms, AppState, SocketCommand};
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
-const WS_DEAD_TIMEOUT: Duration = Duration::from_secs(20);
+const WS_DEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -51,19 +53,30 @@ async fn auth_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+#[derive(Deserialize)]
+struct RefreshRequest {
+    refresh: String,
+}
+
 async fn auth_refresh(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<WsQuery>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let Some(token) = extract_ws_token(&headers, &q) else {
+    let token = extract_ws_token(&headers, &q).or_else(|| {
+        serde_json::from_slice::<RefreshRequest>(&body)
+            .ok()
+            .map(|r| r.refresh)
+    });
+    let Some(token) = token else {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "missing bearer token" })),
+            Json(serde_json::json!({ "ok": false, "error": "missing refresh or access token" })),
         )
             .into_response();
     };
-    let claims = match state.auth.verify_jwt(&token) {
+    let claims = match state.auth.verify_refresh_or_access(&token) {
         Ok(c) => c,
         Err(err) => {
             return (
@@ -73,19 +86,39 @@ async fn auth_refresh(
                 .into_response();
         }
     };
-    match state.auth.mint_jwt(&claims.sub) {
-        Ok(jwt) => Json(serde_json::json!({
-            "ok": true,
-            "jwt": jwt,
-            "expiresInSec": state.config.jwt_ttl_sec,
-        }))
-        .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+    token_response(&state, &claims.sub, None)
+}
+
+fn token_response(state: &AppState, sub: &str, redirect: Option<&str>) -> Response {
+    let tokens = state.auth.mint_jwt(sub).and_then(|jwt| {
+        state
+            .auth
+            .issue_refresh_token(sub)
+            .map(|refresh| (jwt, refresh))
+    });
+    let (jwt, refresh) = match tokens {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response()
+        }
+    };
+    let mut response = serde_json::json!({
+        "ok": true,
+        "jwt": jwt,
+        "refresh": refresh,
+        "gateway": state.config.gateway_wss_url,
+        "expiresInSec": state.config.jwt_ttl_sec,
+        "refreshExpiresInSec": REFRESH_TTL_SEC,
+    });
+    if let Some(base) = redirect {
+        let url = build_redirect_url(base, &jwt, &state.config.gateway_wss_url);
+        response["redirectUrl"] = format!("{url}&refresh={refresh}").into();
     }
+    Json(response).into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -182,7 +215,7 @@ async fn register_finish(
 ) -> Response {
     match state
         .auth
-        .finish_registration(
+        .authenticate_registration(
             &req.client_data_json,
             &req.attestation_object,
             req.id.as_deref().unwrap_or(""),
@@ -190,16 +223,7 @@ async fn register_finish(
         )
         .await
     {
-        Ok((jwt, redirect)) => {
-            let redirect_url = build_redirect_url(&redirect, &jwt, &state.config.gateway_wss_url);
-            Json(serde_json::json!({
-                "ok": true,
-                "jwt": jwt,
-                "gateway": state.config.gateway_wss_url,
-                "redirectUrl": redirect_url,
-            }))
-            .into_response()
-        }
+        Ok((sub, redirect)) => token_response(&state, &sub, Some(&redirect)),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": msg })),
@@ -259,7 +283,7 @@ async fn login_finish(
 ) -> Response {
     match state
         .auth
-        .finish_login(
+        .authenticate_login(
             &req.id,
             &req.client_data_json,
             &req.authenticator_data,
@@ -267,16 +291,7 @@ async fn login_finish(
         )
         .await
     {
-        Ok((jwt, redirect)) => {
-            let redirect_url = build_redirect_url(&redirect, &jwt, &state.config.gateway_wss_url);
-            Json(serde_json::json!({
-                "ok": true,
-                "jwt": jwt,
-                "gateway": state.config.gateway_wss_url,
-                "redirectUrl": redirect_url,
-            }))
-            .into_response()
-        }
+        Ok((sub, redirect)) => token_response(&state, &sub, Some(&redirect)),
         Err(msg) => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "ok": false, "error": msg })),
@@ -302,25 +317,8 @@ async fn pin_login(
         )
             .into_response();
     }
-    let jwt = match state.auth.mint_jwt("dev-pin") {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            )
-                .into_response();
-        }
-    };
     let redirect = sanitize_redirect(req.redirect.as_deref());
-    let redirect_url = build_redirect_url(&redirect, &jwt, &state.config.gateway_wss_url);
-    Json(serde_json::json!({
-        "ok": true,
-        "jwt": jwt,
-        "gateway": state.config.gateway_wss_url,
-        "redirectUrl": redirect_url,
-    }))
-    .into_response()
+    token_response(&state, "dev-pin", Some(&redirect))
 }
 
 #[derive(Deserialize)]
@@ -350,9 +348,13 @@ async fn ws_bridge(
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(token) = extract_ws_token(&headers, &q) else {
+        state.record_auth_reject("missing bearer token").await;
+        eprintln!("ws/bridge 401: missing bearer token");
         return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
     };
     if let Err(err) = state.auth.verify_jwt(&token) {
+        state.record_auth_reject(err).await;
+        eprintln!("ws/bridge 401: {err}");
         return (StatusCode::UNAUTHORIZED, err).into_response();
     }
     ws.max_message_size(16 * 1024 * 1024)
@@ -396,22 +398,36 @@ async fn handle_bridge_socket(state: Arc<AppState>, socket: WebSocket) {
     let mut ping_tick = tokio::time::interval(WS_PING_INTERVAL);
     ping_tick.tick().await; // skip immediate initial tick
     let mut last_activity = Instant::now();
+    let disconnect_reason: &str;
 
     loop {
         tokio::select! {
             _ = ping_tick.tick() => {
                 if last_activity.elapsed() >= WS_DEAD_TIMEOUT {
+                    disconnect_reason = "dead_timeout";
                     break;
                 }
-                if out_tx
-                    .try_send(SocketCommand::Send(GatewayToPhone::Ping { ts: unix_ms() }))
-                    .is_err()
-                {
+                match out_tx.try_send(SocketCommand::Send(GatewayToPhone::Ping { ts: unix_ms() })) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        disconnect_reason = "writer_closed";
                     break;
                 }
             }
+            }
             next_msg = ws_rx.next() => {
-                let Some(Ok(msg)) = next_msg else { break };
+                let msg = match next_msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
+                        eprintln!("bridge session={session_id} read error: {e}");
+                        disconnect_reason = "read_error";
+                        break;
+                    }
+                    None => {
+                        disconnect_reason = "read_eof";
+                        break;
+                    }
+                };
                 last_activity = Instant::now();
                 match msg {
                     Message::Text(text) => {
@@ -480,14 +496,17 @@ async fn handle_bridge_socket(state: Arc<AppState>, socket: WebSocket) {
                         }
                     }
                     Message::Pong(_) => {}
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        disconnect_reason = "client_close";
+                        break;
+                    }
                     _ => {}
                 }
             }
         }
     }
 
-    state.unregister_bridge(session_id).await;
+    state.unregister_bridge(session_id, disconnect_reason).await;
     writer.abort();
 }
 

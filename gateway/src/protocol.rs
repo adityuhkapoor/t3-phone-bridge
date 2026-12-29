@@ -118,6 +118,17 @@ pub enum PhoneToGateway {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayToPhone {
+    AgentState {
+        state: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        action: String,
+        #[serde(rename = "targetApp", default)]
+        target_app: String,
+        #[serde(default)]
+        ts: u64,
+    },
     HttpReq {
         id: String,
         method: String,

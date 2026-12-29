@@ -35,6 +35,7 @@ enum BridgeDefaults {
     static let callbackScheme = "t3bridge"
     static let ingestPort: UInt16 = 18101
     static let sessionDurationSeconds: TimeInterval = 30 * 60
+    static let refreshTokenLifetimeSeconds: TimeInterval = 7 * 24 * 60 * 60
     static let wdaPort: UInt16 = 8100
     static let rppairingPort: UInt16 = 49152
     static let lockdownPort: UInt16 = 62078
@@ -51,6 +52,8 @@ struct GatewayProfile: Identifiable, Codable, Equatable {
 enum BridgeSessionState: String, Codable, Equatable {
     case idle
     case connecting
+    case reconnecting
+    case authExpired = "auth_expired"
     case mountingDDI = "mounting_ddi"
     case launchingWDA = "launching_wda"
     case connected
@@ -61,23 +64,10 @@ enum BridgeSessionState: String, Codable, Equatable {
 
     var isRunning: Bool {
         switch self {
-        case .connecting, .mountingDDI, .launchingWDA, .connected, .active, .screenOnly:
+        case .connecting, .reconnecting, .authExpired, .mountingDDI, .launchingWDA, .connected, .active, .screenOnly:
             return true
         case .idle, .stopping, .error:
             return false
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .idle: return "Idle"
-        case .connecting: return "Connecting"
-        case .mountingDDI: return "Mounting DDI"
-        case .launchingWDA: return "Launching WDA"
-        case .connected, .active: return "Live"
-        case .screenOnly: return "Screen Only"
-        case .stopping: return "Stopping"
-        case .error: return "Error"
         }
     }
 }
@@ -96,6 +86,12 @@ struct BridgeStatusSnapshot: Codable, Equatable {
     var uptimeSec: UInt64
     var rttMs: UInt64?
     var lastError: String?
+    var agentState: String
+    var agentSummary: String
+    var agentAction: String
+    var agentTargetApp: String
+    var agentSeq: UInt64
+    var agentUpdatedMs: UInt64
 
     enum CodingKeys: String, CodingKey {
         case state
@@ -111,6 +107,12 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         case uptimeSec = "uptime_sec"
         case rttMs = "rtt_ms"
         case lastError = "last_error"
+        case agentState = "agent_state"
+        case agentSummary = "agent_summary"
+        case agentAction = "agent_action"
+        case agentTargetApp = "agent_target_app"
+        case agentSeq = "agent_seq"
+        case agentUpdatedMs = "agent_updated_ms"
     }
 
     init(
@@ -126,7 +128,13 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         httpProxied: UInt64 = 0,
         uptimeSec: UInt64 = 0,
         rttMs: UInt64? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        agentState: String = "idle",
+        agentSummary: String = "",
+        agentAction: String = "",
+        agentTargetApp: String = "",
+        agentSeq: UInt64 = 0,
+        agentUpdatedMs: UInt64 = 0
     ) {
         self.state = state
         self.transport = transport
@@ -141,6 +149,12 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         self.uptimeSec = uptimeSec
         self.rttMs = rttMs
         self.lastError = lastError
+        self.agentState = agentState
+        self.agentSummary = agentSummary
+        self.agentAction = agentAction
+        self.agentTargetApp = agentTargetApp
+        self.agentSeq = agentSeq
+        self.agentUpdatedMs = agentUpdatedMs
     }
 
     init(from decoder: Decoder) throws {
@@ -161,6 +175,18 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         rttMs = try? c.decode(UInt64.self, forKey: .rttMs)
         let err = try? c.decode(String.self, forKey: .lastError)
         lastError = (err?.isEmpty == true) ? nil : err
+        agentState = (try? c.decode(String.self, forKey: .agentState)) ?? "idle"
+        agentSummary = (try? c.decode(String.self, forKey: .agentSummary)) ?? ""
+        agentAction = (try? c.decode(String.self, forKey: .agentAction)) ?? ""
+        agentTargetApp = (try? c.decode(String.self, forKey: .agentTargetApp)) ?? ""
+        agentSeq = (try? c.decode(UInt64.self, forKey: .agentSeq)) ?? 0
+        agentUpdatedMs = (try? c.decode(UInt64.self, forKey: .agentUpdatedMs)) ?? 0
+    }
+
+    /// Identifies one agent event. `agentSeq` also advances when the gateway replays the same event
+    /// after a reconnect, so prefer the event's own timestamp.
+    var agentEventID: UInt64 {
+        agentUpdatedMs != 0 ? agentUpdatedMs : agentSeq
     }
 
     var parsedState: BridgeSessionState {
@@ -290,6 +316,8 @@ struct StoredAuthSession: Codable, Equatable {
     let jwt: String
     let gatewayWSSURL: String
     let issuedAt: Date
+    var refreshToken: String? = nil
+    var refreshExpiresAt: Date? = nil
 
     var expirationDate: Date? {
         let segments = jwt.split(separator: ".")
@@ -308,4 +336,35 @@ struct StoredAuthSession: Codable, Equatable {
         }
         return Date(timeIntervalSince1970: exp)
     }
+
+    func usableRefreshToken(at now: Date = Date()) -> String? {
+        guard let refreshToken, !refreshToken.isEmpty else { return nil }
+        if let refreshExpiresAt, refreshExpiresAt <= now { return nil }
+        return refreshToken
+    }
+
+    func isExpired(at now: Date = Date(), leeway: TimeInterval = 30) -> Bool {
+        guard let exp = expirationDate else { return false }
+        return now.addingTimeInterval(leeway) >= exp
+    }
+
+    func needsRefresh(at now: Date = Date(), fraction: Double = 0.75) -> Bool {
+        let ttl: TimeInterval
+        if let exp = expirationDate {
+            ttl = exp.timeIntervalSince(issuedAt)
+        } else {
+            ttl = BridgeDefaults.sessionDurationSeconds
+        }
+        guard ttl > 60 else { return true }
+        return now.timeIntervalSince(issuedAt) >= ttl * fraction
+    }
+}
+
+/// Whether the agent can actually touch this phone.
+enum ControlAccess: Equatable {
+    case off
+    case waiting
+    /// testmanagerd refused this process (error 41). One tap fixes it.
+    case needsAuthorization
+    case ready
 }

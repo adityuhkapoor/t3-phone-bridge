@@ -59,6 +59,8 @@ async fn wait_for_bridge_until(
     }
     loop {
         let notified = state.bridge_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(found) = pick(&*state.bridge.read().await) {
             return Some(found);
         }
@@ -66,6 +68,25 @@ async fn wait_for_bridge_until(
             return pick(&*state.bridge.read().await);
         }
     }
+}
+
+fn infer_action(path: &str) -> Option<&'static str> {
+    let path = path.trim_end_matches('/');
+    if path.ends_with("/status") || path.ends_with("/window/size") {
+        return None;
+    }
+    if path.ends_with("/apps/launch") || path.ends_with("/apps/activate") {
+        return Some("launch");
+    }
+    path.rsplit('/').find_map(|segment| match segment {
+        "screenshot" => Some("screenshot"),
+        "source" => Some("source"),
+        "tap" | "actions" => Some("tap"),
+        "drag" | "dragfromtoforduration" => Some("swipe"),
+        "keys" => Some("type"),
+        "homescreen" | "pressButton" => Some("home"),
+        _ => None,
+    })
 }
 
 async fn proxy_wda(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -120,6 +141,16 @@ async fn proxy_wda(State(state): State<Arc<AppState>>, req: Request) -> Response
         0
     } else {
         MAX_HANDOFF_RETRIES
+    };
+
+    let action_seq = match infer_action(parts.uri.path()) {
+        Some(verb) => Some(
+            state
+                .set_agent_state("acting", "", verb, "", Some(20))
+                .await
+                .seq,
+        ),
+        None => None,
     };
 
     let resp = loop {
@@ -192,6 +223,10 @@ async fn proxy_wda(State(state): State<Arc<AppState>>, req: Request) -> Response
         }
     };
 
+    if let Some(seq) = action_seq {
+        state.finish_agent_action(seq).await;
+    }
+
     let decoded_body = if resp.body_b64.is_empty() {
         Vec::new()
     } else {
@@ -231,4 +266,32 @@ async fn proxy_wda(State(state): State<Arc<AppState>>, req: Request) -> Response
     builder
         .body(Body::from(decoded_body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_action;
+
+    #[test]
+    fn recognizes_wda_actions_and_skips_polling() {
+        for (path, action) in [
+            ("/screenshot", "screenshot"),
+            ("/source", "source"),
+            ("/wda/tap/0", "tap"),
+            ("/actions", "tap"),
+            ("/wda/drag", "swipe"),
+            ("/wda/dragfromtoforduration", "swipe"),
+            ("/wda/keys", "type"),
+            ("/wda/apps/launch", "launch"),
+            ("/wda/apps/activate", "launch"),
+            ("/wda/homescreen", "home"),
+            ("/wda/pressButton", "home"),
+        ] {
+            assert_eq!(infer_action(path), Some(action));
+            assert_eq!(infer_action(&format!("/session/1{path}/")), Some(action));
+        }
+        for path in ["/status", "/session/1/window/size", "/unknown", "/tapOther"] {
+            assert_eq!(infer_action(path), None);
+        }
+    }
 }

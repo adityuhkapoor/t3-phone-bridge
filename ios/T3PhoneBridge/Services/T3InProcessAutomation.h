@@ -15,7 +15,7 @@ typedef void (^T3AutoStringCompletion)(NSString * _Nullable text, NSError * _Nul
 + (NSString *)lastAuthError;
 + (int)currentPID;
 + (NSString *)sessionIdentifier;
-+ (BOOL)enableAutomationMode:(NSError * _Nullable * _Nullable)error;
++ (BOOL)enableAutomationMode:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(enableAutomationMode());
 + (NSString *)lastStatusDetail;
 + (void)resetAuthorizationState;
 + (void)ensureSessionWithTimeout:(NSTimeInterval)timeout completion:(T3AutoVoidCompletion)completion;

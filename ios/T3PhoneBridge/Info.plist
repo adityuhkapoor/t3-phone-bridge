@@ -50,6 +50,10 @@
 	<string>Unlock your device pairing file and authorize remote debug sessions.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to local loopback pairing services (10.7.0.1 / bridge100) and receive ReplayKit frames on 127.0.0.1.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

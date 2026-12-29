@@ -5,6 +5,7 @@ use axum::serve::{Listener, ListenerExt};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -179,6 +180,9 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
     assert_eq!(st["wdaAuthorized"], true);
     assert_eq!(st["framesReceived"], 1);
     assert_eq!(st["syslogLines"], 2);
+    assert_eq!(st["wsConnects"], 1);
+    assert_eq!(st["authRejects"], 2);
+    assert_eq!(st["lastAuthError"], "invalid jwt signature");
 
     let frame_res = client
         .get(format!("http://{ctl_addr}/frame.jpg"))
@@ -247,7 +251,7 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
                         let pong = serde_json::to_string(&PhoneToGateway::Pong { ts }).unwrap();
                         ws_tx.send(Message::Text(pong.into())).await.unwrap();
                     }
-                    GatewayToPhone::Pong { .. } => {}
+                    GatewayToPhone::Pong { .. } | GatewayToPhone::AgentState { .. } => {}
                 }
             }
         }
@@ -499,6 +503,7 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     });
 
     // ws1 receives the request but stalls (does not reply) as phone switches to 5G.
+    expect_activity(&mut ws1_rx, "acting", "tap").await;
     let _req_on_ws1 = tokio::time::timeout(Duration::from_secs(2), ws1_rx.next())
         .await
         .unwrap()
@@ -509,6 +514,7 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     let (ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut ws2_tx, mut ws2_rx) = ws2.split();
 
+    expect_activity(&mut ws2_rx, "acting", "tap").await;
     let req_on_ws2 = tokio::time::timeout(Duration::from_secs(2), ws2_rx.next())
         .await
         .unwrap()
@@ -560,6 +566,8 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
             .unwrap()
     });
 
+    expect_activity(&mut ws2_rx, "cooking", "").await;
+    expect_activity(&mut ws2_rx, "acting", "tap").await;
     let _req_on_ws2_drop = tokio::time::timeout(Duration::from_secs(2), ws2_rx.next())
         .await
         .unwrap()
@@ -571,6 +579,7 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
 
     let (ws3, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut ws3_tx, mut ws3_rx) = ws3.split();
+    expect_activity(&mut ws3_rx, "acting", "tap").await;
     let req_on_ws3 = tokio::time::timeout(Duration::from_secs(2), ws3_rx.next())
         .await
         .unwrap()
@@ -607,14 +616,17 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     assert_eq!(tap_drop_json["value"]["via"], "ws3");
 
     // 4. If ws3 drops and never reconnects within wda_hold (800ms), returns 502 cleanly.
+    let client_c3 = client.clone();
     let tap_fail_task = tokio::spawn(async move {
-        client
+        client_c3
             .post(format!("http://{wda_addr}/session/s3/wda/tap/0"))
             .json(&serde_json::json!({ "x": 1, "y": 2 }))
             .send()
             .await
             .unwrap()
     });
+    expect_activity(&mut ws3_rx, "cooking", "").await;
+    expect_activity(&mut ws3_rx, "acting", "tap").await;
     let _req_on_ws3_fail = tokio::time::timeout(Duration::from_secs(2), ws3_rx.next())
         .await
         .unwrap()
@@ -631,6 +643,281 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     let fail_json: serde_json::Value = fail_resp.json().await.unwrap();
     assert_eq!(fail_json["error"], "Phone bridge closed before responding");
 
+    let final_st: serde_json::Value = client
+        .get(format!("http://{ctl_addr}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_st["bridgeConnected"], false);
+    assert_eq!(final_st["wsConnects"], 3);
+    assert_eq!(final_st["wsReplacements"], 1);
+    assert_eq!(final_st["wsDisconnects"], 2);
+    assert!(final_st["lastDisconnectReason"].is_string());
+    assert!(final_st["lastDisconnectAgeMs"].is_u64());
+
     drop(ws1_tx);
     drop(ws1_rx);
+}
+
+type PhoneSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_json(rx: &mut futures_util::stream::SplitStream<PhoneSocket>) -> Value {
+    let msg = tokio::time::timeout(Duration::from_secs(2), rx.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+async fn expect_activity(
+    rx: &mut futures_util::stream::SplitStream<PhoneSocket>,
+    state: &str,
+    verb: &str,
+) -> Value {
+    let msg = next_json(rx).await;
+    assert_eq!(msg["type"], "agent_state");
+    assert_eq!(msg["state"], state);
+    assert_eq!(msg["action"], verb);
+    assert!(msg["ts"].as_u64().unwrap() > 0);
+    msg
+}
+
+#[tokio::test]
+async fn refresh_rotates_both_tokens_and_only_access_opens_bridge() {
+    let (public, _, _, app) = spawn_gateway(Some("1234")).await;
+    let client = reqwest::Client::new();
+    let pin: Value = client
+        .post(format!("http://{public}/auth/pin"))
+        .json(&json!({"pin": "1234"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let refresh = pin["refresh"].as_str().unwrap();
+    assert!(pin["redirectUrl"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("&refresh={refresh}")));
+    let claims = app.auth.verify_refresh_or_access(refresh).unwrap();
+    assert_eq!(claims.exp - claims.iat, 604_800);
+    assert_eq!(claims.typ.as_deref(), Some("refresh"));
+    let ws = &app.config.gateway_wss_url;
+    let rejected = tokio_tungstenite::connect_async(format!("{ws}?token={refresh}")).await;
+    assert!(
+        matches!(rejected, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401)
+    );
+
+    let url = format!("http://{public}/auth/refresh");
+    let mut pair = pin;
+    for bearer in [false, true] {
+        let request = client.post(&url);
+        let request = if bearer {
+            request.bearer_auth(pair["refresh"].as_str().unwrap())
+        } else {
+            request.json(&json!({"refresh": pair["refresh"]}))
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let next: Value = response.json().await.unwrap();
+        assert_ne!(next["jwt"], pair["jwt"]);
+        assert_ne!(next["refresh"], pair["refresh"]);
+        assert_eq!(next["gateway"], *ws);
+        assert_eq!(next["expiresInSec"], 1800);
+        assert_eq!(next["refreshExpiresInSec"], 604_800);
+        let rotated = app
+            .auth
+            .verify_refresh_or_access(next["refresh"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(rotated.sub, claims.sub);
+        assert_eq!(rotated.exp - rotated.iat, 604_800);
+        assert_eq!(rotated.typ.as_deref(), Some("refresh"));
+        pair = next;
+    }
+    let token = pair["jwt"].as_str().unwrap();
+    assert_eq!(app.auth.verify_jwt(token).unwrap().sub, claims.sub);
+    let _phone = tokio_tungstenite::connect_async(format!("{ws}?token={token}"))
+        .await
+        .unwrap();
+    let bad = client
+        .post(&url)
+        .json(&json!({"refresh": "bad"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+}
+
+#[tokio::test]
+async fn agent_control_pushes_snapshot_and_replays_on_reconnect() {
+    let (_, _, ctl, app) = spawn_gateway(None).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{ctl}/agent-state");
+    let ws = format!(
+        "{}?token={}",
+        app.config.gateway_wss_url,
+        app.auth.mint_jwt("test").unwrap()
+    );
+    let (phone, _) = tokio_tungstenite::connect_async(&ws).await.unwrap();
+    let (_tx, mut rx) = phone.split();
+    let bad = client
+        .post(&url)
+        .json(&json!({"state":"invalid"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let update = json!({"state":"needs_user","summary":"Choose a date","action":"tap","targetApp":"Calendar"});
+    let response = client.post(&url).json(&update).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let saved: Value = response.json().await.unwrap();
+    let frame = expect_activity(&mut rx, "needs_user", "tap").await;
+    let current: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(saved, current);
+    assert_eq!(saved["seq"], 1);
+    assert_eq!(saved["updatedAtMs"], frame["ts"]);
+    assert!(saved.get("decayGen").is_none());
+    let status: Value = client
+        .get(format!("http://{ctl}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (field, key) in [
+        ("state", "agentState"),
+        ("summary", "agentSummary"),
+        ("action", "agentAction"),
+        ("targetApp", "agentTargetApp"),
+    ] {
+        assert_eq!(frame[field], update[field]);
+        assert_eq!(saved[field], update[field]);
+        assert_eq!(status[key], update[field]);
+    }
+    assert_eq!(status["agentUpdatedAtMs"], frame["ts"]);
+    assert_eq!(status["agentSeq"], saved["seq"]);
+    let (second, _) = tokio_tungstenite::connect_async(&ws).await.unwrap();
+    let (_tx2, mut rx2) = second.split();
+    assert_eq!(next_json(&mut rx2).await, frame);
+}
+
+#[tokio::test]
+async fn wda_feedback_skips_health_checks_and_respects_explicit_overrides() {
+    let (_, wda, ctl, app) = spawn_gateway(None).await;
+    let ws = format!(
+        "{}?token={}",
+        app.config.gateway_wss_url,
+        app.auth.mint_jwt("test").unwrap()
+    );
+    let (phone, _) = tokio_tungstenite::connect_async(ws).await.unwrap();
+    let (mut tx, mut rx) = phone.split();
+    let client = reqwest::Client::new();
+    for (path, verb, explicit) in [
+        ("/status", "", None),
+        ("/session/1/window/size", "", None),
+        ("/screenshot?format=png", "screenshot", None),
+        ("/wda/tap/0", "tap", None),
+        ("/source", "source", Some("needs_user")),
+        ("/actions", "tap", Some("done")),
+    ] {
+        let url = format!("http://{wda}{path}");
+        let request = if verb == "tap" {
+            client.post(url)
+        } else {
+            client.get(url)
+        };
+        let call = tokio::spawn(request.send());
+        if !verb.is_empty() {
+            expect_activity(&mut rx, "acting", verb).await;
+        }
+        let req = next_json(&mut rx).await;
+        assert_eq!(req["type"], "http_req");
+        assert_eq!(req["path"], path);
+        if let Some(state) = explicit {
+            client
+                .post(format!("http://{ctl}/agent-state"))
+                .json(&json!({"state":state}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            expect_activity(&mut rx, state, "").await;
+        }
+        let resp = json!({"type":"http_resp", "id":req["id"], "status":200});
+        tx.send(Message::Text(resp.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(call.await.unwrap().unwrap().status(), 200);
+        let snapshot = app.agent_snapshot().await;
+        if let Some(expected) = explicit {
+            assert_eq!(snapshot.state, expected);
+        } else if verb.is_empty() {
+            assert_eq!(snapshot.seq, 0);
+        } else {
+            expect_activity(&mut rx, "cooking", "").await;
+            assert_eq!(snapshot.state, "cooking");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_decay_is_debounced_and_old_actions_cannot_override_newer_updates() {
+    let (_, _, _, app) = spawn_gateway(None).await;
+    let advance = |secs| async move {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::task::yield_now().await;
+    };
+    let first = app.set_agent_state("acting", "", "tap", "", Some(20)).await;
+    let second = app
+        .set_agent_state("acting", "", "type", "", Some(20))
+        .await;
+    app.finish_agent_action(first.seq).await;
+    assert_eq!(app.agent_snapshot().await.action, "type");
+    app.finish_agent_action(second.seq).await;
+    advance(14).await;
+    assert_eq!(app.agent_snapshot().await.state, "cooking");
+    advance(2).await;
+    assert_eq!(app.agent_snapshot().await.state, "idle");
+    app.set_agent_state("cooking", "", "", "", Some(45)).await;
+    advance(30).await;
+    app.set_agent_state("cooking", "", "", "", Some(45)).await;
+    advance(30).await;
+    assert_eq!(app.agent_snapshot().await.state, "cooking");
+    advance(16).await;
+    assert_eq!(app.agent_snapshot().await.state, "idle");
+    for state in ["needs_user", "done", "idle"] {
+        app.set_agent_state("cooking", "", "", "", Some(45)).await;
+        let saved = app.set_agent_state(state, "", "", "", None).await;
+        advance(46).await;
+        assert_eq!(app.agent_snapshot().await.seq, saved.seq);
+    }
+}
+
+#[tokio::test]
+async fn congested_socket_eventually_receives_latest_activity() {
+    use t3_bridge_gateway::state::SocketCommand;
+    let (_, _, _, app) = spawn_gateway(None).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.register_bridge(tx).await;
+    let first = app.set_agent_state("acting", "", "tap", "", None).await;
+    app.set_agent_state("cooking", "", "", "", None).await;
+    let last = app.set_agent_state("needs_user", "", "", "", None).await;
+    assert!(last.updated_at_ms > first.updated_at_ms);
+    assert!(
+        matches!(rx.recv().await, Some(SocketCommand::Send(GatewayToPhone::AgentState { state, .. })) if state == "acting")
+    );
+    let latest = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(latest, Some(SocketCommand::Send(GatewayToPhone::AgentState { state, .. })) if state == "needs_user")
+    );
 }
