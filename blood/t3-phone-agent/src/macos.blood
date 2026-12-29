@@ -9,7 +9,10 @@ pub shareable extern service AudioSys {
     fn audio_source() -> i32 = "t3pa_sys_audio_source";
     fn ring_test() -> i32 = "t3pa_sys_ring_test";
     fn hook(path: [u8], input: [u8]) -> u64 = "t3pa_sys_hook";
-    fn render(text: [u8]) -> u64 = "t3pa_sys_render";
+    fn tts_stream_test() -> i32 = "t3pa_sys_tts_stream_test";
+    fn tts_stream_start(text: [u8]) -> i32 = "t3pa_sys_tts_stream_start";
+    fn tts_stream_pop(mut dst: [u8]) -> i32 = "t3pa_sys_tts_stream_pop";
+    fn tts_stream_stop() = "t3pa_sys_tts_stream_stop";
     fn rtp_input(pcm: [u8]) -> i32 = "t3pa_sys_rtp_input";
     fn doctor() -> u64 = "t3pa_sys_doctor";
     fn speech_probe(mode: i32) -> i64 = "t3pa_sys_speech_probe";
@@ -110,12 +113,34 @@ pub fn audio_source() -> str needs { AudioSys } {
     match AudioSys.audio_source() { 1i32 => "tap", 2i32 => "mic", _ => "none" }
 }
 
+pub enum SpeechFrame {
+    Pending
+    Pcm { data: Vec<u8> }
+    Done
+    Failed
+}
+
+pub fn speech_frame() -> SpeechFrame needs { AudioSys } {
+    let b = std.bytes.Bytes.zeroed(320u64)
+    let n = AudioSys.tts_stream_pop(mut b.slice_mut(0u64,320u64))
+    if n == 320i32 { return .Pcm { data: std.bytes.Bytes.into_vec(move b) } }
+    if n == 0i32 { return .Pending }
+    if n == -1i32 { return .Done }
+    .Failed
+}
+
+// Offline fixtures only. Live RTP consumes speech_frame directly.
 pub fn render(text: str) -> Vec<u8> needs { AudioSys } {
-    let handle = AudioSys.render(text)
-    if handle == 0u64 { return [] }
-    defer AudioSys.buf_free(handle)
-    let n = AudioSys.buf_len(handle)
-    let b = std.bytes.Bytes.zeroed(n)
-    AudioSys.buf_copy(handle,mut b.slice_mut(0u64,n))
-    std.bytes.Bytes.into_vec(move b)
+    if AudioSys.tts_stream_start(text) == 0i32 { return [] }
+    defer AudioSys.tts_stream_stop()
+    let out = std.bytes.Bytes.with_capacity(32000u64)
+    while true {
+        match speech_frame() {
+            .Pcm { data } => { out.push_bytes(data.view_of()) }
+            .Pending => ()
+            .Done => { break }
+            .Failed => { return [] }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
 }

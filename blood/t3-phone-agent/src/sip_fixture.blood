@@ -16,7 +16,8 @@ priv fn respond() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.
     defer std.sys.Net.close_quiet(move rtp)
     let port = std.sys.Net.local_port(sig)?
     let audio = t3_phone_agent.macos.render("Please press one for English.")
-    if audio.is_empty() { return false }
+    let voice = t3_phone_agent.sip_probe.voiced(t3_phone_agent.macos.render("Oh, press zero for an operator."))
+    if audio.is_empty() || voice.is_empty() { return false }
     std.sys.Stdio.write_out("${port}\n")?
     if !t3_phone_agent.http.wait_readable(sig.borrow().raw_fd(),15000u64) { return false }
     let b = std.bytes.Bytes.with_capacity(8192u64)
@@ -42,15 +43,47 @@ priv fn respond() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.
     let tx = t3_phone_agent.sip_rtp.Stream { ssrc: 9u32, seq: 5u16, timestamp: 160u32 }
     let events = t3_phone_agent.sip_rtp.Events {}
     let frame = 0u64
-    while frame < 500u64 {
+    let expected = "17262626"
+    let received = 0u64
+    let overlap = 0u64
+    while frame < 700u64 {
         let .Some(data) = t3_phone_agent.sip_rtp.receive(rtp,remote.addr,2000u64) else { return false }
         let .Some(packet) = t3_phone_agent.sip_rtp.unpack(data) else { return false }
         let start = frame*320u64
         let pcm = if start+320u64 <= audio.len() { audio.slice(start,start+320u64) } else { Vec.filled(320u64,0u8) }
+        // Talk during the secret batch too. Every event must still
+        // arrive in order.
+        if received >= 2u64 && packet.pt == 101u8 && overlap < 640u64 {
+            pcm = voice.slice(overlap,overlap+320u64)
+            overlap = overlap+320u64
+        }
         let wire = tx.audio(pcm,false,frame == 0u64)
         if !t3_phone_agent.sip_rtp.send(rtp,remote.addr,wire.view_of()) { return false }
-        if events.feed(packet) is .Some(key) && key == 49u8 {
-            std.sys.Stdio.write_out("heard-key\n")?
+        if events.feed(packet) is .Some(key) {
+            if received >= expected.len() || key != expected.byte(received) { return false }
+            received = received+1u64
+            if received == 1u64 { std.sys.Stdio.write_out("heard-key\n")? }
+            if received == 2u64 { std.sys.Stdio.write_out("heard-manual\n")? }
+            if received == expected.len() { break }
+        }
+        frame = frame+1u64
+    }
+    if received != expected.len() || overlap != 640u64 { return false }
+    std.sys.Stdio.write_out("heard-secret\n")?
+    let ns = t3_phone_agent.sip_probe.interrupt(rtp,remote.addr,mut tx,voice)
+    if ns == 0u64 || ns >= 100000000u64 { return false }
+    std.sys.Stdio.write_out("wireStopMs ${ns.to_f64()/1000000.0}\n")?
+    // The interruption itself contains the next instruction. Require
+    // the agent to recognize and act on it without replaying the prompt.
+    frame = 0u64
+    while frame < 200u64 {
+        let .Some(data) = t3_phone_agent.sip_rtp.receive(rtp,remote.addr,2000u64) else { return false }
+        let .Some(packet) = t3_phone_agent.sip_rtp.unpack(data) else { return false }
+        let wire = tx.audio(Vec.filled(320u64,0u8),false,false)
+        if !t3_phone_agent.sip_rtp.send(rtp,remote.addr,wire.view_of()) { return false }
+        if events.feed(packet) is .Some(key) {
+            if key != 48u8 { return false }
+            std.sys.Stdio.write_out("heard-followup\n")?
             let .Some(bye) = t3_phone_agent.sip_rtp.read_sip(sig,peer,8000u64) else { return false }
             return bye.method == "BYE" && t3_phone_agent.sip_rtp.send(sig,peer,t3_phone_agent.sip_rtp.reply(bye,200u64,"ivr","",""))
         }

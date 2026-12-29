@@ -25,7 +25,7 @@ pub fn choose(mut m: t3_phone_agent.ivr.Machine, pb: t3_phone_agent.ivr.IvrPlayb
 {
     if idx is .Some(i) { return .Some(pb.rules[i].action.clone()) }
     if !m.unmatched || hook.is_empty() || !m.status.is_empty() { return .None }
-    if m.actions.len().to_i64() >= pb.limit { m.status = "loop_breaker"; return .None }
+    if (m.actions.len()-m.manual_count).to_i64() >= pb.limit { m.status = "loop_breaker"; return .None }
     let safe = t3_phone_agent.vault.hook_prompt(v,prompt)
     let input = "{\"prompt\":${std.json.encode(safe)}}\n"
     let raw = t3_phone_agent.macos.take_buf(t3_phone_agent.macos.AudioSys.hook(hook,input)) ?? ""

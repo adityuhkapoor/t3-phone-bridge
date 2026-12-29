@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <os/lock.h>
 #include <poll.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -698,26 +699,168 @@ static NSMutableData *render(NSString *text, double *sampleRate) {
     return samples;
 }
 
-uint64_t t3pa_sys_render(const uint8_t *ptr, uint64_t len) {
+// One writer (AVSpeechSynthesizer) and one 20 ms RTP consumer. Retain
+// fractional resampling phase across chunks, including at 22.05 kHz.
+#define TTS_FRAME 160
+#define TTS_CAPACITY (TTS_FRAME * 500)
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t space;
+    uint64_t epoch, head, tail;
+    double phase, sum;
+    unsigned count;
+    BOOL active, done, error;
+    int64_t lastProgress;
+    int16_t pcm[TTS_CAPACITY];
+} speech = { .lock = PTHREAD_MUTEX_INITIALIZER, .space = PTHREAD_COND_INITIALIZER };
+static AVSpeechSynthesizer *writer;
+
+void t3pa_sys_tts_stream_stop(void) {
     @autoreleasepool {
-        double rate = 0;
-        NSMutableData *samples = render(t3pa_nsstring(ptr, len), &rate);
-        if (!samples) return 0;
-        const float *p = samples.bytes;
-        size_t count = samples.length/sizeof(float);
-        size_t frames = (size_t)(count * 8000 / rate);
-        NSMutableData *pcm = [NSMutableData dataWithLength:((frames+159)/160)*320];
-        int16_t *out = pcm.mutableBytes;
-        for (size_t i = 0; i < frames; ++i) {
-            size_t a = i * count / frames, b = (i+1) * count / frames;
-            float sum = 0;
-            for (size_t k = a; k < b; ++k) sum += p[k];
-            out[i] = (int16_t)(fminf(1, fmaxf(-1, sum/(b-a))) * 32767);
+        pthread_mutex_lock(&speech.lock);
+        ++speech.epoch;
+        speech.active = NO;
+        speech.head = speech.tail = speech.count = 0;
+        speech.phase = speech.sum = 0;
+        memset_s(speech.pcm, sizeof(speech.pcm), 0, sizeof(speech.pcm));
+        pthread_cond_broadcast(&speech.space);
+        pthread_mutex_unlock(&speech.lock);
+        // Never hold the ring lock across AVFoundation calls. A late
+        // callback from this utterance cannot write into its successor.
+        [writer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        writer = nil;
+    }
+}
+
+static void appendSpeech(AVAudioPCMBuffer *b, uint64_t epoch) {
+    const float *p = b.floatChannelData ? b.floatChannelData[0] : NULL;
+    double rate = b.format.sampleRate;
+    unsigned n = b.frameLength;
+    BOOL valid = p && b.format.channelCount == 1 && rate >= 8000;
+    pthread_mutex_lock(&speech.lock);
+    if (speech.epoch == epoch && !speech.done && !speech.error) {
+        if (!n) {
+            speech.done = YES;
+            speech.error = !speech.head;
+        } else if (!valid) {
+            speech.error = YES;
+        } else {
+            for (unsigned i = 0; i < n; ++i) {
+                // Backpressure only the producer. The RTP clock never
+                // waits for synthesis, even when the ring runs dry.
+                while (speech.head - speech.tail == TTS_CAPACITY && speech.epoch == epoch) {
+                    if (pthread_main_np()) { speech.error = YES; break; }
+                    pthread_cond_wait(&speech.space, &speech.lock);
+                }
+                if (speech.epoch != epoch || speech.error) break;
+                speech.sum += p[i];
+                ++speech.count;
+                speech.phase += 8000;
+                if (speech.phase < rate) continue;
+                speech.phase -= rate;
+                double sample = speech.sum / speech.count;
+                speech.pcm[speech.head++ % TTS_CAPACITY] = (int16_t)(fmin(1, fmax(-1, sample)) * 32767);
+                speech.sum = 0;
+                speech.count = 0;
+            }
         }
-        uint64_t result = t3pa_buf_alloc_bytes(out, pcm.length, 1);
-        memset_s(out, pcm.length, 0, pcm.length);
-        memset_s(samples.mutableBytes, samples.length, 0, samples.length);
+    }
+    pthread_mutex_unlock(&speech.lock);
+}
+
+int32_t t3pa_sys_tts_stream_start(const uint8_t *ptr, uint64_t len) {
+    @autoreleasepool {
+        NSString *text = t3pa_nsstring(ptr, len);
+        if (!text.length || writer) return 0;
+        writer = [AVSpeechSynthesizer new];
+        if (!writer) return 0;
+        AVSpeechUtterance *line = [AVSpeechUtterance speechUtteranceWithString:text];
+        line.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+        pthread_mutex_lock(&speech.lock);
+        uint64_t epoch = ++speech.epoch;
+        speech.active = YES;
+        speech.done = speech.error = NO;
+        speech.lastProgress = nowMs();
+        pthread_mutex_unlock(&speech.lock);
+        [writer writeUtterance:line toBufferCallback:^(AVAudioBuffer *audio) {
+            appendSpeech((AVAudioPCMBuffer *)audio, epoch);
+        }];
+        return 1;
+    }
+}
+
+// 320 bytes, 0 while priming, -1 for EOF, -2 for failure. The final
+// short frame alone is padded. Never expose a partial frame on underrun.
+int32_t t3pa_sys_tts_stream_pop(uint8_t *dst, uint64_t len) {
+    @autoreleasepool {
+        if (!dst || len != TTS_FRAME * sizeof(int16_t)) return -2;
+        pump();
+        int64_t now = nowMs();
+        int32_t result = 0;
+        pthread_mutex_lock(&speech.lock);
+        size_t available = speech.head - speech.tail;
+        if (speech.error || !speech.active) result = -2;
+        else if (!available && speech.done) result = -1;
+        else if (available >= TTS_FRAME || speech.done) {
+            // Both capacity and all non-final reads are frame aligned.
+            size_t count = MIN(available, TTS_FRAME);
+            int16_t *src = speech.pcm + speech.tail % TTS_CAPACITY;
+            size_t bytes = count * sizeof(*src);
+            memcpy(dst, src, bytes);
+            memset(dst + bytes, 0, len - bytes);
+            memset_s(src, bytes, 0, bytes);
+            speech.tail += count;
+            speech.lastProgress = now;
+            pthread_cond_signal(&speech.space);
+            result = (int32_t)len;
+        } else if (now - speech.lastProgress > 6000) result = -2;
+        pthread_mutex_unlock(&speech.lock);
         return result;
+    }
+}
+
+// Test the actual callback and consumer without depending on selected
+// system voices. Split a frame across chunks and across the ring boundary.
+int32_t t3pa_sys_tts_stream_test(void) {
+    @autoreleasepool {
+        AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:22050 channels:1];
+        AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:441];
+        if (!b || writer) return 0;
+        b.frameLength = 441;
+        for (unsigned i = 0; i < 441; ++i) b.floatChannelData[0][i] = 0.5f;
+        pthread_mutex_lock(&speech.lock);
+        uint64_t epoch = ++speech.epoch;
+        speech.head = speech.tail = TTS_CAPACITY - TTS_FRAME;
+        speech.active = YES;
+        speech.error = speech.done = NO;
+        speech.lastProgress = nowMs();
+        pthread_mutex_unlock(&speech.lock);
+        int16_t frame[TTS_FRAME];
+        b.frameLength = 220;
+        appendSpeech(b, epoch);
+        BOOL ok = t3pa_sys_tts_stream_pop((uint8_t *)frame, sizeof(frame)) == 0;
+        b.frameLength = 224;
+        appendSpeech(b, epoch);
+        ok &= t3pa_sys_tts_stream_pop((uint8_t *)frame, sizeof(frame)) == sizeof(frame);
+        for (unsigned i = 0; i < TTS_FRAME; ++i) ok &= frame[i] == 16383;
+        b.frameLength = 0;
+        appendSpeech(b, epoch);
+        ok &= t3pa_sys_tts_stream_pop((uint8_t *)frame, sizeof(frame)) == sizeof(frame);
+        ok &= frame[0] == 16383;
+        for (unsigned i = 1; i < TTS_FRAME; ++i) ok &= !frame[i];
+        ok &= t3pa_sys_tts_stream_pop((uint8_t *)frame, sizeof(frame)) == -1;
+        pthread_mutex_lock(&speech.lock);
+        speech.done = NO;
+        pthread_mutex_unlock(&speech.lock);
+        b.frameLength = 441;
+        appendSpeech(b, epoch);
+        t3pa_sys_tts_stream_stop();
+        appendSpeech(b, epoch);
+        pthread_mutex_lock(&speech.lock);
+        ok &= !speech.head && !speech.tail && !speech.count && !speech.phase && !speech.sum;
+        for (unsigned i = 0; i < TTS_CAPACITY; ++i) ok &= !speech.pcm[i];
+        pthread_mutex_unlock(&speech.lock);
+        return ok;
     }
 }
 

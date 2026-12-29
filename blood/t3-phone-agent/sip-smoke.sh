@@ -21,24 +21,48 @@ done
 port=$(head -1 "$dir/state")
 [[ $port == <-> && $port -gt 0 ]] || exit 1
 export T3_PHONE_SIP_PEER="127.0.0.1:$port" T3_PHONE_SIP_LOCAL=127.0.0.1 T3_PHONE_SIP_USER=fixture
-echo '{"sip_password":"test"}' >"$dir/bundle"
-{
-    echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_start","arguments":{"playbook":"ivr-navigator","async":true}}}'
-    for i in {1..75}; do
-        sleep 0.2
+echo '{"sip_password":"test","pin":"262626"}' >"$dir/bundle"
+poll_until() {
+    for i in {1..100}; do
+        sleep 0.15
         echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_status"}}'
-        if grep -q heard-key "$dir/state"; then break; fi
+        if grep -q "$1" "$dir/state"; then return; fi
         kill -0 "$server" 2>/dev/null || break
     done
-    echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_hangup"}}'
-    sleep 0.5
-    echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"call_status"}}'
-} | .build/t3-phone-agent mcp --sip --secrets-file "$dir/bundle" --dial 0000000 --timeout-sec 12 >"$dir/rpc"
+    cat "$dir/state" >&2
+    tail -2 "$dir/rpc" >&2
+    return 1
+}
+{
+    echo '{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"call_send_dtmf","arguments":{"digits":"7"}}}'
+    echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_start","arguments":{"playbook":"ivr-navigator","async":true}}}'
+    poll_until heard-key
+    echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_send_dtmf","arguments":{"digits":"7"}}}'
+    echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"call_send_secret_dtmf","arguments":{"slot":"pin"}}}'
+    echo '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_speak","arguments":{"text":"I would like to check the status of an appointment for tomorrow morning."}}}'
+    poll_until heard-followup
+    echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"call_hangup"}}'
+    for i in {1..30}; do
+        sleep 0.1
+        echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"call_status"}}'
+        if grep -q hung_up "$dir/rpc"; then break; fi
+    done
+} | .build/t3-phone-agent mcp --sip --secrets-file "$dir/bundle" --dial 0000000 --timeout-sec 20 >"$dir/rpc"
+grep -q no_active_call "$dir/rpc"
 grep -q accepted "$dir/rpc"
-grep -q 'active\\"\:true' "$dir/rpc"
-grep -q 'rtp' "$dir/rpc"
-grep -q heard-key "$dir/state" || { tail -2 "$dir/rpc"; exit 1; }
-grep -q hung_up "$dir/rpc" || { tail -2 "$dir/rpc"; exit 1; }
+grep -F 'active\":true' "$dir/rpc" | grep -q 'rtp'
+for id in 3 4 5; do
+    grep -F "\"id\":$id," "$dir/rpc" | grep -Fq '{\"ok\":true,\"status\":\"queued\"}'
+done
+for event in heard-key heard-manual heard-secret wireStopMs heard-followup; do
+    grep -q "$event" "$dir/state"
+done
+grep -F 'active\":true' "$dir/rpc" | grep -Fq 'bargeIns\":1,'
+grep -q hangup_requested "$dir/rpc"
+tail -1 "$dir/rpc" | grep -F 'active\":false' | grep -F 'bargeIns\":1,' | grep -q hung_up
+tail -1 "$dir/rpc" | grep -Fq '\"manual_dtmf\",\"manual_dtmf_secret\",\"manual_speak\"'
+! grep -qE '262626|appointment' "$dir/rpc" || exit 1
 wait "$server"
 server=''
-echo "ok: Digest REGISTER, async call, local RTP speech recognition, keypad response, status and hangup"
+grep wireStopMs "$dir/state"
+echo "ok: Digest REGISTER, async RTP, queued keypad, secret and speech, barge-in, recognized interruption, status and hangup"

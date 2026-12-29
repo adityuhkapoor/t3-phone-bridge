@@ -229,6 +229,7 @@ pub struct Packet {
     pub pt: u8,
     pub marker: bool,
     pub payload: Vec<u8>,
+    pub arrival: u64 = 0u64,
 }
 
 priv fn Stream.header(mut tx: Stream, pt: u8, marker: bool) -> std.bytes.Bytes {
@@ -328,6 +329,7 @@ pub struct Jitter {
     pub ssrc: u32,
     pub queue: Vec<Packet> = [],
     pub losses: u64 = 0u64,
+    pub arrival: u64 = 0u64,
 }
 
 pub fn Jitter.insert(mut j: Jitter, p: Packet) -> bool {
@@ -358,6 +360,7 @@ pub fn Jitter.pop(mut j: Jitter) -> Option<Packet> {
 
 pub fn Jitter.play(mut j: Jitter, mut events: Events) -> (Vec<u8>,Option<u8>) {
     if j.pop() is .Some(p) {
+        j.arrival = p.arrival
         if p.pt != 101u8 { return (p.pcm(),.None) }
         return (Vec.filled(320u64,0u8),events.feed(p))
     }
@@ -589,45 +592,93 @@ pub fn establish(fd: std.os.Fd, cfg: Route, mut d: Dialog, method: str, offer: s
     .None
 }
 
-priv fn outbound(action: t3_phone_agent.ivr.IvrAction, vault: t3_phone_agent.vault.SecretVault,
-    mut tx: Stream, remote: Media, inband: bool) -> Vec<Vec<u8>> needs { t3_phone_agent.macos.AudioSys }
+// Only digit batches are prepacketized. Speech advances the RTP clock
+// one frame at a time so cancellation never skips timestamps or sequence IDs.
+priv struct Playback {
+    waiting: Vec<Vec<u8>> = [],
+    cursor: u64 = 0u64,
+    playing_speech: bool = false,
+    first: bool = false,
+}
+
+priv fn Playback.playing_dtmf(p: Playback) -> bool { p.cursor < p.waiting.len() }
+
+priv fn Playback.stop(mut p: Playback) needs { t3_phone_agent.macos.AudioSys } {
+    if p.playing_speech { t3_phone_agent.macos.AudioSys.tts_stream_stop() }
+    p = Playback {}
+}
+
+priv fn Playback.start(mut p: Playback, action: t3_phone_agent.ivr.IvrAction,
+    vault: t3_phone_agent.vault.SecretVault, mut tx: Stream, remote: Media, inband: bool) -> bool
+    needs { t3_phone_agent.macos.AudioSys }
 {
-    let packets: Vec<Vec<u8>> = []
+    if p.playing_dtmf() { return false }
+    p.stop()
     let keys = ""
     let phrase = ""
     match action {
         .Dtmf { digits } => { keys = digits.clone() }
         .DtmfSecret { slot, suffix } => {
-            let .Some(value) = vault.get(slot) else { return [] }
+            let .Some(value) = vault.get(slot) else { return false }
+            if !t3_phone_agent.vault.numeric(value) { return false }
             keys = "${t3_phone_agent.vault.digits_only(value)}${suffix}"
         }
         .Speak { text } => { phrase = text.clone() }
         .SpeakSecret { slot, as_digits } => {
-            let .Some(value) = vault.get(slot) else { return [] }
+            let .Some(value) = vault.get(slot) else { return false }
             phrase = if as_digits { t3_phone_agent.vault.spoken_digits(value) } else { value }
         }
-        _ => { return [] }
+        .Wait => { return true }
+        _ => { return false }
+    }
+    if !phrase.is_empty() {
+        p.playing_speech = t3_phone_agent.macos.AudioSys.tts_stream_start(phrase) != 0i32
+        p.first = true
+        return p.playing_speech
     }
     let i = 0u64
-    if !keys.is_empty() && remote.events && !inband {
+    if remote.events && !inband {
         while i < keys.len() {
             let batch = tx.event(keys.byte(i))
             let j = 0u64
-            while j < batch.len() { packets.push(batch[j].clone()); j = j+1u64 }
+            while j < batch.len() { p.waiting.push(batch[j].clone()); j = j+1u64 }
             i = i+1u64
         }
-        return packets
+    } else {
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(keys,8000u64,120u64,100u64,0.5)
+        while i+320u64 <= pcm.len() {
+            p.waiting.push(tx.audio(pcm.slice(i,i+320u64),remote.alaw,i == 0u64))
+            i = i+320u64
+        }
     }
-    let pcm = if !keys.is_empty() { t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(keys,8000u64,120u64,100u64,0.5) }
-        else { t3_phone_agent.macos.render(phrase) }
-    while i+320u64 <= pcm.len() {
-        packets.push(tx.audio(pcm.slice(i,i+320u64),remote.alaw,i == 0u64))
-        i = i+320u64
-    }
-    packets
+    p.playing_dtmf()
 }
 
-priv fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: Media,
+priv fn Playback.packet(mut p: Playback, mut tx: Stream, alaw: bool, silence: Vec<u8>, initial: bool)
+    -> Vec<u8> needs { t3_phone_agent.macos.AudioSys }
+{
+    if p.playing_dtmf() {
+        let data = p.waiting[p.cursor].clone()
+        p.cursor = p.cursor+1u64
+        if !p.playing_dtmf() { p = Playback {} }
+        return data
+    }
+    if p.playing_speech {
+        match t3_phone_agent.macos.speech_frame() {
+            .Pcm { data } => {
+                let packet = tx.audio(data,alaw,p.first)
+                p.first = false
+                return packet
+            }
+            .Pending => ()
+            .Done => { p.stop() }
+            .Failed => { return [] }
+        }
+    }
+    tx.audio(silence,alaw,initial)
+}
+
+pub fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: Media,
     mut tx: Stream, pb: t3_phone_agent.ivr.IvrPlaybook, vault: t3_phone_agent.vault.SecretVault,
     mut m: t3_phone_agent.ivr.Machine, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>,
     seconds: i64, hook: str, inband: bool) -> bool
@@ -639,8 +690,9 @@ priv fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: 
     let queue = Jitter { ssrc: 0u32, next: 0u16 }
     let events = Events {}
     let vad = t3_phone_agent.vad.Detector.new()
-    let waiting: Vec<Vec<u8>> = []
-    let cursor = 0u64
+    let playback = Playback {}
+    defer t3_phone_agent.macos.AudioSys.tts_stream_stop()
+    let voice_start = 0u64
     let silence = Vec.filled(320u64,0u8)
     let previous: Vec<u8> = []
     let beeps = 0u64
@@ -661,44 +713,71 @@ priv fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: 
             }
         }
         if now < next {
-            if receive(rtp,remote.addr,next-now) is .Some(raw) && unpack(raw) is .Some(pkt) {
+            if receive(rtp,remote.addr,next-now) is .Some(raw) {
+                let arrival = std.sys.Clock.now()
+                let .Some(pkt) = unpack(raw) else { continue }
+                pkt.arrival = arrival
                 if pkt.pt != (if remote.alaw { 8u8 } else { 0u8 }) && !(remote.events && pkt.pt == 101u8) { continue }
                 if play_at == 0u64 {
                     queue = Jitter { ssrc: pkt.stream.ssrc, next: pkt.stream.seq }
-                    play_at = now+40u64
+                    play_at = clock.elapsed_ms()+40u64
                 }
                 let _ = queue.insert(pkt)
             }
             continue
         }
         next = if now > next+20u64 { now+20u64 } else { next+20u64 }
-        let playing = cursor < waiting.len()
-        let datagram = if playing { waiting[cursor].clone() } else { tx.audio(silence,remote.alaw,now == 0u64) }
-        if !send(rtp,remote.addr,datagram.view_of()) { m.status = "rtp_failed"; break }
-        if playing { cursor = cursor+1u64 }
-        if play_at == 0u64 || now < play_at { continue }
-        let (pcm,_) = queue.play(mut events)
-        if playing { continue }
-        if t3_phone_agent.macos.AudioSys.rtp_input(pcm.view_of()) == 0i32 { m.status = "stt_failed"; break }
-        let _ = vad.feed(pcm,8000u64)
-        if previous.is_empty() { previous = pcm.clone(); continue }
-        let i = 0u64
-        while i < pcm.len() { previous.push(pcm[i]); i = i+1u64 }
-        let tone = t3_phone_agent.dtmf_dsp.progress(previous,8000u64)
-        previous = []
-        beeps = if tone == "voicemail_beep" { beeps+1u64 } else { 0u64 }
-        let text = t3_phone_agent.macos.transcript()
-        let quiet = if vad.active { -1i64 } else { vad.silence_ms }
-        let idx = m.decide(pb,vault,text,now.to_i64(),quiet,beeps >= 3u64)
-        t3_phone_agent.status.update(lock,m,"rtp",0u64,false)
-        if t3_phone_agent.hook.choose(mut m,pb,vault,idx,text,hook) is .Some(action) {
+        // Inspect the inbound frame before sending this tick. The first
+        // two voiced frames stay in the same recognition request after
+        // cancellation. A lost frame is silence and breaks the streak.
+        let ready = play_at != 0u64 && now >= play_at
+        let playing_dtmf = playback.playing_dtmf()
+        let decide = false
+        if ready {
+            let (pcm,_) = queue.play(mut events)
+            if !playing_dtmf {
+                if t3_phone_agent.macos.AudioSys.rtp_input(pcm.view_of()) == 0i32 { m.status = "stt_failed"; break }
+                let _ = vad.feed(pcm,8000u64)
+                if vad.voiced_ms == 20i64 { voice_start = queue.arrival }
+                if playback.playing_speech && vad.barge_in() {
+                    playback.stop()
+                    t3_phone_agent.status.barge_in(lock,std.sys.Clock.now()-voice_start)
+                }
+                if previous.is_empty() { previous = pcm.clone() }
+                else {
+                    let i = 0u64
+                    while i < pcm.len() { previous.push(pcm[i]); i = i+1u64 }
+                    let tone = t3_phone_agent.dtmf_dsp.progress(previous,8000u64)
+                    previous = []
+                    beeps = if tone == "voicemail_beep" { beeps+1u64 } else { 0u64 }
+                    decide = !playback.playing_speech
+                }
+            }
+        }
+        // Check manual controls even if the remote has sent no RTP yet.
+        let manual: Option<t3_phone_agent.ivr.IvrAction> = if playing_dtmf { .None }
+            else { t3_phone_agent.status.take(lock) }
+        let selected: Option<t3_phone_agent.ivr.IvrAction> = if manual is .Some(op) {
+            m.record_manual(op)
+            .Some(op.clone())
+        } else if decide {
+            let text = t3_phone_agent.macos.transcript()
+            let quiet = if vad.active { -1i64 } else { vad.silence_ms }
+            let idx = m.decide(pb,vault,text,now.to_i64(),quiet,beeps >= 3u64)
+            t3_phone_agent.hook.choose(mut m,pb,vault,idx,text,hook)
+        } else { .None }
+        if decide || manual.is_some() { t3_phone_agent.status.update(lock,m,"rtp",0u64,false) }
+        if selected is .Some(action) {
             if action is .Hangup || action is .Handoff { break }
-            waiting = outbound(action,vault,mut tx,remote,inband)
-            if waiting.is_empty() && !(action is .Wait) { m.status = "media_failed"; break }
-            cursor = 0u64
+            if !playback.start(action,vault,mut tx,remote,inband) { m.status = "media_failed"; break }
             t3_phone_agent.macos.stt_reset()
             vad = t3_phone_agent.vad.Detector.new()
+            previous = []
+            beeps = 0u64
         }
+        let datagram = playback.packet(mut tx,remote.alaw,silence,now == 0u64)
+        if datagram.is_empty() { m.status = "media_failed"; break }
+        if !send(rtp,remote.addr,datagram.view_of()) { m.status = "rtp_failed"; break }
     }
     false
 }

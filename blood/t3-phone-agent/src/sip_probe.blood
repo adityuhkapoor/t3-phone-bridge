@@ -1,0 +1,122 @@
+namespace t3_phone_agent.sip_probe
+
+// Trim leading silence up to the first pair of voiced frames in a real
+// system utterance. Verify the pair survives the wire codec before timing.
+pub fn voiced(audio: Vec<u8>) -> Vec<u8> {
+    let tx = t3_phone_agent.sip_rtp.Stream { ssrc: 1u32, seq: 0u16, timestamp: 0u32 }
+    let offset = 0u64
+    while offset+640u64 <= audio.len() {
+        let vad = t3_phone_agent.vad.Detector.new()
+        let i = offset
+        while i < offset+640u64 {
+            let raw = tx.audio(audio.slice(i,i+320u64),false,false)
+            let .Some(pkt) = t3_phone_agent.sip_rtp.unpack(raw) else { return [] }
+            let _ = vad.feed(pkt.pcm(),8000u64)
+            i = i+320u64
+        }
+        if vad.barge_in() { return audio.slice(offset,audio.len()) }
+        offset = offset+320u64
+    }
+    []
+}
+
+// Pace replies from the agent's RTP clock. Send a single voiced packet
+// first and require continued speech after the jitter window. Then talk
+// over it and time the start of at least 200 ms of exact PCMU silence.
+pub fn interrupt(rtp: std.os.Fd, peer: std.sys.SocketAddr, mut tx: t3_phone_agent.sip_rtp.Stream,
+    voice: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if voice.len() < 640u64 { return 0u64 }
+    let start = 0u64
+    let quiet = 0u64
+    let stopped = 0u64
+    let frames = 0u64
+    let heard = 0u64
+    let click = 0u64
+    let offset = 0u64
+    let silence = Vec.filled(320u64,0u8)
+    while frames < 350u64 {
+        let .Some(raw) = t3_phone_agent.sip_rtp.receive(rtp,peer,1000u64) else { return 0u64 }
+        let now = std.sys.Clock.now()
+        let .Some(pkt) = t3_phone_agent.sip_rtp.unpack(raw) else { return 0u64 }
+        frames = frames+1u64
+        let level = t3_phone_agent.dtmf_dsp.rms_pcm16(pkt.pcm())
+        let pcm = silence.clone()
+        if start == 0u64 && pkt.pt == 0u8 && level > 0.01 {
+            heard = heard+1u64
+            if heard == 4u64 {
+                click = frames
+                pcm = voice.slice(0u64,320u64)
+            } else if click > 0u64 && frames >= click+8u64 {
+                start = now
+            }
+        }
+        if start != 0u64 {
+            if pkt.pt != 0u8 { return 0u64 }
+            if level == 0.0 {
+                if quiet == 0u64 { stopped = now-start }
+                quiet = quiet+1u64
+            } else { quiet = 0u64 }
+            if offset+320u64 <= voice.len() {
+                pcm = voice.slice(offset,offset+320u64)
+                offset = offset+320u64
+            }
+        }
+        let wire = tx.audio(pcm,false,false)
+        if !t3_phone_agent.sip_rtp.send(rtp,peer,wire.view_of()) { return 0u64 }
+        if quiet >= 10u64 && offset >= voice.len() { return stopped }
+    }
+    0u64
+}
+
+priv fn respond(ports: std.sync.Channel<u16>, client: std.sys.SocketAddr, voice: Vec<u8>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = ports.send(std.sys.Net.local_port(fd)?)
+    let tx = t3_phone_agent.sip_rtp.Stream { ssrc: 2u32, seq: 1u16, timestamp: 0u32 }
+    interrupt(fd,client,mut tx,voice)
+}
+
+// Run exactly the production media loop, including jitter, recognition,
+// operator dispatch, VAD and native cancellation, against a second socket.
+pub fn stop_latency() -> (f64,f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, t3_phone_agent.macos.AudioSys }
+    fails { std.sys.IoError }
+{
+    let voice = voiced(t3_phone_agent.macos.render("Oh, please hold the line."))
+    if voice.is_empty() || t3_phone_agent.macos.AudioSys.stt_start(2i32) == 0i32 { return (-1.0f64,-1.0f64) }
+    defer t3_phone_agent.macos.stt_stop()
+    let sig = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+    defer std.sys.Net.close_quiet(move sig)
+    let rtp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+    defer std.sys.Net.close_quiet(move rtp)
+    let client = std.sys.SocketAddr.localhost(std.sys.Net.local_port(rtp)?)
+    let ports = std.sync.Channel.new<u16>(1u64)
+    let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
+    let _ = t3_phone_agent.status.reserve(lock)
+    let _ = t3_phone_agent.status.enqueue(lock,.Speak { text: "I am calling to check the status of an appointment for tomorrow morning." })
+    let wire_ns = 0u64
+    scope {
+        let responder = fork {
+            let result = try { respond(ports,client,voice)? } catch { _ => 0u64 }
+            std.sync.Channel.close(ports)
+            lock.with { mut s => s.hangup = true }
+            result
+        }
+        let peer = std.sys.SocketAddr.localhost(try { ports.recv()? } catch { _ => 0u16 })
+        let cfg = t3_phone_agent.sip_rtp.Route { local_ip: "127.0.0.1", peer: peer, domain: "local", user: "fixture" }
+        let d = t3_phone_agent.sip_rtp.Dialog { local: "", origin: "", target: "", uri: "", contact: "", id: "probe", branch: "", seq: 1u64 }
+        let remote = t3_phone_agent.sip_rtp.Media { addr: peer, alaw: false, events: true }
+        let tx = t3_phone_agent.sip_rtp.Stream { ssrc: 1u32, seq: 1u16, timestamp: 0u32 }
+        let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+        let m = t3_phone_agent.ivr.Machine.new(pb)
+        let _ = t3_phone_agent.sip_rtp.converse(sig,rtp,cfg,d,remote,mut tx,pb,t3_phone_agent.vault.SecretVault.empty(),mut m,lock,8i64,"",false)
+        wire_ns = std.tasks.Task.join_ok(move responder)
+    }
+    std.sync.Channel.release(move ports)
+    let s = std.sync.Mutex.into_inner(move lock)
+    if wire_ns == 0u64 || s.barge_ins != 1u64 || s.stop_ns == 0u64 { return (-1.0f64,-1.0f64) }
+    (s.stop_ns.to_f64()/1000000.0,wire_ns.to_f64()/1000000.0)
+}

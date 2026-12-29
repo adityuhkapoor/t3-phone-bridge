@@ -98,7 +98,29 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
         s.active
     }
     if active && name == "call_hangup" { return (true,"{\"ok\":true,\"status\":\"hangup_requested\"}") }
-    if active && (name == "call_send_dtmf" || name == "call_send_secret_dtmf" || name == "call_speak") { return busy }
+    if active && (name == "call_send_dtmf" || name == "call_send_secret_dtmf" || name == "call_speak") {
+        let action: t3_phone_agent.ivr.IvrAction = match name {
+            "call_send_secret_dtmf" => {
+                let slot = t3_phone_agent.json.string(args,"slot")
+                if !t3_phone_agent.vault.valid_slot(slot) { return invalid }
+                let .Some(value) = c.vault.get(slot) else { return (false,"{\"ok\":false,\"status\":\"missing_secret\"}") }
+                if !t3_phone_agent.vault.numeric(value) { return invalid }
+                .DtmfSecret { slot: slot, suffix: "" }
+            }
+            "call_send_dtmf" => {
+                let keys = t3_phone_agent.json.string(args,"digits")
+                if !t3_phone_agent.ivr.valid_keys(keys) || t3_phone_agent.vault.redact_text(c.vault,keys) != keys { return invalid }
+                .Dtmf { digits: keys }
+            }
+            _ => {
+                let text = t3_phone_agent.json.string(args,"text")
+                if text.trim().is_empty() || text.len() > 512u64 || t3_phone_agent.vault.redact_text(c.vault,text) != text { return invalid }
+                .Speak { text: text }
+            }
+        }
+        if !t3_phone_agent.status.enqueue(lock,action) { return busy }
+        return (true,"{\"ok\":true,\"status\":\"queued\"}")
+    }
     match name {
         "call_list_playbooks" => (true,list(c)),
         "call_dry_run" | "call_start" => {
@@ -127,7 +149,12 @@ priv fn control(c: Config, name: str, raw: str) -> (bool,str)
 {
     let invalid = (false,"{\"ok\":false,\"status\":\"invalid_arguments\"}")
     let args = try { std.json.Value.parse(raw)? } catch { _ => { return invalid } }
-    if c.sip && name != "call_doctor" { return invalid }
+    if c.sip && name != "call_doctor" {
+        if name == "call_hangup" || name == "call_send_dtmf" || name == "call_send_secret_dtmf" || name == "call_speak" {
+            return (false,"{\"ok\":false,\"status\":\"no_active_call\"}")
+        }
+        return invalid
+    }
     let gw = t3_phone_agent.phone.GatewayClient.from_env()
     match name {
         "call_doctor" => (true,doctor()),

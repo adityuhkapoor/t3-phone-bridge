@@ -36,6 +36,7 @@ pub struct Machine {
     pub counts: Vec<i64>,
     pub last: Vec<i64>,
     pub actions: Vec<str>,
+    pub manual_count: u64 = 0u64,
     pub status: str,
     pub confirmed: bool,
     pub confirmation_code: Option<str> = .None,
@@ -269,6 +270,11 @@ priv fn kind(action: IvrAction) -> str {
     }
 }
 
+pub fn Machine.record_manual(mut m: Machine, action: IvrAction) {
+    m.manual_count = m.manual_count+1u64
+    m.actions.push("manual_${kind(action)}")
+}
+
 // A terminal decision is sticky. Only the winning rule can spend a retry.
 // Returning an index keeps payloads out of events and RPC results.
 pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vault.SecretVault,
@@ -316,7 +322,7 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
                 (matches_any_phrase(text,r.any_of) && matches_all(text,r.all_of))) {
                 if finishing && !m.confirmed { return .None }
                 if silence < r.min_silence || (m.counts[i] > 0i64 && now - m.last[i] < r.cooldown) { return .None }
-                if m.actions.len().to_i64() >= pb.limit || m.counts[i] >= r.attempts {
+                if (m.actions.len()-m.manual_count).to_i64() >= pb.limit || m.counts[i] >= r.attempts {
                     m.status = "loop_breaker"
                     return .None
                 }

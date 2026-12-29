@@ -12,6 +12,10 @@ pub struct Snapshot {
     pub code: Option<str> = .None,
     pub tail: Vec<str> = [],
     pub drops: u64 = 0u64,
+    pub stop_ns: u64 = 0u64,
+    pub barge_ins: u64 = 0u64,
+    pub pending: Vec<t3_phone_agent.ivr.IvrAction> = [],
+    pub actions: Vec<str> = [],
     pub hangup: bool = false,
 }
 
@@ -25,14 +29,41 @@ pub fn reserve(lock: std.sync.Mutex<Snapshot>) -> bool needs { std.sys.Clock } {
     }
 }
 
+// No network or vault access while holding the call lock.
+pub fn enqueue(lock: std.sync.Mutex<Snapshot>, action: t3_phone_agent.ivr.IvrAction) -> bool {
+    lock.with { mut s =>
+        if !s.active || s.hangup || s.pending.len() >= 8u64 { false }
+        else { s.pending.push(action.clone()); true }
+    }
+}
+
+pub fn take(lock: std.sync.Mutex<Snapshot>) -> Option<t3_phone_agent.ivr.IvrAction> {
+    lock.with { mut s =>
+        if !s.active || s.hangup || s.pending.is_empty() { .None }
+        else {
+            let first = s.pending[0u64].clone()
+            s.pending = s.pending.slice(1u64,s.pending.len())
+            .Some(first)
+        }
+    }
+}
+
+pub fn barge_in(lock: std.sync.Mutex<Snapshot>, elapsed_ns: u64) {
+    lock.with { mut s => s.barge_ins = s.barge_ins+1u64; s.stop_ns = elapsed_ns }
+}
+
 pub fn update(lock: std.sync.Mutex<Snapshot>, m: t3_phone_agent.ivr.Machine, source: str, drops: u64, done: bool)
     needs { std.sys.Clock }
 {
     let now = std.sys.Clock.now()
     let n = m.transcript.len()
     let tail = m.transcript.slice(if n > 8u64 { n-8u64 } else { 0u64 },n)
+    let count = m.actions.len()
+    let actions = m.actions.slice(if count > 8u64 { count-8u64 } else { 0u64 },count)
     lock.with { mut s =>
         s.active = !done
+        if done { s.pending = [] }
+        s.actions = actions.clone()
         s.elapsed = (now-s.start)/1000000u64
         s.state = m.state.clone()
         s.status = if done { m.status.clone() } else { "running" }
@@ -49,6 +80,7 @@ pub fn report(lock: std.sync.Mutex<Snapshot>) -> str needs { std.sys.Clock } {
     let code = match snap.code { .Some(s) => std.json.encode(s), .None => "null" }
     let out = "{\"ok\":true,\"active\":${snap.active},\"elapsedMs\":${ms},\"audioSource\":${std.json.encode(snap.source)},"
     out.push("\"state\":${std.json.encode(snap.state)},\"status\":${std.json.encode(snap.status)},\"overflowDrops\":${snap.drops},")
+    out.push("\"bargeIns\":${snap.barge_ins},\"actions\":${std.json.encode(snap.actions)},")
     out.push("\"confirmationCode\":${code},\"transcript\":${std.json.encode(snap.tail)}}")
     out
 }

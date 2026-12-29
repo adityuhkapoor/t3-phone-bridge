@@ -274,7 +274,21 @@ priv fn latency() -> (u64,u64,u64,u64) needs { std.sys.Clock } {
     (dsp/i,voice/i,fsm/i,timings[989u64])
 }
 
-pub fn run() -> (bool,str) needs { std.sys.Clock, t3_phone_agent.macos.AudioSys, std.sys.Net, std.sys.Poll } {
+priv fn first_frame() -> f64 needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
+    let start = std.sys.Clock.now()
+    if t3_phone_agent.macos.AudioSys.tts_stream_start("Please hold while I check the status of your appointment.") == 0i32 { return -1.0 }
+    defer t3_phone_agent.macos.AudioSys.tts_stream_stop()
+    while true {
+        match t3_phone_agent.macos.speech_frame() {
+            .Pending => ()
+            .Pcm { .. } => { return (std.sys.Clock.now()-start).to_f64()/1000000.0 }
+            _ => { return -1.0 }
+        }
+    }
+    -1.0
+}
+
+pub fn run() -> (bool,str) needs { std.tasks.Tasks, std.sys.Clock, t3_phone_agent.macos.AudioSys, std.sys.Net, std.sys.Poll } {
     let clean = tones(0.0)
     let medium = tones(3.981071706)
     let loud = tones(1.995262315)
@@ -287,7 +301,9 @@ pub fn run() -> (bool,str) needs { std.sys.Clock, t3_phone_agent.macos.AudioSys,
     let fsm = stress()
     let leaks = redaction()
     let (d,v,f,p99) = latency()
+    let ttfb = first_frame()
     let (speech_fp,speech_n) = speech_negatives()
+    let warm_ttfb = first_frame()
     let (udp,pack,loop_us) = t3_phone_agent.sip_rtp.bench()
     let cold = t3_phone_agent.macos.AudioSys.speech_probe(0i32)
     let warm = t3_phone_agent.macos.AudioSys.speech_probe(0i32)
@@ -295,7 +311,9 @@ pub fn run() -> (bool,str) needs { std.sys.Clock, t3_phone_agent.macos.AudioSys,
     let confirmation = t3_phone_agent.macos.AudioSys.speech_probe(4i32)
     let analyzer_cold = t3_phone_agent.macos.AudioSys.speech_probe(2i32)
     let analyzer_warm = t3_phone_agent.macos.AudioSys.speech_probe(3i32)
-    let ok = speech_fp == 0u64 && speech_n > 0u64 && udp && cold >= 0i64 && warm >= 0i64 && zero == 16u64 && clean == 16u64 && medium == 16u64 && loud == 16u64 && seq == 8u64 && progress_hits == 9u64 && fp == 0u64
+    let (stop,wire) = try { t3_phone_agent.sip_probe.stop_latency()? } catch { _ => (-1.0f64,-1.0f64) }
+    let ok = ttfb > 0.0 && warm_ttfb > 0.0 && stop > 0.0 && stop < 100.0 && wire > 0.0 && wire < 100.0
+        && speech_fp == 0u64 && speech_n > 0u64 && udp && cold >= 0i64 && warm >= 0i64 && zero == 16u64 && clean == 16u64 && medium == 16u64 && loud == 16u64 && seq == 8u64 && progress_hits == 9u64 && fp == 0u64
         && mu == 256u64 && a == 256u64 && mu_db > 35.0 && a_db > 35.0 && parser == 28u64 && fsm == 10u64 && leaks == 0u64 && p99 < 1000000u64
     let out = "{\"ok\":${ok},\"dtmf0dB\":${zero},\"dtmf\":{\"0dB\":${zero},\"clean\":${clean},\"12dB\":${medium},\"6dB\":${loud},\"perLevel\":16,\"sequences\":${seq},\"sequenceTotal\":8},"
     out.push("\"progress\":{\"correct\":${progress_hits},\"total\":9,\"falsePositives\":${fp},\"negativeTotal\":128},")
@@ -304,6 +322,7 @@ pub fn run() -> (bool,str) needs { std.sys.Clock, t3_phone_agent.macos.AudioSys,
     out.push("\"parser\":${parser},\"parserTotal\":28,\"fsm\":${fsm},\"fsmTotal\":10,\"leaks\":${leaks},\"redactionTotal\":600,")
     out.push("\"latencyUs\":{\"frames\":1000,\"frameMs\":40,\"dspMean\":${d.to_f64()/1000.0},\"vadMean\":${v.to_f64()/1000.0},\"fsmMean\":${f.to_f64()/1000.0},\"combinedP99\":${p99.to_f64()/1000.0}},\"combinedP99Us\":${p99.to_f64()/1000.0},")
     out.push("\"sipRtpLoopbackUs\":${loop_us},\"sipRtpLoopbackOk\":${udp},\"rtpPacketizeMeanUs\":${pack},")
+    out.push("\"ttsTtfbMs\":${ttfb},\"ttsWarmTtfbMs\":${warm_ttfb},\"bargeInStopMs\":${stop},\"bargeInWireMs\":${wire},")
     out.push("\"sttColdFirstPartialMs\":${cold},\"sttWarmFirstPartialMs\":${warm},\"sttWarmDictationMs\":${dictation},\"sttWarmConfirmationMs\":${confirmation},")
     out.push("\"analyzerColdFirstPartialMs\":${analyzer_cold},\"analyzerWarmFirstPartialMs\":${analyzer_warm},\"warmUnder150Ms\":${warm >= 0i64 && warm < 150i64}}")
     (ok,out)
