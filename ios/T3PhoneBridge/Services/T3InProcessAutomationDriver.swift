@@ -4,8 +4,18 @@ import UIKit
 
 /// Swift wrapper around `T3InProcessAutomation` (clean-room `XCTRunnerDaemonSession` -> `testmanagerd`).
 final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
+    static let interactiveAuthTimeout: TimeInterval = 65.0
+
+    private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
+    private let windowSizeLock = NSLock()
+    private var cachedWindowSize: (width: Double, height: Double) = (393, 852)
+
     var isReady: Bool {
         T3InProcessAutomation.isSessionOpen()
+    }
+
+    var isSessionInvalidated: Bool {
+        T3InProcessAutomation.isSessionInvalidated()
     }
 
     var isAuthorized: Bool {
@@ -20,6 +30,22 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         T3InProcessAutomation.lastAuthError()
     }
 
+    var lastAuthErrorDomain: String {
+        T3InProcessAutomation.lastAuthErrorDomain()
+    }
+
+    var lastAuthErrorCode: Int {
+        Int(T3InProcessAutomation.lastAuthErrorCode())
+    }
+
+    var automationModeEnabled: Bool? {
+        T3InProcessAutomation.automationModeEnabled()?.boolValue
+    }
+
+    var automationModeRequiresAuth: Bool? {
+        T3InProcessAutomation.automationModeRequiresAuthentication()?.boolValue
+    }
+
     var currentPID: Int {
         Int(T3InProcessAutomation.currentPID())
     }
@@ -32,8 +58,49 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         T3InProcessAutomation.sessionIdentifier()
     }
 
-    func authorizeAutomationMode() async throws -> String {
-        try? T3InProcessAutomation.enableAutomationMode()
+    private func enableAutomationModeAsync(timeout: TimeInterval) async throws {
+        let clampedTimeout = max(1.0, timeout)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var resumed = false
+
+            let finish: (Error?) -> Void = { error in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                guard shouldResume else { return }
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+
+            // Offload blocking ObjC enableAutomationMode onto a dedicated background DispatchQueue
+            // so Swift's cooperative thread pool is never blocked during a 60s Face ID prompt.
+            authQueue.async {
+                T3InProcessAutomation.enableAutomationModeAsync { error in
+                    finish(error)
+                }
+            }
+
+            authQueue.asyncAfter(deadline: .now() + clampedTimeout) {
+                let timeoutErr = NSError(
+                    domain: "dev.t3bridge.inprocess",
+                    code: -74,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Timed out waiting for enableAutomationMode after \(Int(clampedTimeout))s"
+                    ]
+                )
+                finish(timeoutErr)
+            }
+        }
+    }
+
+    func authorizeAutomationMode(timeout: TimeInterval) async throws -> String {
+        try await ensureSession()
+        try await enableAutomationModeAsync(timeout: timeout)
         return try await verifyAuthorization()
     }
 
@@ -66,13 +133,26 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     func windowSizePoints() -> (width: Double, height: Double) {
         if Thread.isMainThread {
             let bounds = UIScreen.main.bounds
-            return (Double(bounds.width), Double(bounds.height))
+            let size = (Double(bounds.width), Double(bounds.height))
+            windowSizeLock.lock()
+            cachedWindowSize = size
+            windowSizeLock.unlock()
+            return size
         }
-        var size: (Double, Double) = (393, 852)
-        DispatchQueue.main.sync {
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { [weak self] in
             let bounds = UIScreen.main.bounds
-            size = (Double(bounds.width), Double(bounds.height))
+            if let self {
+                self.windowSizeLock.lock()
+                self.cachedWindowSize = (Double(bounds.width), Double(bounds.height))
+                self.windowSizeLock.unlock()
+            }
+            sem.signal()
         }
+        _ = sem.wait(timeout: .now() + 0.25)
+        windowSizeLock.lock()
+        let size = cachedWindowSize
+        windowSizeLock.unlock()
         return size
     }
 

@@ -6,12 +6,7 @@ enum BridgeDefaults {
     }
 
     static var broadcastExtensionBundleID: String {
-        if let value = Bundle.main.object(forInfoDictionaryKey: "T3BroadcastBundleID") as? String,
-           !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !value.contains("$(") {
-            return value
-        }
-        return "\(appBundleID).broadcast"
+        "\(appBundleID).broadcast"
     }
 
     static var defaultRunnerBundleID: String {

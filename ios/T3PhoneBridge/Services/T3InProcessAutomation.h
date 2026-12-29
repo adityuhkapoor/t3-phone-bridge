@@ -10,12 +10,18 @@ typedef void (^T3AutoStringCompletion)(NSString * _Nullable text, NSError * _Nul
 @interface T3InProcessAutomation : NSObject
 
 + (BOOL)isSessionOpen;
++ (BOOL)isSessionInvalidated;
 + (BOOL)isAuthorized;
 + (BOOL)hasProbedAuthorization;
 + (NSString *)lastAuthError;
++ (NSString *)lastAuthErrorDomain;
++ (NSInteger)lastAuthErrorCode;
++ (NSNumber * _Nullable)automationModeEnabled;
++ (NSNumber * _Nullable)automationModeRequiresAuthentication;
 + (int)currentPID;
 + (NSString *)sessionIdentifier;
 + (BOOL)enableAutomationMode:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(enableAutomationMode());
++ (void)enableAutomationModeWithCompletion:(T3AutoVoidCompletion)completion NS_SWIFT_NAME(enableAutomationModeAsync(completion:));
 + (NSString *)lastStatusDetail;
 + (void)resetAuthorizationState;
 + (void)ensureSessionWithTimeout:(NSTimeInterval)timeout completion:(T3AutoVoidCompletion)completion;
