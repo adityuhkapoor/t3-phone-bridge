@@ -2531,3 +2531,12 @@ test "v91_parse_ctl_shield_status_fail_closed" {
     assert(t3_phone_mcp.bridge.parse_ctl_shield_status(500u16, "") is .Unknown)
     assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "not-json") is .Unknown)
 }
+
+test "v92_is_valid_mirror_wid" {
+    assert(t3_phone_mcp.bridge.is_valid_mirror_wid(1i64))
+    assert(t3_phone_mcp.bridge.is_valid_mirror_wid(37672i64))
+    assert(t3_phone_mcp.bridge.is_valid_mirror_wid(9223372036854775807i64))
+    assert(!t3_phone_mcp.bridge.is_valid_mirror_wid(0i64))
+    assert(!t3_phone_mcp.bridge.is_valid_mirror_wid(-1i64))
+    assert(!t3_phone_mcp.bridge.is_valid_mirror_wid(-9223372036854775808i64))
+}
