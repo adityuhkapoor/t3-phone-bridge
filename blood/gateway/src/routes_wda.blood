@@ -11,6 +11,37 @@ priv fn trim_trailing_slashes(s: str) -> str {
     s[0u64..end].clone()
 }
 
+priv fn strip_session_prefix(p: str) -> str {
+    if !p.starts_with("/session/") {
+        return p.clone()
+    }
+    let rest = p[9u64..p.len()]
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    match slash_opt {
+        .Some(slash) => if slash > 0u64 { rest[slash..rest.len()].clone() } else { p.clone() },
+        .None => p.clone(),
+    }
+}
+
+pub fn is_mutating_wda_path(method: str, path_only: str) -> bool {
+    if method != "POST" {
+        return false
+    }
+    let norm = strip_session_prefix(trim_trailing_slashes(path_only))
+    norm == "/actions"
+        || norm == "/wda/batch"
+        || norm == "/wda/tap"
+        || norm.starts_with("/wda/tap/")
+        || norm.starts_with("/wda/drag")
+        || norm == "/wda/keys"
+        || norm == "/wda/homescreen"
+        || norm == "/wda/pressButton"
+        || norm.starts_with("/wda/apps/")
+        || norm == "/wda/url"
+        || norm == "/wda/scroll_to"
+        || norm == "/wda/pasteboard"
+}
+
 pub fn infer_action(path: str) -> Option<str> {
     let p = trim_trailing_slashes(path)
     if p.ends_with("/status") || p.ends_with("/window/size") {
