@@ -52,6 +52,9 @@ maximumFrequency:(NSUInteger)frequency
       completion:(T3AutoVoidCompletion)completion;
 + (void)launchAppWithBundleID:(NSString *)bundleID completion:(T3AutoVoidCompletion)completion;
 + (void)activateAppWithBundleID:(NSString *)bundleID completion:(T3AutoVoidCompletion)completion;
++ (void)openURL:(NSURL *)url
+       bundleID:(NSString * _Nullable)bundleID
+     completion:(T3AutoVoidCompletion)completion;
 + (void)fetchPageSourceXML:(T3AutoStringCompletion)completion;
 + (void)fetchElementsWithTimeout:(NSTimeInterval)timeout
                         maxDepth:(NSInteger)maxDepth

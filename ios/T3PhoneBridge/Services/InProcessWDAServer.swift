@@ -35,6 +35,9 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func typeText(_ text: String, frequency: Int) async throws
     func launchApp(bundleID: String) async throws
     func activateApp(bundleID: String) async throws
+    func openURL(_ urlString: String, bundleID: String?) async throws
+    func getClipboard() async throws -> String
+    func setClipboard(_ text: String) async throws
     func pageSourceXML(maxDepth: Int, timeout: TimeInterval) async throws -> String
     func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any]
 }
@@ -400,7 +403,7 @@ final class InProcessWDAServer {
         .json(423, ["error": hold.code, "message": hold.message])
     }
 
-    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source", "/observe"]
+    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source", "/observe", "/wda/pasteboard"]
 
     /// Requests that move something on screen or reveal what is on it. `/wda/batch` and
     /// `/wda/screen` decide for themselves.
@@ -408,7 +411,7 @@ final class InProcessWDAServer {
         if method == "GET" { return observingPaths.contains(path) }
         guard method == "POST" else { return false }
         return path == "/actions"
-            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/"]
+            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/", "/wda/url", "/wda/scroll_to", "/wda/pasteboard"]
                 .contains(where: path.hasPrefix)
     }
 
@@ -583,6 +586,59 @@ final class InProcessWDAServer {
             return (x, y, nil, nil)
         }
         throw InProcessWDAError(message: "\(op): missing x/y, ref, or label")
+    }
+
+    private func scrollToLabel(
+        label: String,
+        direction: String,
+        maxSwipes: Int,
+        tap: Bool,
+        settleMs: Int
+    ) async throws -> [String: Any] {
+        let clampedMaxSwipes = max(1, min(maxSwipes, 20))
+        let clampedSettle = max(50, min(settleMs, 1500))
+        let dir = direction.lowercased()
+
+        for attempt in 0...clampedMaxSwipes {
+            try gate.check()
+            let payload = try await fetchAndCacheElements()
+            try gate.check()
+            if (payload["timedOut"] as? Bool) != true, let hit = lookupLabel(label) {
+                if tap {
+                    try await driver.tap(x: hit.x, y: hit.y, duration: 0.02, waitForIdle: false)
+                }
+                return [
+                    "found": true,
+                    "swipes": attempt,
+                    "ref": hit.ref,
+                    "label": hit.label,
+                    "c": [Int(hit.x.rounded()), Int(hit.y.rounded())],
+                    "tapped": tap
+                ]
+            }
+            if attempt == clampedMaxSwipes { break }
+            let size = driver.windowSizePoints()
+            let w = size.width
+            let h = size.height
+            let fx: Double
+            let fy: Double
+            let tx: Double
+            let ty: Double
+            switch dir {
+            case "up":
+                fx = 0.5 * w; fy = 0.28 * h; tx = 0.5 * w; ty = 0.72 * h
+            case "right":
+                fx = 0.80 * w; fy = 0.5 * h; tx = 0.20 * w; ty = 0.5 * h
+            case "left":
+                fx = 0.20 * w; fy = 0.5 * h; tx = 0.80 * w; ty = 0.5 * h
+            default:
+                fx = 0.5 * w; fy = 0.72 * h; tx = 0.5 * w; ty = 0.28 * h
+            }
+            try await driver.swipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: 0.22)
+            try? await Task.sleep(nanoseconds: UInt64(clampedSettle) * 1_000_000)
+            try gate.check()
+        }
+        return ["found": false, "swipes": clampedMaxSwipes, "tapped": false]
     }
 
     private func waitSettled(minMs: Int, maxMs: Int) async {
@@ -996,6 +1052,44 @@ final class InProcessWDAServer {
                 try await driver.activateApp(bundleID: bundleID)
                 return ok(NSNull(), sessionId: sid)
 
+            case ("POST", "/wda/url"):
+                try await driver.ensureSession()
+                guard let urlStr = json["url"] as? String, !urlStr.isEmpty else {
+                    return fail(400, error: "invalid argument", message: "Missing url")
+                }
+                let bundleID = (json["bundleId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                try await driver.openURL(urlStr, bundleID: bundleID)
+                return ok(NSNull(), sessionId: sid)
+
+            case ("POST", "/wda/scroll_to"):
+                try await driver.ensureSession()
+                guard let label = ((json["label"] as? String) ?? (json["l"] as? String)), !label.isEmpty else {
+                    return fail(400, error: "invalid argument", message: "Missing label")
+                }
+                let direction = (json["direction"] as? String) ?? "down"
+                let maxSwipes = Self.intOption(json["maxSwipes"]) ?? 8
+                let tap = (json["tap"] as? Bool) ?? false
+                let settleMs = Self.intOption(json["settleMs"]) ?? 180
+                let result = try await scrollToLabel(
+                    label: label,
+                    direction: direction,
+                    maxSwipes: maxSwipes,
+                    tap: tap,
+                    settleMs: settleMs
+                )
+                return ok(result, sessionId: sid)
+
+            case ("GET", "/wda/pasteboard"):
+                let text = try await driver.getClipboard()
+                return ok(["text": text], sessionId: sid)
+
+            case ("POST", "/wda/pasteboard"):
+                guard let text = (json["text"] as? String) ?? (json["content"] as? String) else {
+                    return fail(400, error: "invalid argument", message: "Missing text/content")
+                }
+                try await driver.setClipboard(text)
+                return ok(NSNull(), sessionId: sid)
+
             case ("POST", "/wda/batch"):
                 let steps = (json["steps"] as? [[String: Any]]) ?? []
                 let observe = BatchObserve(json["observe"])
@@ -1171,6 +1265,8 @@ final class InProcessWDAServer {
         var results: [[String: Any]] = []
         results.reserveCapacity(steps.count)
         var allOK = true
+        var scrollResult: [String: Any]?
+        var clipboardText: String?
 
         for (idx, step) in steps.enumerated() {
             let stepStart = CFAbsoluteTimeGetCurrent()
@@ -1300,6 +1396,51 @@ final class InProcessWDAServer {
                     try await driver.activateApp(bundleID: bundleID)
                     stepEntry["ok"] = true
 
+                case "open_url":
+                    guard let urlStr = step["url"] as? String, !urlStr.isEmpty else {
+                        throw InProcessWDAError(message: "open_url: missing url")
+                    }
+                    let bundleID = (step["bundleId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    try await driver.openURL(urlStr, bundleID: bundleID)
+                    stepEntry["ok"] = true
+
+                case "scroll_to":
+                    guard let label = ((step["label"] as? String) ?? (step["l"] as? String)), !label.isEmpty else {
+                        throw InProcessWDAError(message: "scroll_to: missing label")
+                    }
+                    let direction = (step["direction"] as? String) ?? "down"
+                    let maxSwipes = Self.intOption(step["maxSwipes"]) ?? 8
+                    let tap = (step["tap"] as? Bool) ?? false
+                    let settleMs = Self.intOption(step["settleMs"]) ?? 180
+                    let res = try await scrollToLabel(
+                        label: label,
+                        direction: direction,
+                        maxSwipes: maxSwipes,
+                        tap: tap,
+                        settleMs: settleMs
+                    )
+                    stepEntry["found"] = res["found"]
+                    stepEntry["swipes"] = res["swipes"]
+                    stepEntry["tapped"] = res["tapped"]
+                    if let ref = res["ref"] { stepEntry["ref"] = ref }
+                    if let lbl = res["label"] { stepEntry["label"] = lbl }
+                    if let c = res["c"] { stepEntry["c"] = c }
+                    stepEntry["ok"] = true
+                    scrollResult = res
+
+                case "set_clipboard":
+                    guard let text = (step["text"] as? String) ?? (step["content"] as? String) else {
+                        throw InProcessWDAError(message: "set_clipboard: missing text/content")
+                    }
+                    try await driver.setClipboard(text)
+                    stepEntry["ok"] = true
+
+                case "get_clipboard":
+                    let text = try await driver.getClipboard()
+                    stepEntry["ok"] = true
+                    stepEntry["text"] = text
+                    clipboardText = text
+
                 case "wait":
                     let ms = max(0, min((step["ms"] as? NSNumber)?.intValue ?? 100, 10_000))
                     if ms > 0 {
@@ -1363,6 +1504,12 @@ final class InProcessWDAServer {
             "results": results,
             "pts": [Int(size.width.rounded()), Int(size.height.rounded())]
         ]
+        if let scrollResult {
+            response["scroll"] = scrollResult
+        }
+        if let clipboardText {
+            response["clipboard"] = clipboardText
+        }
 
         if observe.wantsJPEG && observe.wantsElements {
             async let jpegTask = driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality)
