@@ -286,6 +286,10 @@ priv fn format_locked_json(resp: t3_phone_mcp.http.HttpResponse, ms: u64) -> str
     "{\"ok\":false,\"httpStatus\":423,\"error\":${std.json.encode(err_code)},\"message\":${std.json.encode(err_msg)},\"ms\":${ms}}"
 }
 
+pub fn is_locked_observation(obs: Observation) -> bool {
+    obs.image_b64.is_none() && obs.text_json.starts_with("{\"ok\":false,\"httpStatus\":423,")
+}
+
 priv enum ElementsFetch {
     Ok
     Locked { json: str }
@@ -947,6 +951,93 @@ pub fn observe_with_min_ts(
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     observe_with_min_ts_inner(mut b, mode, max_dim, quality, extra_prefix_kv, min_ts_ms, false)
+}
+
+priv fn inject_waited_ms(text_json: str, waited_ms: u64) -> str {
+    if text_json.len() > 2u64 && text_json.ends_with("}") {
+        let prefix = text_json[0u64..(text_json.len() - 1u64)]
+        "${prefix},\"waitedMs\":${waited_ms}}"
+    } else {
+        text_json.clone()
+    }
+}
+
+priv fn wait_until_unlocked(
+    mut b: BridgeClient,
+    wait_ms: i64,
+    reason_hint: str,
+) -> (bool, u64)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let clamped = clamp_i64(wait_ms, 0i64, 120000i64)
+    if clamped <= 0i64 {
+        return (false, 0u64)
+    }
+    let t0 = std.time.Timer.start()
+    let agent_payload = "{\"state\":\"needs_user\",\"summary\":${std.json.encode(reason_hint)}}"
+    let _ = ctl_req(mut b, "POST", "/agent-state", agent_payload, 1500u64)
+
+    let budget_ms = clamped.to_u64()
+    while true {
+        let elapsed = t0.elapsed_ms()
+        if elapsed >= budget_ms {
+            return (false, elapsed)
+        }
+        let rem = budget_ms - elapsed
+        let poll_timeout = if rem < 1500u64 { rem } else { 1500u64 }
+        if ctl_req(mut b, "GET", "/status", "", poll_timeout) is .Some(sr) {
+            if sr.status == 200u16 {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(sr.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if parsed_opt is .Some(v) {
+                    let bridge_ok = jbool(v, "bridgeConnected") ?? false
+                    let wda_ok = jbool(v, "wdaReady") ?? false
+                    let is_locked = jbool(v, "locked") ?? false
+                    let is_paused = jbool(v, "paused") ?? false
+                    if bridge_ok && wda_ok && !is_locked && !is_paused {
+                        return (true, t0.elapsed_ms())
+                    }
+                }
+            }
+        }
+        let elapsed2 = t0.elapsed_ms()
+        if elapsed2 >= budget_ms {
+            return (false, elapsed2)
+        }
+        let rem2 = budget_ms - elapsed2
+        let nap = if rem2 < 500u64 { rem2 } else { 500u64 }
+        std.time.sleep(std.time.millis(nap.to_i64()))
+    }
+    (false, t0.elapsed_ms())
+}
+
+pub fn observe_with_wait(
+    mut b: BridgeClient,
+    mode: str,
+    max_dim: i64,
+    quality: f64,
+    extra_prefix_kv: str,
+    wait_for_unlock_ms: i64,
+) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let res = observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
+    let wait_ms = clamp_i64(wait_for_unlock_ms, 0i64, 120000i64)
+    if wait_ms > 0i64 && is_locked_observation(res) {
+        let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_observe")
+        if unlocked {
+            return observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
+        }
+        return Observation {
+            text_json: inject_waited_ms(res.text_json, waited),
+            image_b64: res.image_b64,
+            image_mime: res.image_mime,
+        }
+    }
+    res
 }
 
 pub fn observe(
@@ -1648,7 +1739,7 @@ priv fn exec_fused_batch(
     }
 }
 
-pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
+priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
@@ -1727,7 +1818,27 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms, is_mutation)
 }
 
-pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
+pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let res = act_inner(mut b, args)
+    let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
+    if wait_ms > 0i64 && is_locked_observation(res) {
+        let op = jstr(args, "op") ?? "act"
+        let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_act (${op})")
+        if unlocked {
+            return act_inner(mut b, args)
+        }
+        return Observation {
+            text_json: inject_waited_ms(res.text_json, waited),
+            image_b64: res.image_b64,
+            image_mime: res.image_mime,
+        }
+    }
+    res
+}
+
+priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
@@ -1862,6 +1973,25 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms, batch_is_mutation)
 }
 
+pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let res = batch_inner(mut b, args)
+    let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
+    if wait_ms > 0i64 && is_locked_observation(res) {
+        let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_batch")
+        if unlocked {
+            return batch_inner(mut b, args)
+        }
+        return Observation {
+            text_json: inject_waited_ms(res.text_json, waited),
+            image_b64: res.image_b64,
+            image_mime: res.image_mime,
+        }
+    }
+    res
+}
+
 pub fn status(mut b: BridgeClient) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -1894,8 +2024,71 @@ pub fn status(mut b: BridgeClient) -> str
     "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}},\"ms\":${ms}}"
 }
 
-pub fn heal(mut b: BridgeClient, interactive: bool) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn read_nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed.clone())
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_relay_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if read_nonempty_env("T3_PHONE_RELAY_BIN") is .Some(custom) {
+        return custom
+    }
+    if read_nonempty_env("HOME") is .Some(home) {
+        let cand = "${home}/.local/bin/t3-coredevice-relay"
+        let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return cand
+        }
+    }
+    "t3-coredevice-relay"
+}
+
+priv fn attempt_coredevice_resurrect(
+    ip: str,
+    udid: str,
+    bundle_id: str,
+    relay_bin: str,
+) -> (bool, str) needs { std.sys.Process } {
+    let script = r#"RELAY_PID=""; DEV_PID=""; WATCH_PID=""; cleanup() { trap - EXIT INT TERM; [ -n "$WATCH_PID" ] && { kill "$WATCH_PID" 2>/dev/null || true; wait "$WATCH_PID" 2>/dev/null || true; }; [ -n "$DEV_PID" ] && kill "$DEV_PID" 2>/dev/null || true; [ -n "$RELAY_PID" ] && { kill "$RELAY_PID" 2>/dev/null || true; wait "$RELAY_PID" 2>/dev/null || true; }; }; trap cleanup EXIT; trap 'cleanup; exit 130' INT; trap 'cleanup; exit 143' TERM; "$1" "$2" >/dev/null 2>&1 & RELAY_PID=$!; sleep 2; xcrun devicectl device process launch --device "$3" "$4" & DEV_PID=$!; (SP=""; trap '[ -n "$SP" ] && kill "$SP" 2>/dev/null || true; exit 0' TERM; sleep 15 & SP=$!; wait "$SP" 2>/dev/null && kill "$DEV_PID" "$RELAY_PID" 2>/dev/null || true) </dev/null >/dev/null 2>&1 & WATCH_PID=$!; wait "$DEV_PID"; RC=$?; exit "$RC""#
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, relay_bin)
+    std.sys.arg(mut cmd, ip)
+    std.sys.arg(mut cmd, udid)
+    std.sys.arg(mut cmd, bundle_id)
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
+
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code } => {
+                if code == 0u8 {
+                    (true, "launched")
+                } else {
+                    (false, "exit_${code}")
+                }
+            }
+            .Signal { number } => (false, "signal_${number}"),
+            _ => (false, "failed"),
+        }
+    } catch {
+        std.sys.IoError { .. } => (false, "io_error")
+    }
+}
+
+pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
     let path = if interactive { "/heal?interactive=1" } else { "/heal" }
@@ -1906,6 +2099,80 @@ pub fn heal(mut b: BridgeClient, interactive: bool) -> str
                 std.json.Value.parse_bytes(r.body.view_of())?.encode()
             } catch {
                 std.json.Bad { .. } => std.json.encode(try { r.body.to_str()? } catch { std.Malformed { .. } => "" })
+            }
+            let disconnected = r.status == 503u16
+                || body_json.contains("\"bridgeConnected\":false")
+                || body_json.contains("Phone bridge is not connected")
+                || body_json.contains("No phone bridge connected")
+            if disconnected && resurrect {
+                if read_nonempty_env("T3_PHONE_COREDEVICE_IP") is .Some(ip) {
+                    if read_nonempty_env("T3_PHONE_UDID") is .Some(udid) {
+                        let bundle_id = read_nonempty_env("T3_PHONE_BUNDLE_ID") ?? "dev.t3bridge.app"
+                        let relay_bin = resolve_relay_bin()
+                        let (launched, reason) = attempt_coredevice_resurrect(ip, udid, bundle_id, relay_bin)
+                        if !launched {
+                            let ms = t0.elapsed_ms()
+                            return "{\"httpStatus\":${r.status},\"resurrected\":false,\"resurrectReason\":${std.json.encode(reason)},\"heal\":${body_json},\"ms\":${ms}}"
+                        }
+                        let poll_t0 = std.time.Timer.start()
+                        let connected = false
+                        let wda_ready = false
+                        let last_status_json = "null"
+                        while poll_t0.elapsed_ms() < 8000u64 {
+                            let rem = 8000u64 - poll_t0.elapsed_ms()
+                            let pt = if rem < 1500u64 { rem } else { 1500u64 }
+                            if ctl_req(mut b, "GET", "/status", "", pt) is .Some(sr) {
+                                if sr.status == 200u16 {
+                                    let parsed_opt: Option<std.json.Value> = try {
+                                        Option.Some(std.json.Value.parse_bytes(sr.body.view_of())?)
+                                    } catch {
+                                        std.json.Bad { .. } => Option.None
+                                    }
+                                    if parsed_opt is .Some(v) {
+                                        last_status_json = v.encode()
+                                        let bc = jbool(v, "bridgeConnected") ?? false
+                                        let wr = jbool(v, "wdaReady") ?? false
+                                        if bc {
+                                            connected = true
+                                            wda_ready = wr
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            let elapsed_now = poll_t0.elapsed_ms()
+                            if elapsed_now >= 8000u64 {
+                                break
+                            }
+                            let rem2 = 8000u64 - elapsed_now
+                            let nap = if rem2 < 500u64 { rem2 } else { 500u64 }
+                            std.time.sleep(std.time.millis(nap.to_i64()))
+                        }
+                        if connected {
+                            if wda_ready {
+                                let ms = t0.elapsed_ms()
+                                return "{\"httpStatus\":200,\"resurrected\":true,\"heal\":${last_status_json},\"ms\":${ms}}"
+                            }
+                            match ctl_req(mut b, "POST", path, "{}", timeout_ms) {
+                                .Some(r2) => {
+                                    let body2_json = try {
+                                        std.json.Value.parse_bytes(r2.body.view_of())?.encode()
+                                    } catch {
+                                        std.json.Bad { .. } => std.json.encode(try { r2.body.to_str()? } catch { std.Malformed { .. } => "" })
+                                    }
+                                    let ms = t0.elapsed_ms()
+                                    return "{\"httpStatus\":${r2.status},\"resurrected\":true,\"heal\":${body2_json},\"ms\":${ms}}"
+                                }
+                                .None => {
+                                    let ms = t0.elapsed_ms()
+                                    return "{\"ok\":false,\"resurrected\":true,\"error\":\"ctl unreachable after resurrect\",\"ms\":${ms}}"
+                                }
+                            }
+                        }
+                        let ms = t0.elapsed_ms()
+                        return "{\"httpStatus\":${r.status},\"resurrected\":false,\"resurrectReason\":\"connect_timeout\",\"heal\":${body_json},\"ms\":${ms}}"
+                    }
+                }
             }
             let ms = t0.elapsed_ms()
             "{\"httpStatus\":${r.status},\"heal\":${body_json},\"ms\":${ms}}"

@@ -22,6 +22,10 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "quality": {
           "type": "number",
           "description": "JPEG quality 0.1..1.0 (default 0.55)."
+        },
+        "waitForUnlockMs": {
+          "type": "integer",
+          "description": "Optional max ms (0..120000, default 0) to wait for the user to unlock/resume if 423 Locked is returned before retrying once."
         }
       }
     }
@@ -66,7 +70,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         },
         "maxDim": {"type": "integer", "description": "Default 480"},
         "quality": {"type": "number", "description": "Default 0.55"},
-        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"}
+        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"},
+        "waitForUnlockMs": {"type": "integer", "description": "Optional max ms (0..120000, default 0) to wait for the user to unlock/resume if 423 Locked is returned before retrying once."}
       }
     }
   },
@@ -89,7 +94,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         },
         "maxDim": {"type": "integer", "description": "Default 480"},
         "quality": {"type": "number", "description": "Default 0.55"},
-        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"}
+        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"},
+        "waitForUnlockMs": {"type": "integer", "description": "Optional max ms (0..120000, default 0) to wait for the user to unlock/resume if 423 Locked is returned before retrying once."}
       }
     }
   },
@@ -110,6 +116,10 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "interactive": {
           "type": "boolean",
           "description": "Allow interactive Face ID/passcode auth prompt on phone (default false)"
+        },
+        "resurrect": {
+          "type": "boolean",
+          "description": "When bridge is disconnected and T3_PHONE_COREDEVICE_IP + T3_PHONE_UDID are configured, attempt remote CoreDevice app relaunch (default true)."
         }
       }
     }
@@ -148,7 +158,8 @@ pub fn dispatch_tool_content(
             let mode = t3_phone_mcp.bridge.jstr(args, "mode") ?? "auto"
             let max_dim = t3_phone_mcp.bridge.ji64(args, "maxDim") ?? 480i64
             let quality = t3_phone_mcp.bridge.jf64(args, "quality") ?? 0.55
-            let obs = t3_phone_mcp.bridge.observe(mut client, mode, max_dim, quality, "")
+            let wait_ms = t3_phone_mcp.bridge.ji64(args, "waitForUnlockMs") ?? 0i64
+            let obs = t3_phone_mcp.bridge.observe_with_wait(mut client, mode, max_dim, quality, "", wait_ms)
             encode_obs_content(obs)
         }
         "phone_act" => {
@@ -165,7 +176,8 @@ pub fn dispatch_tool_content(
         }
         "phone_heal" => {
             let interactive = t3_phone_mcp.bridge.jbool(args, "interactive") ?? false
-            let text = t3_phone_mcp.bridge.heal(mut client, interactive)
+            let resurrect = t3_phone_mcp.bridge.jbool(args, "resurrect") ?? true
+            let text = t3_phone_mcp.bridge.heal(mut client, interactive, resurrect)
             "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]"
         }
         _ => {

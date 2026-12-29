@@ -1349,3 +1349,321 @@ test "v63_stuck_detector_resets_across_unobserved_vision_and_none_calls" {
         }
     }
 }
+
+priv fn serve_v7_act_wait_unlock_succeeds(
+    listen_fd: i32,
+    agent_state_hits: std.sync.Atomic<u64>,
+    status_hits: std.sync.Atomic<u64>,
+    batch_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: POST /wda/batch -> 423 Locked
+    // 1: POST /agent-state -> 200 OK (needs_user)
+    // 2: GET /status -> 200 (locked:true)
+    // 3: GET /status -> 200 (bridgeConnected:true, wdaReady:true, locked:false, paused:false)
+    // 4: POST /wda/batch -> 200 OK (retry succeeds!)
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        if req.starts_with("POST /agent-state ") {
+            assert(body_in.contains("\"state\":\"needs_user\""))
+            let _ = agent_state_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if req.starts_with("GET /status ") {
+            let n = status_hits.fetch_add(1u64, .AcqRel)
+            if n == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"bridgeConnected\":true,\"wdaReady\":true,\"locked\":true,\"paused\":false}")
+            } else {
+                send_json_resp(cfd, "200 OK", "{\"bridgeConnected\":true,\"wdaReady\":true,\"locked\":false,\"paused\":false}")
+            }
+        } else if req.starts_with("POST /wda/batch ") {
+            let n = batch_hits.fetch_add(1u64, .AcqRel)
+            if n == 0u64 {
+                send_json_resp(cfd, "423 Locked", "{\"error\":\"device_locked\",\"message\":\"Phone is locked.\"}")
+            } else {
+                send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"OK\",\"c\":[195,400]}],\"jpeg_b64\":\"/9j/ok\"}")
+            }
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v7_act_wait_for_unlock_notifies_polls_and_retries_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let agent_state_hits = std.sync.Atomic.new(0u64)
+        let status_hits = std.sync.Atomic.new(0u64)
+        let batch_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v7_act_wait_unlock_succeeds(raw_lf, agent_state_hits, status_hits, batch_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let act_args = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":100,\"y\":200,\"waitForUnlockMs\":3000}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let res = t3_phone_mcp.bridge.act(mut client, act_args)
+            assert(res.text_json.contains("\"ok\":true"))
+            assert(res.text_json.contains("OK"))
+            assert(res.image_b64 is .Some(b) && b == "/9j/ok")
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(agent_state_hits.load(.Acquire) == 1u64)
+        assert(status_hits.load(.Acquire) == 2u64)
+        assert(batch_hits.load(.Acquire) == 2u64)
+    }
+}
+
+priv fn serve_v7_observe_stays_locked(
+    listen_fd: i32,
+    agent_state_hits: std.sync.Atomic<u64>,
+    status_hits: std.sync.Atomic<u64>,
+    obs_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: GET /observe -> 423 Locked
+    // 1: POST /agent-state -> 200 OK
+    // 2+: GET /status -> 200 (locked:true) until client budget expires (2 polls expected for 600ms)
+    while served < 4u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if req.starts_with("GET /observe") {
+            let _ = obs_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "423 Locked", "{\"error\":\"device_locked\",\"message\":\"Still locked.\"}")
+        } else if req.starts_with("POST /agent-state ") {
+            let _ = agent_state_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if req.starts_with("GET /status ") {
+            let _ = status_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"bridgeConnected\":true,\"wdaReady\":true,\"locked\":true,\"paused\":false}")
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v7_observe_wait_for_unlock_times_out_with_waited_ms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let agent_state_hits = std.sync.Atomic.new(0u64)
+        let status_hits = std.sync.Atomic.new(0u64)
+        let obs_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v7_observe_stays_locked(raw_lf, agent_state_hits, status_hits, obs_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let res = t3_phone_mcp.bridge.observe_with_wait(mut client, "auto", 480i64, 0.55, "", 600i64)
+            assert(res.image_b64.is_none())
+            assert(res.text_json.contains("\"httpStatus\":423"))
+            assert(res.text_json.contains("\"device_locked\""))
+            assert(res.text_json.contains("\"waitedMs\":"))
+            let parsed = try { std.json.Value.parse(res.text_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let waited = t3_phone_mcp.bridge.ji64(parsed, "waitedMs") ?? -1i64
+            assert(waited >= 500i64)
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(obs_hits.load(.Acquire) == 1u64)
+        assert(agent_state_hits.load(.Acquire) == 1u64)
+        assert(status_hits.load(.Acquire) == 2u64)
+    }
+}
+
+priv fn serve_v7_heal_503(listen_fd: i32, max_reqs: u64, heal_hits: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    while served < max_reqs {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if req.starts_with("POST /heal") {
+            let _ = heal_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"Phone bridge is not connected\",\"bridgeConnected\":false}")
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v7_heal_resurrect_false_skips_resurrection_and_returns_503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let heal_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v7_heal_503(raw_lf, 1u64, heal_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let out = t3_phone_mcp.bridge.heal(mut client, false, false)
+            assert(out.contains("\"httpStatus\":503"))
+            assert(out.contains("\"bridgeConnected\":false"))
+            assert(!out.contains("\"resurrected\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(heal_hits.load(.Acquire) == 1u64)
+    }
+}
+
+test "v7_mcp_tools_list_exposes_wait_for_unlock_and_resurrect" {
+    let s = t3_phone_mcp.mcp.compact_tools_schema()
+    let parsed = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(parsed.is_array() && parsed.len() == 5u64)
+    assert(t3_phone_mcp.mcp.SERVER_VERSION == "5.0.0")
+
+    let seen_wait: u64 = 0u64
+    let seen_resurrect: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        if parsed.at_view(i) is .Some(tool) {
+            let name = t3_phone_mcp.bridge.jstr(tool, "name") ?? ""
+            if tool.get_view("inputSchema") is .Some(schema) {
+                if schema.get_view("properties") is .Some(props) {
+                    if name == "phone_observe" || name == "phone_act" || name == "phone_batch" {
+                        assert(props.get_view("waitForUnlockMs").is_some())
+                        seen_wait = seen_wait + 1u64
+                    } else if name == "phone_heal" {
+                        assert(props.get_view("resurrect").is_some())
+                        seen_resurrect = seen_resurrect + 1u64
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    assert(seen_wait == 3u64)
+    assert(seen_resurrect == 1u64)
+}
+
+priv fn serve_v7_observe_literal_423_in_screen_text(
+    listen_fd: i32,
+    obs_hits: std.sync.Atomic<u64>,
+    agent_state_hits: std.sync.Atomic<u64>,
+    status_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    while served < 1u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if req.starts_with("GET /observe") {
+            let _ = obs_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(
+                cfd,
+                "200 OK",
+                "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Txt\",\"l\":\"error {\\\"httpStatus\\\":423}\",\"c\":[195,400]}]}",
+            )
+        } else if req.starts_with("POST /agent-state ") {
+            let _ = agent_state_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if req.starts_with("GET /status ") {
+            let _ = status_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"bridgeConnected\":true,\"wdaReady\":true,\"locked\":false,\"paused\":false}")
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v7_is_locked_observation_exact_prefix_no_false_positive" {
+    let real_locked = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"httpStatus\":423,\"error\":\"device_locked\",\"message\":\"Phone is locked.\",\"ms\":5}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(t3_phone_mcp.bridge.is_locked_observation(real_locked))
+
+    let with_image = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"httpStatus\":423,\"error\":\"device_locked\",\"message\":\"Phone is locked.\",\"ms\":5}",
+        image_b64: .Some("/9j/abc"),
+        image_mime: "image/jpeg",
+    }
+    assert(!t3_phone_mcp.bridge.is_locked_observation(with_image))
+
+    let screen_mentions_423 = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":true,\"elements\":[{\"r\":\"e1\",\"l\":\"\\\"httpStatus\\\":423\"}]}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(!t3_phone_mcp.bridge.is_locked_observation(screen_mentions_423))
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let obs_hits = std.sync.Atomic.new(0u64)
+        let agent_state_hits = std.sync.Atomic.new(0u64)
+        let status_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v7_observe_literal_423_in_screen_text(raw_lf, obs_hits, agent_state_hits, status_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let res = t3_phone_mcp.bridge.observe_with_wait(mut client, "auto", 480i64, 0.55, "", 500i64)
+            assert(res.text_json.contains("httpStatus"))
+            assert(!t3_phone_mcp.bridge.is_locked_observation(res))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(obs_hits.load(.Acquire) == 1u64)
+        assert(agent_state_hits.load(.Acquire) == 0u64)
+        assert(status_hits.load(.Acquire) == 0u64)
+    }
+}
