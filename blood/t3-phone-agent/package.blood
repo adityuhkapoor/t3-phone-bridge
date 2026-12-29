@@ -9,6 +9,8 @@ Package {
             libs: ["t3pa_macos"]
             frameworks: [
                 "Foundation",
+                "AppKit",
+                "ApplicationServices",
                 "AVFoundation",
                 "Speech",
                 "CoreAudio",

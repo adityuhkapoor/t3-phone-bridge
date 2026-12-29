@@ -1,0 +1,249 @@
+namespace t3_phone_agent.continuity
+
+// Handles are valid only for one native snapshot. Never combine the idle
+// Phone dial pad or a different banner with an in-call window's controls.
+pub struct View {
+    pub state: str = "idle",
+    pub confirm: u64 = 0u64,
+    pub end: u64 = 0u64,
+    pub open: u64 = 0u64,
+    pub keys: Vec<u64> = [],
+    ringing: bool = false,
+    ended: bool = false,
+    timer: bool = false,
+    mute: bool = false,
+    ambiguous: bool = false,
+    wrong_number: bool = false,
+}
+
+pub fn View.active(v: View) -> bool {
+    v.state == "in_call" || v.state == "keypad_open"
+}
+
+priv fn button(role: str) -> bool {
+    role == "AXButton" || role == "AXCheckBox" || role == "AXRadioButton"
+}
+
+priv fn timer(s: str) -> bool {
+    s.len() == 5u64 && s.byte(2u64) == 58u8 && s != "00:00" &&
+        s.byte(0u64) <= 53u8 && s.byte(3u64) <= 53u8 && t3_phone_agent.vault.digits_only(s).len() == 4u64
+}
+
+// Only real keypad captions. AXValue on a checkbox can be "1" for On.
+priv fn key(label: str) -> u64 {
+    match label {
+        "0" | "0, +" | "0 +" => 0u64,
+        "1" => 1u64,
+        "2" | "2, abc" | "2 abc" => 2u64,
+        "3" | "3, def" | "3 def" => 3u64,
+        "4" | "4, ghi" | "4 ghi" => 4u64,
+        "5" | "5, jkl" | "5 jkl" => 5u64,
+        "6" | "6, mno" | "6 mno" => 6u64,
+        "7" | "7, pqrs" | "7 pqrs" => 7u64,
+        "8" | "8, tuv" | "8 tuv" => 8u64,
+        "9" | "9, wxyz" | "9 wxyz" => 9u64,
+        "*" | "star" | "asterisk" | "*, star" => 10u64,
+        "#" | "pound" | "hash" | "number sign" | "#, pound" => 11u64,
+        _ => 12u64,
+    }
+}
+
+pub fn View.digit(v: View, ch: u8) -> u64 {
+    if v.state != "keypad_open" { return 0u64 }
+    let k = if ch == 42u8 { 10u64 } else if ch == 35u8 { 11u64 }
+        else if ch >= 48u8 && ch <= 57u8 { (ch-48u8).to_u64() } else { return 0u64 }
+    v.keys[k]
+}
+
+priv fn number_label(label: str, dial: str) -> bool {
+    // Apple may format the displayed number with nonbreaking spaces/hyphens.
+    let s = label.replace(" "," ").replace(" "," ").replace("‑","-")
+    if !s.starts_with("call ") { return false }
+    let i = 5u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c < 48u8 || c > 57u8) && c != 32u8 && c != 40u8 && c != 41u8 &&
+            c != 45u8 && c != 46u8 && !(c == 43u8 && i == 5u64) { return false }
+        i = i+1u64
+    }
+    let digits = t3_phone_agent.vault.digits_only(s)
+    t3_phone_agent.ivr.valid_dial(digits) && (dial.is_empty() || digits == dial)
+}
+
+priv fn inspect(mut v: View, row: std.json.Value, dial: str) {
+    let idx = t3_phone_agent.json.integer(row,"idx",0i64)
+    if idx <= 0i64 { return }
+    let handle = idx.to_u64()
+    let role = t3_phone_agent.json.string(row,"role")
+    let control = button(role) && t3_phone_agent.json.flag(row,"enabled",false)
+    let labels = ["title","desc","id","value"]
+    let digit = 12u64
+    let other_number = false
+    let requested = false
+    let mismatch = false
+    let i = 0u64
+    while i < labels.len() {
+        let s = t3_phone_agent.http.ascii_lower(t3_phone_agent.json.string(row,labels[i]).trim().clone())
+        i = i+1u64
+        if s.is_empty() { continue }
+        match s {
+            "call ended" | "call failed" | "disconnected" | "ended" => { v.ended = true }
+            "calling" | "calling…" | "calling..." | "ringing" | "ringing…" | "ringing..." | "incoming call" => { v.ringing = true }
+            _ => { if timer(s) { v.timer = true } }
+        }
+        // A generic Call button may have the destination in a separate
+        // prompt. Never accept it when that visible number disagrees.
+        if !dial.is_empty() && (role == "AXStaticText" || control) {
+            let digits = t3_phone_agent.vault.digits_only(s)
+            if t3_phone_agent.ivr.valid_dial(digits) && digits != dial { v.wrong_number = true }
+        }
+        if !control || i == 4u64 { continue }
+        match s {
+            "end" | "end call" | "hang up" | "leave" => {
+                if v.end != 0u64 && v.end != handle { v.ambiguous = true }
+                v.end = handle
+            }
+            "keypad" | "dialpad" | "show keypad" => { v.open = handle }
+            "mute" | "unmute" | "mute audio" => { v.mute = true }
+            "call" => { requested = true }
+            _ => {
+                if s.starts_with("call ") {
+                    if number_label(s,dial) { requested = true } else { mismatch = true }
+                }
+                let k = key(s)
+                if k == 12u64 && t3_phone_agent.vault.digits_only(s).len() > 1u64 { other_number = true }
+                if k < 12u64 {
+                    if (digit != 12u64 && k != digit) || (v.keys[k] != 0u64 && v.keys[k] != handle) {
+                        v.ambiguous = true
+                    }
+                    digit = k
+                    v.keys[k] = handle
+                }
+            }
+        }
+    }
+    if digit < 12u64 && (other_number || requested || v.end == handle || v.open == handle) {
+        v.ambiguous = true
+    }
+    if requested && !mismatch {
+        if v.confirm != 0u64 && v.confirm != handle { v.ambiguous = true }
+        v.confirm = handle
+    }
+}
+
+priv fn finish(mut v: View) {
+    let pad = v.keys[0u64] != 0u64 && v.keys[1u64] != 0u64
+    if v.ended { v.state = "ended" }
+    else if v.ambiguous && v.end != 0u64 { v.state = "unavailable" }
+    else if v.ringing { v.state = "ringing" }
+    else if v.end != 0u64 {
+        if pad { v.state = "keypad_open" }
+        else if v.mute || v.timer || v.open != 0u64 { v.state = "in_call" }
+        else { v.state = "ringing" }
+    } else if v.confirm != 0u64 && !v.ambiguous && !v.wrong_number && !pad { v.state = "confirm_call" }
+}
+
+// Native DFS emits each window contiguously. A second plausible live call
+// is unsafe for automatic responses, especially locally bound secret slots.
+pub fn classify(raw: str, dial: str) -> View {
+    let bad = View { state: "unavailable" }
+    let rows = try { std.json.Value.parse(raw)? } catch { _ => { return bad } }
+    if !rows.is_array() || rows.len() > 600u64 { return bad }
+    let found = View {}
+    let i = 0u64
+    while i < rows.len() {
+        let .Some(first) = rows.at_view(i) else { return bad }
+        let window = t3_phone_agent.json.integer(first,"window",0i64)
+        let pid = t3_phone_agent.json.integer(first,"pid",0i64)
+        let view = View { keys: Vec.filled(12u64,0u64) }
+        while i < rows.len() {
+            let .Some(row) = rows.at_view(i) else { return bad }
+            if t3_phone_agent.json.integer(row,"window",0i64) != window || t3_phone_agent.json.integer(row,"pid",0i64) != pid { break }
+            inspect(mut view,row,dial)
+            i = i+1u64
+        }
+        finish(mut view)
+        if view.state == "unavailable" { return bad }
+        if view.active() || view.ringing {
+            if found.active() || found.ringing { return bad }
+            found = view
+        } else if !found.active() && !found.ringing && view.state != "idle" {
+            if view.state == "confirm_call" && found.state == "confirm_call" { return bad }
+            if found.state != "confirm_call" { found = view }
+        }
+    }
+    found
+}
+
+pub fn snapshot(dial: str) -> View needs { t3_phone_agent.macos.AudioSys } {
+    classify(t3_phone_agent.macos.take_buf(t3_phone_agent.macos.AudioSys.continuity_elements()) ?? "",dial)
+}
+
+priv fn press(idx: u64) -> bool needs { t3_phone_agent.macos.AudioSys } {
+    idx != 0u64 && t3_phone_agent.macos.AudioSys.continuity_press(idx) != 0i32
+}
+
+pub fn hangup() -> str needs { t3_phone_agent.macos.AudioSys } {
+    let v = snapshot("")
+    if !v.active() && v.state != "ringing" { return "no_active_call" }
+    if press(v.end) { "" } else { "hangup_failed" }
+}
+
+pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> str
+    needs { std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    if !t3_phone_agent.ivr.valid_dial(digits) { return "missing_dial" }
+    let before = snapshot("").state
+    if before == "unavailable" { return "continuity_unavailable" }
+    if before != "idle" && before != "ended" { return "already_in_call" }
+    if (lock.with { mut s => s.hangup }) { return "cancelled" }
+    if t3_phone_agent.macos.AudioSys.continuity_dial(digits) == 0i32 { return "dial_failed" }
+    let clock = std.time.Timer.start()
+    let confirmed = false
+    while clock.elapsed_ms() < 30000u64 {
+        let v = snapshot(digits)
+        if (lock.with { mut s => s.hangup }) {
+            if v.end != 0u64 && (v.active() || v.state == "ringing") {
+                return if press(v.end) { "hung_up" } else { "hangup_failed" }
+            }
+            if v.state == "confirm_call" || v.state == "ended" { return "cancelled" }
+        } else if v.active() { return "" }
+        else if v.state == "ended" { return "ended" }
+        else if v.state == "unavailable" { return "continuity_unavailable" }
+        else if v.state == "ringing" { confirmed = true }
+        else if !confirmed && v.state == "confirm_call" {
+            if !press(v.confirm) { return "confirm_failed" }
+            confirmed = true
+        }
+        std.time.sleep(std.time.millis(150i64))
+    }
+    "dial_timeout"
+}
+
+pub fn dial_dtmf(digits: str) -> str needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
+    if !t3_phone_agent.ivr.valid_keys(digits) { return "invalid_keys" }
+    let i = 0u64
+    let opened = false
+    let clock = std.time.Timer.start()
+    while i < digits.len() {
+        let v = snapshot("")
+        if !v.active() { return "no_active_call" }
+        if v.state != "keypad_open" {
+            if i != 0u64 || clock.elapsed_ms() >= 2000u64 { return "keypad_closed" }
+            if !opened && !press(v.open) { return "keypad_failed" }
+            opened = true
+            std.time.sleep(std.time.millis(80i64))
+            continue
+        }
+        // Check the entire remaining sequence before sending any prefix.
+        let j = i
+        while j < digits.len() {
+            if v.digit(digits.byte(j)) == 0u64 { return "missing_key" }
+            j = j+1u64
+        }
+        if !press(v.digit(digits.byte(i))) { return "key_failed" }
+        i = i+1u64
+        if i < digits.len() { std.time.sleep(std.time.millis(240i64)) }
+    }
+    ""
+}

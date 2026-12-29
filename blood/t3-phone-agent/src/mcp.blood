@@ -22,6 +22,7 @@ pub struct Config {
     pub timeout: i64,
     pub hook: str = "",
     pub sip: bool = false,
+    pub continuity: bool = false,
     pub chex_dial: str = "",
     pub tu_dial: str = "",
 }
@@ -46,12 +47,28 @@ pub fn list(c: Config) -> str {
     "{\"ok\":true,\"playbooks\":${std.json.encode(names)}}"
 }
 
+pub fn Config.transport(c: Config) -> str {
+    if c.continuity { "continuity" } else if c.sip { "sip" } else { "iphone" }
+}
+
+pub fn continuity_ready(raw: str, mic: bool) -> bool {
+    let a = try { std.json.Value.parse(raw)? } catch { _ => { return false } }
+    let route = if mic { t3_phone_agent.json.string(a,"micAuth") == "authorized" }
+        else { t3_phone_agent.json.flag(a,"processTapAPI",false) &&
+            a.get_view("tapTargets") is .Some(ids) && ids.is_array() && ids.len() > 0u64 }
+    route && t3_phone_agent.json.flag(a,"axTrusted",false) && t3_phone_agent.json.flag(a,"phoneAppAvailable",false)
+        && t3_phone_agent.json.flag(a,"onDeviceSttAvailable",false) && t3_phone_agent.json.flag(a,"speechAvailable",false)
+        && t3_phone_agent.json.string(a,"speechAuth") == "authorized"
+}
+
 pub fn doctor() -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
 {
     let g = t3_phone_agent.phone.GatewayClient.from_env()
     let status = g.state()
-    "{\"ok\":true,\"audio\":${t3_phone_agent.macos.doctor_json()},\"callState\":${std.json.encode(status)}}"
+    let audio = t3_phone_agent.macos.doctor_json()
+    let ready = continuity_ready(audio,(std.sys.Env.var("T3_PHONE_AUDIO_MODE") ?? "") == "mic")
+    "{\"ok\":true,\"audio\":${audio},\"callState\":${std.json.encode(status)},\"continuityReady\":${ready}}"
 }
 
 pub fn execute(c: Config, pb: t3_phone_agent.ivr.IvrPlaybook, dry: bool) -> (bool,str)
@@ -61,9 +78,9 @@ pub fn execute(c: Config, pb: t3_phone_agent.ivr.IvrPlaybook, dry: bool) -> (boo
         let v = if c.vault.entries.is_empty() { t3_phone_agent.ivr.fixture() } else { c.vault.clone() }
         t3_phone_agent.ivr.simulate(pb,v,pb.prompts)
     } else {
-        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
-        let _ = t3_phone_agent.status.reserve(lock)
-        let call = t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout,c.hook,c.sip,lock)
+        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot { transport: c.transport() })
+        let _ = t3_phone_agent.status.reserve_for(lock,c.transport())
+        let call = t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout,c.hook,c.sip,c.continuity,lock)
         let _ = std.sync.Mutex.into_inner(move lock)
         call
     }
@@ -130,7 +147,7 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
                 let m = t3_phone_agent.ivr.simulate(pb,v,pb.prompts)
                 return (m.ok(),m.report())
             }
-            if !t3_phone_agent.status.reserve(lock) { return busy }
+            if !t3_phone_agent.status.reserve_for(lock,c.transport()) { return busy }
             let background = t3_phone_agent.json.flag(args,"async",false)
             let _ = jobs.send((name.clone(),t3_phone_agent.json.string(args,"playbook"),background))
             if background { return (true,"{\"ok\":true,\"status\":\"accepted\"}") }
@@ -149,7 +166,7 @@ priv fn control(c: Config, name: str, raw: str) -> (bool,str)
 {
     let invalid = (false,"{\"ok\":false,\"status\":\"invalid_arguments\"}")
     let args = try { std.json.Value.parse(raw)? } catch { _ => { return invalid } }
-    if c.sip && name != "call_doctor" {
+    if (c.sip || c.continuity) && name != "call_doctor" {
         if name == "call_hangup" || name == "call_send_dtmf" || name == "call_send_secret_dtmf" || name == "call_speak" {
             return (false,"{\"ok\":false,\"status\":\"no_active_call\"}")
         }
@@ -262,7 +279,7 @@ priv fn read_requests(c: Config, lock: std.sync.Mutex<t3_phone_agent.status.Snap
 pub fn serve(c: Config)
     needs { std.sys.Stdio, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys, std.tasks.Tasks }
 {
-    let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
+    let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot { transport: c.transport() })
     let jobs = std.sync.Channel.new<(str,str,bool)>(1u64)
     let replies = std.sync.Channel.new<(bool,str)>(1u64)
     scope {
@@ -278,7 +295,7 @@ pub fn serve(c: Config)
                 continue
             }
             let .Some(pb) = c.select(name) else { break }
-            let m = t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout,c.hook,c.sip,lock)
+            let m = t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout,c.hook,c.sip,c.continuity,lock)
             t3_phone_agent.status.update(lock,m,"",t3_phone_agent.macos.AudioSys.overflow_drops(),true)
             if !background { let _ = replies.send((m.ok(),m.report())) }
         }

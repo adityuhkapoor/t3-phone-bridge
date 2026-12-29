@@ -3,6 +3,8 @@
 // Zero third-party dependencies: uses only Apple system frameworks.
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 #import <CoreAudio/CoreAudio.h>
@@ -19,6 +21,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -122,6 +125,9 @@ static NSString *t3pa_mic_auth_str(AVAuthorizationStatus st) {
     return @"unknown";
 }
 
+static NSString *const phonePath = @"/System/Applications/Phone.app";
+static NSDictionary<NSNumber *, NSString *> *tapProcesses(void) API_AVAILABLE(macos(14.2));
+
 uint64_t t3pa_sys_doctor(void) {
     @autoreleasepool {
         SFSpeechRecognizerAuthorizationStatus sAuth = [SFSpeechRecognizer authorizationStatus];
@@ -131,7 +137,12 @@ uint64_t t3pa_sys_doctor(void) {
         BOOL onDev = rec ? rec.supportsOnDeviceRecognition : NO;
         BOOL avail = rec ? rec.isAvailable : NO;
         BOOL tapAvailable = NO;
-        if (@available(macOS 14.2, *)) tapAvailable = YES;
+        NSArray *targets = @[];
+        if (@available(macOS 14.2, *)) {
+            tapAvailable = YES;
+            targets = [[NSSet setWithArray:tapProcesses().allValues ?: @[]].allObjects
+                       sortedArrayUsingSelector:@selector(compare:)];
+        }
         NSDictionary *out = @{
             @"speechAuth": t3pa_speech_auth_str(sAuth),
             @"micAuth": t3pa_mic_auth_str(mAuth),
@@ -139,6 +150,9 @@ uint64_t t3pa_sys_doctor(void) {
             @"onDeviceSttAvailable": @(onDev),
             @"locale": @"en-US",
             @"processTapAPI": @(tapAvailable),
+            @"tapTargets": targets,
+            @"axTrusted": AXIsProcessTrusted() ? @YES : @NO,
+            @"phoneAppAvailable": @([NSFileManager.defaultManager fileExistsAtPath:phonePath]),
         };
         return t3pa_buf_from_json_obj(out);
     }
@@ -167,6 +181,9 @@ static NSString *transcript;
 static uint64_t generation;
 static BOOL failed, rollover;
 static AudioObjectID tap, aggregate;
+static NSDictionary<NSNumber *, NSString *> *attached;
+static NSUUID *tapUUID;
+static BOOL tapRequired;
 static AudioDeviceIOProcID proc;
 static int64_t suppressUntil, nextTapCheck;
 static AVSpeechSynthesizer *synth;
@@ -241,6 +258,8 @@ static void endTap(void) {
         if (tap) AudioHardwareDestroyProcessTap(tap);
     }
     tap = aggregate = 0;
+    attached = nil;
+    tapUUID = nil;
 }
 
 static BOOL property(AudioObjectID obj, AudioObjectPropertySelector key, void *dst, UInt32 size) {
@@ -249,25 +268,60 @@ static BOOL property(AudioObjectID obj, AudioObjectPropertySelector key, void *d
 }
 
 API_AVAILABLE(macos(14.2))
-static BOOL startTap(void) {
+static NSDictionary<NSNumber *, NSString *> *tapProcesses(void) {
     AudioObjectPropertyAddress addr = { kAudioHardwarePropertyProcessObjectList,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) || !size) return NO;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) || !size) return nil;
     NSMutableData *data = [NSMutableData dataWithLength:size];
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, data.mutableBytes)) return NO;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, data.mutableBytes)) return nil;
     const AudioObjectID *objects = data.bytes;
-    NSArray *allowed = @[@"com.apple.FaceTime", @"com.apple.ScreenContinuity", @"com.apple.callservicesd"];
-    NSMutableArray *targets = [NSMutableArray array];
+    NSArray *allowed = @[@"com.apple.avconferenced", @"com.apple.TelephonyUtilities", @"com.apple.mobilephone",
+                         @"com.apple.FaceTime", @"com.apple.ScreenContinuity", @"com.apple.callservicesd"];
+    NSMutableDictionary *targets = [NSMutableDictionary dictionary];
     for (UInt32 i = 0; i < size / sizeof(AudioObjectID); ++i) {
         CFStringRef bundle = NULL;
         if (!property(objects[i], kAudioProcessPropertyBundleID, &bundle, sizeof(bundle)) || !bundle) continue;
-        if ([allowed containsObject:CFBridgingRelease(bundle)]) [targets addObject:@(objects[i])];
+        NSString *name = CFBridgingRelease(bundle);
+        if ([allowed containsObject:name]) targets[@(objects[i])] = name;
     }
-    if (!targets.count) return NO;
-    CATapDescription *desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:targets];
+    return targets;
+}
+
+API_AVAILABLE(macos(14.2))
+static CATapDescription *tapDescription(NSDictionary *targets) {
+    CATapDescription *desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:targets.allKeys];
     desc.privateTap = YES;
-    desc.UUID = NSUUID.UUID;
+    desc.UUID = tapUUID;
+    return desc;
+}
+
+// Update the existing mono tap without dropping buffered audio or changing
+// the aggregate UID. Compare object IDs too, as renderers may relaunch.
+int32_t t3pa_sys_refresh_tap(void) {
+    @autoreleasepool {
+        if (@available(macOS 14.2, *)) {
+            if (!tap) return 0;
+            NSDictionary *targets = tapProcesses();
+            if (!targets.count) return 0;
+            if ([targets isEqual:attached]) return 1;
+            CATapDescription *desc = tapDescription(targets);
+            AudioObjectPropertyAddress addr = { kAudioTapPropertyDescription,
+                kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            if (AudioObjectSetPropertyData(tap, &addr, 0, NULL, sizeof(desc), &desc)) return 0;
+            attached = targets;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+API_AVAILABLE(macos(14.2))
+static BOOL startTap(void) {
+    attached = tapProcesses();
+    if (!attached.count) return NO;
+    tapUUID = NSUUID.UUID;
+    CATapDescription *desc = tapDescription(attached);
     if (AudioHardwareCreateProcessTap(desc, &tap) || !tap) return NO;
     AudioStreamBasicDescription asbd = {0};
     if (!property(tap, kAudioTapPropertyFormat, &asbd, sizeof(asbd)) ||
@@ -344,6 +398,160 @@ static void pump(void) {
     [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
 }
 
+// Background Continuity control. Only the main call loop uses this snapshot.
+// Keep actual button handles, never resolve an index by walking a changed tree.
+static NSMutableDictionary<NSNumber *, NSArray *> *buttons;
+// AX calls block on the target process. Scan different PIDs concurrently,
+// with one shared node budget and a fresh range of handles per snapshot.
+enum { AXBudget = 600 };
+static uint64_t buttonBase;
+static atomic_uint visited;
+static int64_t snapshotTime;
+
+static NSArray *attributes(AXUIElementRef node, NSArray *keys) {
+    CFArrayRef result = NULL;
+    AXUIElementSetMessagingTimeout(node, 0.1f);
+    AXError err = AXUIElementCopyMultipleAttributeValues(node, (__bridge CFArrayRef)keys, 0, &result);
+    NSArray *values = CFBridgingRelease(result);
+    return err == kAXErrorSuccess && values.count == keys.count ? values : nil;
+}
+
+static NSString *axText(id value) {
+    return [value isKindOfClass:NSString.class] && [value length] <= 512 ? value : @"";
+}
+
+static NSArray *buttonKeys(void) {
+    return @[NSAccessibilityRoleAttribute, NSAccessibilityTitleAttribute, NSAccessibilityDescriptionAttribute,
+             NSAccessibilityIdentifierAttribute, NSAccessibilityEnabledAttribute];
+}
+
+static NSArray *identity(NSArray *fields) {
+    return @[fields[0], axText(fields[1]), axText(fields[2]), axText(fields[3])];
+}
+
+static BOOL enabledButton(NSArray *fields) {
+    return [fields[4] isEqual:@YES] && [@[@"AXButton", @"AXCheckBox", @"AXRadioButton"] containsObject:fields[0]];
+}
+
+static void walkAX(AXUIElementRef node, pid_t pid, NSString *bundle, NSUInteger window,
+                   NSUInteger depth, BOOL sceneChild, NSMutableArray *rows, NSMutableSet *seen, NSArray *keys) {
+    if (depth > 12 || !node || CFGetTypeID(node) != AXUIElementGetTypeID()) return;
+    if ([seen containsObject:(__bridge id)node]) return;
+    unsigned index = atomic_fetch_add(&visited, 1);
+    if (index >= AXBudget) return;
+    [seen addObject:(__bridge id)node];
+    NSArray *v = attributes(node, keys);
+    if (!v) return;
+    NSString *role = axText(v[0]);
+    NSNumber *idx = @(buttonBase + index);
+    if (enabledButton(v)) {
+        @synchronized (buttons) { buttons[idx] = @[(__bridge id)node, identity(v)]; }
+    }
+    [rows addObject:@{@"idx":idx, @"pid":@(pid), @"bundleId":bundle, @"window":@(window),
+                      @"role":role, @"title":axText(v[1]), @"desc":axText(v[2]), @"id":axText(v[3]),
+                      @"enabled":@([v[4] isEqual:@YES]), @"value":axText(v[5])}];
+    // Skip contact/history tables. They can contain hundreds of unrelated
+    // Call buttons, and must not crowd a later call banner out of the budget.
+    if ((sceneChild && [role isEqual:@"AXGroup"]) || [role isEqual:@"AXMenu"] ||
+        [role isEqual:@"AXTable"] || [role isEqual:@"AXOutline"] || ![v[6] isKindOfClass:NSArray.class]) return;
+    BOOL scene = [bundle isEqual:@"com.apple.mobilephone"] && [axText(v[3]) isEqual:@"SceneWindow"];
+    for (id child in v[6]) {
+        if (atomic_load(&visited) >= AXBudget) break;
+        walkAX((__bridge AXUIElementRef)child, pid, bundle, window, depth+1, scene, rows, seen, keys);
+    }
+}
+
+void t3pa_sys_continuity_clear(void) {
+    buttons = nil;
+}
+
+uint64_t t3pa_sys_continuity_elements(void) {
+    @autoreleasepool {
+        t3pa_sys_continuity_clear();
+        if (!AXIsProcessTrusted()) return 0;
+        buttons = [NSMutableDictionary dictionary];
+        NSMutableArray *rows = [NSMutableArray array];
+        buttonBase += AXBudget;
+        atomic_store(&visited, 0);
+        NSArray *keys = [buttonKeys() arrayByAddingObjectsFromArray:@[NSAccessibilityValueAttribute,
+                                                                      NSAccessibilityChildrenAttribute]];
+        NSArray *bundles = @[@"com.apple.mobilephone", @"com.apple.FaceTime",
+                             @"com.apple.NotificationCenter", @"com.apple.notificationcenterui",
+                             @"com.apple.TelephonyUtilities"];
+        NSMutableArray<NSRunningApplication *> *apps = [NSMutableArray array];
+        for (NSString *bundle in bundles)
+            [apps addObjectsFromArray:[NSRunningApplication runningApplicationsWithBundleIdentifier:bundle]];
+        dispatch_apply(apps.count, DISPATCH_APPLY_AUTO, ^(size_t n) {
+            @autoreleasepool {
+                NSRunningApplication *app = apps[n];
+                pid_t pid = app.processIdentifier;
+                NSString *bundle = app.bundleIdentifier;
+                if (pid <= 0 || app.terminated || ![bundles containsObject:bundle]) return;
+                AXUIElementRef root = AXUIElementCreateApplication(pid);
+                if (!root) return;
+                NSArray *groups = attributes(root, @[(__bridge NSString *)kAXWindowsAttribute,
+                    (__bridge NSString *)kAXExtrasMenuBarAttribute, (__bridge NSString *)kAXChildrenAttribute,
+                    (__bridge NSString *)kAXMenuBarAttribute]);
+                CFRelease(root);
+                if (!groups) return;
+                // Some notification banners are direct application children.
+                // Skip only the ordinary menu bar, retaining menu extras.
+                NSMutableSet *seen = [NSMutableSet setWithObject:groups[3]];
+                NSMutableArray *local = [NSMutableArray array];
+                NSUInteger window = 0;
+                for (NSUInteger i = 0; i < 3; i++) {
+                    id group = groups[i];
+                    for (id item in [group isKindOfClass:NSArray.class] ? group : @[group]) {
+                        if (atomic_load(&visited) >= AXBudget) break;
+                        walkAX((__bridge AXUIElementRef)item, pid, bundle, ++window, 0, NO, local, seen, keys);
+                    }
+                }
+                @synchronized (rows) { [rows addObjectsFromArray:local]; }
+            }
+        });
+        snapshotTime = nowMs();
+        NSData *data = [NSJSONSerialization dataWithJSONObject:rows options:0 error:NULL];
+        return data ? t3pa_buf_alloc_bytes(data.bytes, data.length, 1) : 0;
+    }
+}
+
+int32_t t3pa_sys_continuity_press(uint64_t idx) {
+    @autoreleasepool {
+        NSArray *saved = buttons[@(idx)];
+        t3pa_sys_continuity_clear();
+        if (!saved || !AXIsProcessTrusted() || nowMs()-snapshotTime > 1000) return 0;
+        AXUIElementRef node = (__bridge AXUIElementRef)saved[0];
+        NSArray *current = attributes(node, buttonKeys());
+        if (!current || !enabledButton(current) || ![identity(current) isEqual:saved[1]]) return 0;
+        return AXUIElementPerformAction(node, kAXPressAction) == kAXErrorSuccess;
+    }
+}
+
+int32_t t3pa_sys_continuity_dial(const uint8_t *digits, uint64_t len) {
+    @autoreleasepool {
+        if (!digits || len < 7 || len > 15 || !AXIsProcessTrusted() ||
+            ![NSFileManager.defaultManager fileExistsAtPath:phonePath]) return 0;
+        for (uint64_t i = 0; i < len; ++i) if (digits[i] < '0' || digits[i] > '9') return 0;
+        NSURL *url = [NSURL URLWithString:[@"tel://" stringByAppendingString:t3pa_nsstring(digits, len)]];
+        NSWorkspaceOpenConfiguration *cfg = NSWorkspaceOpenConfiguration.configuration;
+        cfg.activates = NO;
+        cfg.hides = NO;
+        __block BOOL ok = NO;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [NSWorkspace.sharedWorkspace openURLs:@[url] withApplicationAtURL:[NSURL fileURLWithPath:phonePath]
+            configuration:cfg completionHandler:^(NSRunningApplication *app, NSError *error) {
+                ok = !error && [app.bundleIdentifier isEqual:@"com.apple.mobilephone"];
+                dispatch_semaphore_signal(done);
+            }];
+        int64_t deadline = nowMs()+5000;
+        while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) {
+            if (nowMs() >= deadline) return 0;
+            pump();
+        }
+        return ok;
+    }
+}
+
 void t3pa_sys_tts_stop(void) {
     [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     synth = nil;
@@ -372,6 +580,7 @@ void t3pa_sys_stt_stop(void) {
     }
 }
 
+// 1 = gateway with authorized mic fallback, 2 = RTP, 3 = tap only.
 int32_t t3pa_sys_stt_start(int32_t onDevice) {
     @autoreleasepool {
         if (!onDevice || [SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return 0;
@@ -388,6 +597,7 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
         ring.overflow_drops = 0;
         failed = NO;
         transcript = @"";
+        tapRequired = onDevice == 3;
         if (onDevice == 2) {
             format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000 channels:1];
             recognize();
@@ -400,7 +610,7 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
         }
         if (!ok) {
             endTap();
-            if (!startMic()) {
+            if (tapRequired || !startMic()) {
                 t3pa_sys_stt_stop();
                 return 0;
             }
@@ -432,7 +642,12 @@ int32_t t3pa_sys_frame(uint8_t *dst, uint64_t len) {
         if (tap && nowMs() >= nextTapCheck) {
             nextTapCheck = nowMs() + 1000;
             UInt32 alive = 0;
-            if (property(aggregate, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof(alive)) && !alive) {
+            BOOL known = property(aggregate, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof(alive));
+            if (tapRequired && (!known || !alive)) return -1;
+            // A banner can precede the call renderer registering with HAL.
+            if (tapRequired && ![attached.allValues containsObject:@"com.apple.avconferenced"] &&
+                !t3pa_sys_refresh_tap()) return -1;
+            if (known && !alive) {
                 endTap();
                 discardAudio();
                 if (!startMic()) return -1;

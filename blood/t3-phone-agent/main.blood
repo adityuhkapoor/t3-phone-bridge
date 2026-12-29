@@ -8,7 +8,7 @@ priv fn println_str(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: t3-phone-agent <doctor | bench [--speech] | mcp | list-playbooks | play-dtmf <digits> | speak <text> | dry-run <name|--playbook file.json> | call <name|--playbook file.json>> [--secrets-file <0600-json>] [--keychain-service <svc>] [--keychain-account <acct>] [--dial digits] [--sip] [--inband-dtmf] [--unknown-hook <absolute-executable>] [--timeout-sec <N>]"
+    "usage: t3-phone-agent <doctor | bench [--speech] | mcp | list-playbooks | play-dtmf <digits> | speak <text> | dry-run <name|--playbook file.json> | call <name|--playbook file.json>> [--secrets-file <0600-json>] [--keychain-service <svc>] [--keychain-account <acct>] [--dial digits] [--sip | --continuity] [--inband-dtmf] [--unknown-hook <absolute-executable>] [--timeout-sec <N>]"
 }
 
 priv fn run_cli(args: Vec<str>) -> u8
@@ -76,6 +76,7 @@ priv fn run_cli(args: Vec<str>) -> u8
         if seen.contains(option) { return 2u8 }
         seen.push(option.clone())
         i = i+1u64
+        if option == "--continuity" { config.continuity = true; continue }
         if option == "--sip" { config.sip = true; continue }
         if option == "--inband-dtmf" { config.inband = true; continue }
         if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return 2u8 }
@@ -104,6 +105,7 @@ priv fn run_cli(args: Vec<str>) -> u8
         }
         i = i+1u64
     }
+    if config.continuity && (config.sip || config.inband) { return 2u8 }
     if !path.is_empty() && !service.is_empty() || service.is_empty() != account.is_empty() { return 2u8 }
     if !path.is_empty() && !config.vault.load_from_file(path) { return 2u8 }
     if !service.is_empty() && !config.vault.load_from_keychain(service,account) { return 2u8 }

@@ -512,7 +512,7 @@ test "queued_iphone_actions_stop_at_423_before_media_or_taps" {
             let gw = t3_phone_agent.phone.GatewayClient { ctl: ep.clone(), wda: ep.clone() }
             let i = 0u64
             while t3_phone_agent.status.take(lock) is .Some(action) {
-                assert(t3_phone_agent.live.dispatch(gw,action,v,false) == "device_locked")
+                assert(t3_phone_agent.live.dispatch(gw,action,v,false,false) == "device_locked")
                 i = i+1u64
             }
             assert(std.tasks.Task.join_ok(move server) && i == 3u64)
@@ -520,4 +520,156 @@ test "queued_iphone_actions_stop_at_423_before_media_or_taps" {
         std.sync.Channel.release(move ports)
         let _ = std.sync.Mutex.into_inner(move lock)
     }
+}
+
+test "continuity_classifies_call_windows_and_ignores_idle_keypad" {
+    let end = r#"{"idx":1,"role":"AXButton","desc":"End Call","enabled":true}"#
+    let pad = r#"{"idx":2,"role":"AXButton","desc":"Keypad","enabled":true}"#
+    assert(t3_phone_agent.continuity.classify("[]","").state == "idle")
+    assert(t3_phone_agent.continuity.classify("","").state == "unavailable")
+    assert(t3_phone_agent.continuity.classify("[${pad}]","").state == "idle")
+    let view = t3_phone_agent.continuity.classify("[${end},${pad}]","")
+    assert(view.state == "in_call" && view.open == 2u64 && view.end == 1u64)
+    let scenarios = [
+        ("Calling…","ringing"), ("Ringing","ringing"), ("00:01","in_call"), ("59:59","in_call"),
+        ("60:00","ringing"), ("00:60","ringing"), ("00:00","ringing"), ("Call Ended","ended")
+    ]
+    let i = 0u64
+    while i < scenarios.len() {
+        let (label,state) = scenarios[i]
+        let raw = "[${end},{\"idx\":2,\"role\":\"AXStaticText\",\"value\":${std.json.encode(label)}}]"
+        assert(t3_phone_agent.continuity.classify(raw,"").state == state)
+        i = i+1u64
+    }
+    let split = r#"[{"idx":1,"pid":2,"window":1,"role":"AXButton","title":"End","enabled":true},
+        {"idx":2,"pid":2,"window":1,"role":"AXCheckBox","title":"Mute","enabled":true},
+        {"idx":3,"pid":2,"window":2,"role":"AXButton","title":"0","enabled":true},
+        {"idx":4,"pid":2,"window":2,"role":"AXButton","title":"1","enabled":true}]"#
+    assert(t3_phone_agent.continuity.classify(split,"").state == "in_call")
+}
+
+test "continuity_only_accepts_exact_enabled_keypad_buttons" {
+    let raw = r#"[{"idx":1,"role":"AXButton","title":"End","enabled":true},
+        {"idx":2,"role":"AXButton","id":"0","enabled":true},
+        {"idx":3,"role":"AXCheckBox","desc":"1","enabled":true},
+        {"idx":4,"role":"AXRadioButton","title":"2, ABC","enabled":true},
+        {"idx":5,"role":"AXButton","desc":"Star","enabled":true},
+        {"idx":6,"role":"AXButton","desc":"Pound","enabled":true},
+        {"idx":7,"role":"AXStaticText","title":"3","enabled":true},
+        {"idx":8,"role":"AXButton","title":"4, Calls","enabled":true},
+        {"idx":9,"role":"AXButton","desc":"5","enabled":false},
+        {"idx":10,"role":"AXButton","desc":"6:01","enabled":true},
+        {"idx":11,"role":"AXButton","title":"7 000 000","enabled":true},
+        {"idx":12,"role":"AXCheckBox","value":"8","enabled":true},
+        {"idx":13,"role":"AXButton","desc":"9, ABC","enabled":true}]"#
+    let view = t3_phone_agent.continuity.classify(raw,"")
+    assert(view.state == "keypad_open")
+    let keys = "012*#3456A789"
+    let i = 0u64
+    while i < keys.len() {
+        let expected = if i < 5u64 { i+2u64 } else { 0u64 }
+        assert(view.digit(keys.byte(i)) == expected)
+        i = i+1u64
+    }
+    let symbols = t3_phone_agent.continuity.classify(raw.replace("Star","*").replace("Pound","#"),"")
+    assert(symbols.digit(42u8) == 5u64 && symbols.digit(35u8) == 6u64)
+    assert(t3_phone_agent.continuity.classify(raw.replace("End","Call Ended"),"").digit(49u8) == 0u64)
+}
+
+test "continuity_confirm_and_hangup_are_exact_and_destination_bound" {
+    let plain = r#"[{"idx":4,"role":"AXButton","title":"Call","enabled":true}]"#
+    let digits = t3_phone_agent.vault.digits_only("(000) 000-0")
+    let v = t3_phone_agent.continuity.classify(plain,digits)
+    assert(v.state == "confirm_call" && v.confirm == 4u64)
+    let conflict = plain.replace("]",r#",{"idx":5,"role":"AXStaticText","value":"(000) 000-1"}]"#)
+    assert(t3_phone_agent.continuity.classify(conflict,digits).state != "confirm_call")
+    let numbered = plain.replace("Call","Call (000) 000-0")
+    assert(t3_phone_agent.continuity.classify(numbered,digits).confirm == 4u64)
+    assert(t3_phone_agent.continuity.classify(numbered,"${digits}1").confirm == 0u64)
+    assert(t3_phone_agent.continuity.classify(plain.replace("Call","Call back ${digits}"),digits).confirm == 0u64)
+    assert(t3_phone_agent.continuity.classify(plain.replace("AXButton","AXStaticText"),digits).confirm == 0u64)
+    assert(t3_phone_agent.continuity.classify(plain.replace("true","false"),digits).confirm == 0u64)
+    let labels = ["End","End Call","Hang Up","Leave","End meeting","End Calls","Leave message"]
+    let i = 0u64
+    while i < labels.len() {
+        let view = t3_phone_agent.continuity.classify(plain.replace("Call",labels[i]),"")
+        assert(view.end == (if i < 4u64 { 4u64 } else { 0u64 }))
+        i = i+1u64
+    }
+}
+
+test "doctor_distinguishes_denied_wda_and_independent_continuity_readiness" {
+    assert(t3_phone_agent.phone.wda_auth_denied(r#"{"value":{"detail":"auth=DENIED(41)"}}"#))
+    assert(t3_phone_agent.phone.wda_auth_denied(r#"{"authError":"denied"}"#))
+    assert(!t3_phone_agent.phone.wda_auth_denied(r#"{"value":{"detail":"ready","authError":""}}"#))
+    assert(!t3_phone_agent.phone.wda_auth_denied("DENIED(41)"))
+    let audio = r#"{"axTrusted":true,"phoneAppAvailable":true,"speechAuth":"authorized","speechAvailable":true,
+        "onDeviceSttAvailable":true,"processTapAPI":true,"tapTargets":["com.apple.avconferenced"],"micAuth":"not_determined"}"#
+    assert(t3_phone_agent.mcp.continuity_ready(audio,false))
+    assert(!t3_phone_agent.mcp.continuity_ready(audio,true))
+    assert(!t3_phone_agent.mcp.continuity_ready(audio.replace("axTrusted","missing"),false))
+    assert(!t3_phone_agent.mcp.continuity_ready(audio.replace("phoneAppAvailable","missing"),false))
+    assert(!t3_phone_agent.mcp.continuity_ready(audio.replace("tapTargets","missing"),false))
+    assert(t3_phone_agent.mcp.continuity_ready(audio.replace("not_determined","authorized"),true))
+}
+
+test "continuity_async_start_controls_status_and_preflight_without_dialing" {
+    provide { std.sys.Host, t3_phone_agent.macos.AudioSys } {
+        let c = t3_phone_agent.mcp.Config.empty()
+        c.continuity = true
+        c.vault.put("pin","2814")
+        let jobs = std.sync.Channel.new<(str,str,bool)>(1u64)
+        let replies = std.sync.Channel.new<(bool,str)>(1u64)
+        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_start","arguments":{"playbook":"ivr-navigator","async":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_send_dtmf","arguments":{"digits":"*"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_send_secret_dtmf","arguments":{"slot":"pin"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"call_speak","arguments":{"text":"Please hold"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_status"}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"call_hangup"}}"#
+        ]
+        let expected = ["accepted","queued","queued","queued","continuity","hangup_requested"]
+        let i = 0u64
+        while i < requests.len() {
+            let response = t3_phone_agent.mcp.rpc(c,requests[i],lock,jobs,replies) ?? ""
+            assert(response.contains(expected[i]) && !response.contains("2814") && !response.contains("Please hold"))
+            i = i+1u64
+        }
+        assert(t3_phone_agent.status.take(lock).is_none())
+        let (_,alias,background) = try { jobs.recv()? } catch { _ => ("","",false) }
+        assert(alias == "ivr-navigator" && background)
+        let pb = c.select(alias) ?? t3_phone_agent.ivr.builtin_chexsystems_freeze()
+        assert(pb.dial_number.is_empty())
+        let m = t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout,c.hook,c.sip,c.continuity,lock)
+        assert(m.status == "missing_dial")
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        let _ = std.sync.Mutex.into_inner(move lock)
+    }
+}
+
+test "freeze_variants_require_whole_words_and_collect_only_final_codes" {
+    let books = [t3_phone_agent.ivr.builtin_chexsystems_freeze(),t3_phone_agent.ivr.builtin_transunion_freeze()]
+    let cues = ["Your freeze PIN","Security freeze PIN","Confirmation number","PIN number"]
+    let menus = ["Freeze your credit","Security freeze, press one","Security freeze press 1","Add a security freeze"]
+    let i = 0u64
+    while i < 8u64 {
+        let book = books[i%2u64]
+        let j = i/2u64
+        let prompts: Vec<str> = ["English, press one.","For yourself, stay on the line.",menus[j].clone(),"Enter your nine-digit social.",
+            "Month, day and year.", "Five digit ZIP.", "To continue, press 1.", "Your freeze is now active.", "${cues[j]} is nine eight four two."]
+        let m = t3_phone_agent.ivr.simulate(book,t3_phone_agent.ivr.fixture(),prompts)
+        assert(m.ok() && m.confirmation_code is .Some(pin) && pin == "9842")
+        i = i+1u64
+    }
+    let pb = books[1u64]
+    let bad = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),["For English press two","English press 10","Press 1 for English",
+        "To unfreeze your file","To lift a security freeze press one","Please enter your zip code 9842"])
+    assert(bad.state == "menu" && bad.actions.len() == 1u64 && !bad.confirmed)
+    let mixed = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),["For English please press one.",
+        "To place a security freeze press one. To lift a security freeze press two."])
+    assert(mixed.state == "ssn")
+    let reversed = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),["For English press 2. For Spanish press 1."])
+    assert(reversed.actions.is_empty())
 }
