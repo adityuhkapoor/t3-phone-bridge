@@ -599,11 +599,20 @@ final class InProcessWDAServer {
         let clampedSettle = max(50, min(settleMs, 1500))
         let dir = direction.lowercased()
 
+        var unreadableScreens = 0
         for attempt in 0...clampedMaxSwipes {
             try gate.check()
             let payload = try await fetchAndCacheElements()
             try gate.check()
-            if (payload["timedOut"] as? Bool) != true, let hit = lookupLabel(label) {
+            let readable = (payload["timedOut"] as? Bool) != true
+            unreadableScreens = readable ? 0 : unreadableScreens + 1
+            // Swiping on without being able to read the list would report "not found" for a row we never looked for.
+            if unreadableScreens >= 2 {
+                throw InProcessWDAError(
+                    message: "scroll_to: screen elements are not readable, stopped after \(attempt) swipes; restart the bridge session"
+                )
+            }
+            if readable, let hit = lookupLabel(label) {
                 if tap {
                     try await driver.tap(x: hit.x, y: hit.y, duration: 0.02, waitForIdle: false)
                 }

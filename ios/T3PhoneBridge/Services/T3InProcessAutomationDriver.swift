@@ -414,21 +414,64 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
+    /// Normal opens answer in well under a second. testmanagerd can also accept the request and never
+    /// reply, which used to hold the HTTP request open until the tunnel gave up 20s later.
+    private static let openURLTimeout: TimeInterval = 3.0
+
     func openURL(_ urlString: String, bundleID: String?) async throws {
         try gate.check()
         guard let url = URL(string: urlString), let scheme = url.scheme, !scheme.isEmpty else {
             throw InProcessWDAError(message: "Invalid URL: \(urlString)")
         }
         let targetBundle = (bundleID?.isEmpty == false) ? bundleID : nil
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            T3InProcessAutomation.open(url, bundleID: targetBundle) { error in
+        let answered = try await openURLViaDaemon(url, bundleID: targetBundle)
+        if answered { return }
+
+        // The person may have paused or locked the phone while we waited.
+        try gate.check()
+        // Launching still works when URL opens hang, so come to the front and ask UIKit instead.
+        guard let ownBundle = Bundle.main.bundleIdentifier else { throw Self.openURLStalled }
+        try await launchApp(bundleID: ownBundle)
+        guard await Self.waitUntilActive(timeout: 1.5) else { throw Self.openURLStalled }
+        try gate.check()
+        guard await Self.openWithUIKit(url) else { throw Self.openURLStalled }
+    }
+
+    private static let openURLStalled = InProcessWDAError(
+        message: "open_url: testmanagerd did not answer and UIKit could not open the URL; restart the bridge session"
+    )
+
+    /// Returns false when testmanagerd never replied. Throws the error when it did.
+    private func openURLViaDaemon(_ url: URL, bundleID: String?) async throws -> Bool {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+            let once = OneShot()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.openURLTimeout) {
+                if once.claim() { continuation.resume(returning: false) }
+            }
+            T3InProcessAutomation.open(url, bundleID: bundleID) { error in
+                guard once.claim() else { return }
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
-                    continuation.resume(returning: ())
+                    continuation.resume(returning: true)
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func waitUntilActive(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while UIApplication.shared.applicationState != .active {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
+    }
+
+    @MainActor
+    private static func openWithUIKit(_ url: URL) async -> Bool {
+        await UIApplication.shared.open(url)
     }
 
     func getClipboard() async throws -> String {
@@ -486,6 +529,19 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                     finish(.success(xml ?? "<App/>"))
                 }
             }
+        }
+    }
+}
+
+/// Lets exactly one of several racing callbacks win.
+private final class OneShot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.withLock {
+            defer { claimed = true }
+            return !claimed
         }
     }
 }
