@@ -2216,20 +2216,69 @@ test "v9_parse_mirror_tree_state_all_variants" {
 }
 
 test "v9_map_ios_pt_to_mirror_scales_clamps_and_fallbacks" {
+    // 402x874 -> 326x720 with 7px bezel + ~34.7px top hover-bar
     let (mx1, my1) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 326.0, 720.0)
-    assert(mx1 == 163.0 && my1 == 360.0)
+    assert(mx1 == 163.0 && my1 == 373.8)
 
-    // Out-of-bounds clamping
+    // Out-of-bounds clamping maps to display bounds inside chrome inset
     let (mx2, my2) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(-50.0, 9999.0, 402.0, 874.0, 326.0, 720.0)
-    assert(mx2 == 0.0 && my2 == 720.0)
+    assert(mx2 == 7.0 && my2 == 713.0)
 
     // Fallback to 402 x 874 when pts_w / pts_h <= 0
     let (mx3, my3) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(402.0, 437.0, 0.0, 0.0, 326.0, 720.0)
-    assert(mx3 == 326.0 && my3 == 360.0)
+    assert(mx3 == 319.0 && my3 == 373.8)
 
     // Rounding to 1 decimal place
     let (mx4, my4) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(100.0, 100.0, 402.0, 874.0, 326.0, 720.0)
-    assert(mx4 == 81.1 && my4 == 82.4)
+    assert(mx4 == 84.6 && my4 == 112.3)
+}
+
+test "v9_map_ios_pt_to_mirror_chrome_inset_scaled_and_fallback" {
+    // Standard iPhone Mirroring window (402x874 -> 326x720): bezel=7, top_bar=~34.7
+    let (x0, y0) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(0.0, 0.0, 402.0, 874.0, 326.0, 720.0)
+    assert(x0 == 7.0 && y0 == 34.7)
+    let (xm, ym) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 326.0, 720.0)
+    assert(xm == 163.0 && ym == 373.8)
+    let (x1, y1) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(402.0, 874.0, 402.0, 874.0, 326.0, 720.0)
+    assert(x1 == 319.0 && y1 == 713.0)
+
+    // Larger scaled iPhone Mirroring window (402x874 -> 489x1080): bezel=7, content_w=475, top_bar=~40.3
+    let (sx0, sy0) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(0.0, 0.0, 402.0, 874.0, 489.0, 1080.0)
+    assert(sx0 == 7.0 && sy0 == 40.3)
+    let (sxm, sym) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 489.0, 1080.0)
+    assert(sxm == 244.5 && sym == 556.6)
+    let (sx1, sy1) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(402.0, 874.0, 402.0, 874.0, 489.0, 1080.0)
+    assert(sx1 == 482.0 && sy1 == 1073.0)
+
+    // Fallback: landscape / non-portrait window uses linear full-window scaling
+    let (lx, ly) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 800.0, 400.0)
+    assert(lx == 400.0 && ly == 200.0)
+
+    // Fallback: portrait window with mismatched aspect ratio (top_bar < 12) uses linear scaling
+    let (fx, fy) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(0.0, 0.0, 402.0, 874.0, 326.0, 650.0)
+    assert(fx == 0.0 && fy == 0.0)
+    let (fxm, fym) = t3_phone_mcp.bridge.map_ios_pt_to_mirror(201.0, 437.0, 402.0, 874.0, 326.0, 650.0)
+    assert(fxm == 163.0 && fym == 325.0)
+}
+
+test "v9_parse_bgcua_capture_path" {
+    let valid = r#"{"op":"capture","ok":true,"elapsedMs":88,"capture":{"path":"/tmp/bgcua-12345.png","width":326,"height":720}}"#
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path(valid) is .Some(p) && p == "/tmp/bgcua-12345.png")
+
+    let fail_ok = r#"{"op":"capture","ok":false,"capture":{"path":"/tmp/bgcua-12345.png"}}"#
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path(fail_ok).is_none())
+
+    let missing_path = r#"{"op":"capture","ok":true,"capture":{"width":326,"height":720}}"#
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path(missing_path).is_none())
+
+    let empty_path = r#"{"op":"capture","ok":true,"capture":{"path":""}}"#
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path(empty_path).is_none())
+
+    let missing_cap = r#"{"op":"capture","ok":true}"#
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path(missing_cap).is_none())
+
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path("").is_none())
+    assert(t3_phone_mcp.bridge.parse_bgcua_capture_path("not-json").is_none())
 }
 
 test "v9_is_hybrid_mirror_op_and_step_classification" {
@@ -2292,12 +2341,12 @@ test "v9_build_hybrid_bgcua_step_all_ops" {
     // tap
     let tap_v = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":201,\"y\":437}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let tap_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tap_v, elems, 402.0, 874.0, win)
-    assert(tap_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+    assert(tap_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8}")
 
     // tap_ref
     let ref_v = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"e1\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let ref_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(ref_v, elems, 402.0, 874.0, win)
-    assert(ref_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+    assert(ref_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8}")
 
     // tap_ref missing -> Err
     let ref_miss = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"e99\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
@@ -2306,12 +2355,12 @@ test "v9_build_hybrid_bgcua_step_all_ops" {
     // tap_label (case-insensitive substring)
     let lbl_v = try { std.json.Value.parse("{\"op\":\"tap_label\",\"label\":\"message\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let lbl_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(lbl_v, elems, 402.0, 874.0, win)
-    assert(lbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":326,\"y\":720}")
+    assert(lbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":319,\"y\":713}")
 
     // double_tap
     let dbl_v = try { std.json.Value.parse("{\"op\":\"double_tap\",\"x\":201,\"y\":437}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let dbl_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(dbl_v, elems, 402.0, 874.0, win)
-    assert(dbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360,\"doubleClick\":true}")
+    assert(dbl_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8,\"doubleClick\":true}")
 
     // swipe (normal + delta clamp)
     let sw_v = try { std.json.Value.parse("{\"op\":\"swipe\",\"fromX\":201,\"fromY\":600,\"toX\":201,\"toY\":200}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
@@ -2334,7 +2383,7 @@ test "v9_build_hybrid_bgcua_step_all_ops" {
     // tap_and_type without submit (default delayMs=80)
     let tt1_v = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"ref\":\"e1\",\"text\":\"abc\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let tt1_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt1_v, elems, 402.0, 874.0, win)
-    assert(tt1_r is .Ok(v) && v.len() == 3u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}" && v[1u64] == "{\"op\":\"sleep\",\"ms\":80}" && v[2u64] == "{\"op\":\"type\",\"text\":\"abc\"}")
+    assert(tt1_r is .Ok(v) && v.len() == 3u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8}" && v[1u64] == "{\"op\":\"sleep\",\"ms\":80}" && v[2u64] == "{\"op\":\"type\",\"text\":\"abc\"}")
 
     // tap_and_type with submit and clamped delayMs
     let tt2_v = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"xyz\",\"delayMs\":9999,\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
@@ -2440,12 +2489,12 @@ test "v9_hybrid_empty_text_keys_and_tap_and_type" {
     // tap_and_type(text="", submit=true) emits click_at + return (no sleep, no empty type)
     let tt_sub = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"\",\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let tt_sub_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt_sub, elems, 402.0, 874.0, win)
-    assert(tt_sub_r is .Ok(v) && v.len() == 2u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}" && v[1u64] == "{\"op\":\"key\",\"key\":\"return\"}")
+    assert(tt_sub_r is .Ok(v) && v.len() == 2u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8}" && v[1u64] == "{\"op\":\"key\",\"key\":\"return\"}")
 
     // tap_and_type(text="", submit=false) emits only click_at
     let tt_empty = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"x\":201,\"y\":437,\"text\":\"\",\"submit\":false}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let tt_empty_r = t3_phone_mcp.bridge.build_hybrid_bgcua_step(tt_empty, elems, 402.0, 874.0, win)
-    assert(tt_empty_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":360}")
+    assert(tt_empty_r is .Ok(v) && v.len() == 1u64 && v[0u64] == "{\"op\":\"click_at\",\"x\":163,\"y\":373.8}")
 }
 
 test "v9_parse_mirror_tree_state_secure_role_and_shield_lock" {
@@ -2458,4 +2507,27 @@ test "v9_parse_mirror_tree_state_secure_role_and_shield_lock" {
     assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":true,\"paused\":false,\"locked\":false}").is_none())
     assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("{\"bridgeConnected\":false,\"paused\":true,\"locked\":true}").is_none())
     assert(t3_phone_mcp.bridge.parse_ctl_shield_lock("not-json").is_none())
+}
+
+test "v91_parse_ctl_shield_status_fail_closed" {
+    // 200 with connected + unlocked + unpaused -> Unlocked
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":true,\"paused\":false,\"locked\":false}") is .Unlocked)
+
+    // 200 with connected + paused/locked -> Locked
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":true,\"paused\":true,\"locked\":false}") is .Locked { code, .. } && code == "paused_by_user")
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":true,\"paused\":false,\"locked\":true}") is .Locked { code, .. } && code == "locked")
+
+    // 423 -> Locked (with custom or default fields)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(423u16, "{\"error\":\"paused_by_user\",\"message\":\"Paused\"}") is .Locked { code, message } && code == "paused_by_user" && message == "Paused")
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(423u16, "not-json") is .Locked { code, .. } && code == "locked")
+
+    // Fail-closed Unknown on bridgeConnected:false, missing fields, non-200, bad JSON
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":false,\"paused\":false,\"locked\":false}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":false,\"paused\":true,\"locked\":true}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"paused\":false,\"locked\":false}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":true,\"paused\":false}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "{\"bridgeConnected\":true,\"locked\":false}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(503u16, "{\"bridgeConnected\":true,\"paused\":false,\"locked\":false}") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(500u16, "") is .Unknown)
+    assert(t3_phone_mcp.bridge.parse_ctl_shield_status(200u16, "not-json") is .Unknown)
 }
