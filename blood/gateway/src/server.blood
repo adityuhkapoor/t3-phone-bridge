@@ -6,7 +6,8 @@ pub const TOK_CTL_LISTENER: u64 = 3u64
 
 const MAX_STREAM_OUTBOX: u64 = 2_097_152u64 // 2 MiB backpressure cap for MJPEG/SSE viewers
 const BRIDGE_AGENT_HWM: u64 = 65_536u64 // Coalesce agent_state if bridge outbox exceeds 64 KiB
-const MAX_PUBLIC_BODY: u64 = 1_048_576u64 // 1 MiB for auth/ctl JSON requests
+const MAX_PUBLIC_BODY: u64 = 1_048_576u64 // 1 MiB for auth JSON requests
+const MAX_CTL_BODY: u64 = 4_194_304u64 // 4 MiB ceiling so /shortcut/stage enforces exact 2 MiB limit with 413 message
 const HTTP_HEADER_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s Slowloris header/body timeout
 const HTTP_IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60s idle HTTP keep-alive timeout
 const CLOSE_FLUSH_TIMEOUT_NS: u64 = 10_000_000_000u64 // 10s max wait to flush closing sockets
@@ -817,7 +818,7 @@ priv fn handle_ctl_request(
     conn_id: u64,
     req: t3_bridge_gateway.http_wire.HttpRequest,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let m = req.method
     let p = req.path
     let ka = req.keep_alive
@@ -838,6 +839,10 @@ priv fn handle_ctl_request(
     }
 
     if m == "POST" && p == "/agent-state" {
+        if req.body.len() > MAX_PUBLIC_BODY {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 413u16, "{\"error\":\"Request body too large\"}", ka, now_ns)
+            return
+        }
         let doc_opt: Option<std.json.Doc> = try {
             .Some(std.json.Doc.parse_bytes(req.body)?)
         } catch {
@@ -888,6 +893,40 @@ priv fn handle_ctl_request(
         }
         let snap = publish_agent_update(mut srv, mut poller, state_str, summary, action, target_app, decay, now_ns)
         respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, snap.to_json(), ka, now_ns)
+        return
+    }
+
+    if m == "POST" && p == "/shortcut/stage" {
+        if req.body.is_empty() {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 400u16, "{\"error\":\"Empty shortcut body\"}", ka, now_ns)
+            return
+        }
+        let body_len = req.body.len()
+        if body_len > t3_bridge_gateway.state.MAX_STAGED_SHORTCUT_BYTES {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 413u16, "{\"error\":\"Shortcut exceeds 2 MiB limit\"}", ka, now_ns)
+            return
+        }
+        let safe_name = t3_bridge_gateway.state.sanitize_shortcut_name(
+            t3_bridge_gateway.http_wire.query_param(req.query, "name")
+        )
+        let rand_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Random.bytes(16u64)?)
+        } catch {
+            std.os.Errno { .. } => .None
+        }
+        let .Some(rand_bytes) = rand_opt else {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 500u16, "{\"error\":\"Failed to generate token\"}", ka, now_ns)
+            return
+        }
+        let token = t3_bridge_gateway.state.bytes_to_lower_hex(rand_bytes)
+        let origin_raw = if !srv.state.config.origin.is_empty() {
+            srv.state.config.origin
+        } else {
+            srv.state.config.public_url
+        }
+        srv.state.stage_shortcut(token, safe_name, req.body.clone(), now_ns)
+        let resp_json = t3_bridge_gateway.routes_ctl.build_shortcut_stage_json(token, safe_name, origin_raw, body_len)
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, resp_json, ka, now_ns)
         return
     }
 
@@ -1105,7 +1144,8 @@ priv fn process_http_inbox(
             process_wda_inbox(mut srv, mut poller, conn_id, now_ns)
             return
         }
-        match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), MAX_PUBLIC_BODY) {
+        let max_body = if c.role == .Ctl { MAX_CTL_BODY } else { MAX_PUBLIC_BODY }
+        match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), max_body) {
             .NeedMore => {
                 srv.conns.insert(conn_id, move c)
                 return

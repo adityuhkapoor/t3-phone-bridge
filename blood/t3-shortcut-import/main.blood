@@ -1,0 +1,336 @@
+namespace t3_shortcut_import
+
+struct CliArgs {
+    spec_path: Option<str>,
+    input_path: Option<str>,
+    name_override: Option<str>,
+    out_path: Option<str>,
+    unsigned: bool,
+    stage: bool,
+    do_import: bool,
+    show_help: bool,
+    bad_arg: Option<str>,
+}
+
+priv fn env_or(key: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { default } else { t }
+        }
+        .None => default,
+    }
+}
+
+priv fn parse_args() -> CliArgs needs { std.sys.Env } {
+    let raw = std.os.args()
+    let args = CliArgs {
+        spec_path: .None,
+        input_path: .None,
+        name_override: .None,
+        out_path: .None,
+        unsigned: false,
+        stage: false,
+        do_import: false,
+        show_help: false,
+        bad_arg: .None,
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let flag = raw[i]
+        if flag == "--spec" {
+            if i + 1u64 >= raw.len() {
+                args.bad_arg = .Some("missing value for --spec")
+                return args
+            }
+            i = i + 1u64
+            args.spec_path = .Some(raw[i].clone())
+        } else if flag == "--input" {
+            if i + 1u64 >= raw.len() {
+                args.bad_arg = .Some("missing value for --input")
+                return args
+            }
+            i = i + 1u64
+            args.input_path = .Some(raw[i].clone())
+        } else if flag == "--name" {
+            if i + 1u64 >= raw.len() {
+                args.bad_arg = .Some("missing value for --name")
+                return args
+            }
+            i = i + 1u64
+            args.name_override = .Some(raw[i].clone())
+        } else if flag == "--out" {
+            if i + 1u64 >= raw.len() {
+                args.bad_arg = .Some("missing value for --out")
+                return args
+            }
+            i = i + 1u64
+            args.out_path = .Some(raw[i].clone())
+        } else if flag == "--unsigned" {
+            args.unsigned = true
+        } else if flag == "--stage" {
+            args.stage = true
+        } else if flag == "--import" {
+            args.do_import = true
+            args.stage = true
+        } else if flag == "--help" || flag == "-h" {
+            args.show_help = true
+            return args
+        } else {
+            args.bad_arg = .Some("unknown argument: ${flag}")
+            return args
+        }
+        i = i + 1u64
+    }
+    args
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("t3-shortcut-import [flags]")
+    std.sys.Stdio.eprintln("  --spec <path|->   Compile JSON shortcut spec to XML plist (or '-' for stdin)")
+    std.sys.Stdio.eprintln("  --input <path>    Use existing .shortcut file directly")
+    std.sys.Stdio.eprintln("  --name <name>     Override shortcut name")
+    std.sys.Stdio.eprintln("  --out <path>      Write generated/signed .shortcut bytes to file")
+    std.sys.Stdio.eprintln("  --unsigned        Skip /usr/bin/shortcuts sign --mode anyone")
+    std.sys.Stdio.eprintln("  --stage           POST bytes to T3_PHONE_CTL_URL/shortcut/stage and print JSON")
+    std.sys.Stdio.eprintln("  --import          Implies --stage, then POST importUrl to T3_PHONE_WDA_URL/wda/url")
+    std.sys.Stdio.eprintln("  --help, -h        Show this help")
+    std.sys.Stdio.eprintln("Env: T3_PHONE_CTL_URL (default http://127.0.0.1:8101), T3_PHONE_WDA_URL (default http://127.0.0.1:8100)")
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv fn bytes_hex_lower(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b = data[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv fn sign_shortcut_bytes(raw_bytes: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let rand_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Random.bytes(8u64)?)
+    } catch {
+        std.os.Errno { .. } => .Err("failed generating temp filename randomness")
+    }
+    let rand_b = match rand_res {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let tag = bytes_hex_lower(rand_b)
+    let tmp = std.sys.temp_dir()
+    let in_path = "${tmp}/t3-shortcut-in-${tag}.shortcut"
+    let out_path = "${tmp}/t3-shortcut-out-${tag}.shortcut"
+
+    let wr_ok = try {
+        let v = std.bytes.Bytes.with_capacity(raw_bytes.len)
+        v.push_bytes(raw_bytes)
+        std.sys.Fs.write(in_path, std.bytes.Bytes.into_vec(move v))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_quiet(in_path)
+            return .Err("failed writing temp shortcut input: ${kind.message()}")
+        }
+    }
+    if !wr_ok {
+        remove_quiet(in_path)
+        return .Err("failed writing temp shortcut input")
+    }
+
+    let cmd = std.sys.command("/usr/bin/shortcuts")
+    std.sys.arg(mut cmd, "sign")
+    std.sys.arg(mut cmd, "--mode")
+    std.sys.arg(mut cmd, "anyone")
+    std.sys.arg(mut cmd, "--input")
+    std.sys.arg(mut cmd, in_path)
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, out_path)
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+
+    let run_res: Result<(), str> = try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } => {
+                if code != 0u8 {
+                    let err_s = o.stderr.trim()
+                    if err_s.is_empty() {
+                        .Err("shortcuts sign exited with code ${code}")
+                    } else {
+                        .Err("shortcuts sign failed (${code}): ${err_s}")
+                    }
+                } else {
+                    .Ok(())
+                }
+            }
+            .Signal { number } => .Err("shortcuts sign terminated by signal ${number}"),
+            .Unknown => .Err("shortcuts sign exited with unknown status"),
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed invoking /usr/bin/shortcuts: ${kind.message()}")
+    }
+
+    if run_res is .Err(e) {
+        remove_quiet(in_path)
+        remove_quiet(out_path)
+        return .Err(e)
+    }
+
+    let signed_res: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(out_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed reading signed shortcut: ${kind.message()}")
+    }
+    remove_quiet(in_path)
+    remove_quiet(out_path)
+    signed_res
+}
+
+priv fn load_input(args: CliArgs) -> Result<(str, Vec<u8>), str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.spec_path.is_some() && args.input_path.is_some() {
+        return .Err("specify only one of --spec or --input")
+    }
+    if args.spec_path is .Some(sp) {
+        let json_text = if sp == "-" {
+            let b_res: Result<std.bytes.Bytes, str> = try {
+                .Ok(std.sys.Stdio.read_all_bytes(2_097_152u64)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err("failed reading stdin: ${kind.message()}")
+            }
+            let b = match b_res {
+                .Ok(x) => x,
+                .Err(e) => { return .Err(e) }
+            }
+            try { b.to_str()? } catch { std.Malformed { .. } => { return .Err("stdin is not valid UTF-8") } }
+        } else {
+            try {
+                std.sys.Fs.read_text(sp)?
+            } catch {
+                std.sys.IoError { kind, .. } => { return .Err("failed reading spec ${sp}: ${kind.message()}") }
+                std.Malformed { .. } => { return .Err("spec ${sp} is not valid UTF-8") }
+            }
+        }
+        let spec_val = try {
+            std.json.Value.parse(json_text)?
+        } catch {
+            std.json.Bad { .. } => { return .Err("invalid JSON spec") }
+        }
+        let (spec_name, xml) = match t3_shortcut_import.plist.build_shortcut_plist_xml(spec_val) {
+            .Ok(pair) => pair,
+            .Err(e) => { return .Err(e) }
+        }
+        let final_name = match args.name_override {
+            .Some(ov) => if ov.trim().is_empty() { spec_name } else { ov.trim() },
+            .None => spec_name,
+        }
+        let raw_b = std.bytes.Bytes.with_capacity(xml.len())
+        raw_b.push_str(xml)
+        return .Ok((final_name, std.bytes.Bytes.into_vec(move raw_b)))
+    }
+    if args.input_path is .Some(ip) {
+        let data = try {
+            std.sys.Fs.read(ip)?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err("failed reading input ${ip}: ${kind.message()}") }
+        }
+        let final_name = match args.name_override {
+            .Some(ov) => if ov.trim().is_empty() { "Shortcut" } else { ov.trim() },
+            .None => "Shortcut",
+        }
+        return .Ok((final_name, data))
+    }
+    .Err("must specify --spec <path|-> or --input <path>")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = parse_args()
+        if args.show_help {
+            print_help()
+            return 0u8
+        }
+        if args.bad_arg is .Some(msg) {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 2u8
+        }
+
+        let (name, raw_bytes) = match load_input(args) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 2u8
+            }
+        }
+
+        let final_bytes: Vec<u8> = if args.unsigned {
+            raw_bytes
+        } else {
+            match sign_shortcut_bytes(raw_bytes) {
+                .Ok(signed) => signed,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e}")
+                    return 1u8
+                }
+            }
+        }
+
+        if args.out_path is .Some(out_p) {
+            let wr_res: Result<(), str> = try {
+                std.sys.Fs.write(out_p, final_bytes.clone())?
+                .Ok(())
+            } catch {
+                std.sys.IoError { kind, .. } => .Err("failed writing ${out_p}: ${kind.message()}")
+            }
+            if wr_res is .Err(e) {
+                std.sys.Stdio.eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+
+        if args.stage {
+            let ctl_url = env_or("T3_PHONE_CTL_URL", "http://127.0.0.1:8101")
+            let (stage_json, import_url) = match t3_shortcut_import.http.stage_shortcut_http(ctl_url, name, final_bytes, 15_000u64) {
+                .Ok(pair) => pair,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e}")
+                    return 1u8
+                }
+            }
+            if args.do_import {
+                let wda_url = env_or("T3_PHONE_WDA_URL", "http://127.0.0.1:8100")
+                match t3_shortcut_import.http.trigger_wda_import_http(wda_url, import_url, 15_000u64) {
+                    .Ok(_) => {
+                        write_stdout_line(stage_json)
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error: ${e}")
+                        return 1u8
+                    }
+                }
+            } else {
+                write_stdout_line(stage_json)
+            }
+        } else if args.out_path.is_none() {
+            // No --out and no --stage: emit plist/shortcut bytes directly to stdout
+            let _ = try { std.sys.Stdio.write_out(final_bytes)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        }
+
+        0u8
+    }
+}

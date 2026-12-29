@@ -1,0 +1,5 @@
+Package {
+    name: "t3_shortcut_import"
+    version: "1.0.0"
+    entry: "t3_shortcut_import.main"
+}

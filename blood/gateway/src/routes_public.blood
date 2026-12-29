@@ -397,6 +397,54 @@ pub fn handle_public_request(
         return .UpgradeWs { sec_ws_key: ws_key }
     }
 
+    if (m == "GET" || m == "HEAD") && p.starts_with("/dl/") && p.ends_with(".shortcut") {
+        let is_head = m == "HEAD"
+        if p.len() <= 13u64 {
+            t3_bridge_gateway.http_wire.write_json_response(
+                mut out,
+                404u16,
+                json_only_err("Shortcut not found or expired"),
+                Vec.new(),
+                ka,
+            )
+            return .Handled
+        }
+        let token = p[4u64..(p.len() - 9u64)]
+        if !t3_bridge_gateway.state.is_valid_shortcut_token(token) {
+            t3_bridge_gateway.http_wire.write_json_response(
+                mut out,
+                404u16,
+                json_only_err("Shortcut not found or expired"),
+                Vec.new(),
+                ka,
+            )
+            return .Handled
+        }
+        let now_ns = std.sys.Clock.now()
+        let .Some((safe_name, content_len, data)) = st.take_staged_shortcut(token, now_ns, is_head) else {
+            t3_bridge_gateway.http_wire.write_json_response(
+                mut out,
+                404u16,
+                json_only_err("Shortcut not found or expired"),
+                Vec.new(),
+                ka,
+            )
+            return .Handled
+        }
+        let filename = t3_bridge_gateway.state.sanitize_shortcut_name(.Some(safe_name))
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"")
+        out.push_str(filename)
+        out.push_str(".shortcut\"\r\nCache-Control: no-store\r\nContent-Length: ")
+        out.push_u64(content_len)
+        out.push_str("\r\nConnection: ")
+        if ka { out.push_str("keep-alive") } else { out.push_str("close") }
+        out.push_str("\r\n\r\n")
+        if !is_head && !data.is_empty() {
+            out.push_bytes(data)
+        }
+        return .Handled
+    }
+
     t3_bridge_gateway.http_wire.write_text_response(mut out, 404u16, "Not Found", ka)
     .Handled
 }
