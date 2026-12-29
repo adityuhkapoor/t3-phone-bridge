@@ -45,8 +45,10 @@ final class BridgeController: ObservableObject {
     private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .userInitiated)
     private var statusTimer: Timer?
     private var expiryDate: Date?
+    private var sessionStartedAt: Date?
     private var isRefreshingToken = false
     private var lastRefreshAttempt = Date.distantPast
+    private var lastAuthRefreshCompletedAt: Date?
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -91,6 +93,10 @@ final class BridgeController: ObservableObject {
 
     var isScreenOnlyActive: Bool {
         isSessionActive && !status.wdaReady
+    }
+
+    var isAuthExpired: Bool {
+        authSession?.isExpired() ?? false
     }
 
     var needsGatewaySetup: Bool {
@@ -140,6 +146,10 @@ final class BridgeController: ObservableObject {
             gatewayProfiles.insert(GatewayProfile(id: UUID().uuidString, name: displayName, httpsURL: cleaned), at: 0)
         }
         persistProfiles()
+        if !gatewayBaseURL.isEmpty && gatewayBaseURL != cleaned {
+            authManager.clearSession()
+            authSession = nil
+        }
         gatewayBaseURL = cleaned
         bannerMessage = "Gateway set: \(displayName)"
     }
@@ -284,6 +294,61 @@ final class BridgeController: ObservableObject {
         bannerMessage = "Probe JSON copied"
     }
 
+    private func resolveValidAuthSession() async throws -> StoredAuthSession {
+        if let current = authSession {
+            if current.isExpired(leeway: 30) {
+                authManager.clearSession()
+                authSession = nil
+                bannerMessage = "Session expired — sign in with Passkey"
+            } else if current.needsRefresh(fraction: 0.75) {
+                do {
+                    let refreshed = try await authManager.refreshToken(
+                        gatewayBaseURLString: gatewayBaseURL,
+                        current: current
+                    )
+                    authSession = refreshed
+                    lastAuthRefreshCompletedAt = Date()
+                    bannerMessage = nil
+                    return refreshed
+                } catch PasskeyAuthError.unauthorized {
+                    authManager.clearSession()
+                    authSession = nil
+                    bannerMessage = "Session expired — sign in with Passkey"
+                } catch {
+                    // Transient network failure while token is still valid — proceed with current JWT.
+                    return current
+                }
+            } else {
+                return current
+            }
+        }
+
+        let session = try await authManager.signIn(gatewayBaseURLString: gatewayBaseURL)
+        authSession = session
+        lastAuthRefreshCompletedAt = Date()
+        bannerMessage = nil
+        return session
+    }
+
+    private static func isUnauthorizedError(_ message: String?) -> Bool {
+        guard let lower = message?.lowercased(), !lower.isEmpty else { return false }
+        return lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("403")
+            || lower.contains("forbidden")
+            || lower.contains("jwt expired")
+            || lower.contains("token expired")
+            || lower.contains("invalid token")
+            || lower.contains("missing bearer")
+    }
+
+    private func handleUnauthorized() {
+        stopSession()
+        authManager.clearSession()
+        authSession = nil
+        bannerMessage = PasskeyAuthError.unauthorized.localizedDescription
+    }
+
     func startSession() async {
         guard !isBusy && !isSessionActive else { return }
         guard !needsGatewaySetup else {
@@ -295,14 +360,7 @@ final class BridgeController: ObservableObject {
         defer { isBusy = false }
 
         do {
-            if authSession == nil {
-                let session = try await authManager.signIn(gatewayBaseURLString: gatewayBaseURL)
-                authSession = session
-            }
-            guard let authSession else {
-                bannerMessage = "Sign in with Passkey first"
-                return
-            }
+            let validAuth = try await resolveValidAuthSession()
 
             // Optional pairing: if missing (or user cancels Face ID), degrade gracefully to Screen-Only mode.
             var pairingPath: String?
@@ -332,8 +390,8 @@ final class BridgeController: ObservableObject {
                 pairingPath: pairingPath,
                 ddiDir: ddiPath,
                 runnerBundleID: runnerBundleID,
-                gatewayWSSURL: authSession.gatewayWSSURL,
-                jwtToken: authSession.jwt
+                gatewayWSSURL: validAuth.gatewayWSSURL,
+                jwtToken: validAuth.jwt
             )
 
             guard rc == 0 else {
@@ -344,8 +402,15 @@ final class BridgeController: ObservableObject {
                 return
             }
 
-            expiryDate = Date().addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
-            remainingSeconds = BridgeDefaults.sessionDurationSeconds
+            let now = Date()
+            sessionStartedAt = now
+            if let exp = validAuth.expirationDate, exp > now {
+                expiryDate = exp
+                remainingSeconds = exp.timeIntervalSince(now)
+            } else {
+                expiryDate = now.addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
+                remainingSeconds = BridgeDefaults.sessionDurationSeconds
+            }
             startPathMonitor()
             status = core.statusSnapshot()
             startPolling()
@@ -353,6 +418,11 @@ final class BridgeController: ObservableObject {
             if pairingPath == nil {
                 bannerMessage = "Screen Live — enable Wi-Fi/Hotspot for tap"
             }
+        } catch PasskeyAuthError.cancelled {
+            audioKeepAlive.stop()
+            ingestServer.stop()
+            pairingStore.wipeTempPairingFile()
+            bannerMessage = PasskeyAuthError.cancelled.localizedDescription
         } catch {
             audioKeepAlive.stop()
             ingestServer.stop()
@@ -366,6 +436,7 @@ final class BridgeController: ObservableObject {
         statusTimer = nil
         stopPathMonitor()
         expiryDate = nil
+        sessionStartedAt = nil
         remainingSeconds = BridgeDefaults.sessionDurationSeconds
         broadcastLive = false
 
@@ -444,15 +515,33 @@ final class BridgeController: ObservableObject {
         if let expiryDate {
             let left = expiryDate.timeIntervalSinceNow
             if left <= 0 {
-                stopSession()
-                bannerMessage = "Session expired after 30m"
+                handleUnauthorized()
                 return
             }
             remainingSeconds = left
         }
         status = core.statusSnapshot()
-        if status.parsedState == .idle || status.parsedState == .error {
+        let pastStartupGrace = sessionStartedAt.map { Date().timeIntervalSince($0) > 2.0 } ?? true
+        let recentRefresh = lastAuthRefreshCompletedAt.map { Date().timeIntervalSince($0) < 5.0 } ?? false
+
+        if !status.wsConnected && !isRefreshingToken && !recentRefresh && Self.isUnauthorizedError(status.lastError) {
+            if status.parsedState == .reconnecting || status.parsedState == .error || (status.parsedState == .idle && pastStartupGrace) {
+                handleUnauthorized()
+                return
+            }
+        }
+
+        if status.parsedState == .error {
             if expiryDate != nil {
+                if let err = status.lastError {
+                    bannerMessage = err
+                }
+                stopSession()
+            }
+            return
+        }
+        if status.parsedState == .idle {
+            if expiryDate != nil && pastStartupGrace {
                 if let err = status.lastError {
                     bannerMessage = err
                 }
@@ -470,14 +559,7 @@ final class BridgeController: ObservableObject {
               Date().timeIntervalSince(lastRefreshAttempt) > 60 else {
             return
         }
-        let ttl: TimeInterval
-        if let exp = current.expirationDate {
-            ttl = exp.timeIntervalSince(current.issuedAt)
-        } else {
-            ttl = 30 * 60
-        }
-        let age = Date().timeIntervalSince(current.issuedAt)
-        guard ttl > 60 && age >= ttl * 0.75 else { return }
+        guard current.needsRefresh(fraction: 0.75) else { return }
 
         isRefreshingToken = true
         lastRefreshAttempt = Date()
@@ -488,6 +570,7 @@ final class BridgeController: ObservableObject {
             do {
                 let updated = try await self.authManager.refreshToken(gatewayBaseURLString: baseURL, current: current)
                 self.authSession = updated
+                self.lastAuthRefreshCompletedAt = Date()
                 _ = self.core.updateJWT(updated.jwt)
                 if let exp = updated.expirationDate {
                     self.expiryDate = exp
@@ -495,9 +578,7 @@ final class BridgeController: ObservableObject {
                     self.expiryDate = Date().addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
                 }
             } catch PasskeyAuthError.unauthorized {
-                self.authManager.clearSession()
-                self.authSession = nil
-                self.bannerMessage = PasskeyAuthError.unauthorized.localizedDescription
+                self.handleUnauthorized()
             } catch {
                 // Transient offline drop — retry on next minute window.
             }

@@ -59,6 +59,8 @@ async fn wait_for_bridge_until(
     }
     loop {
         let notified = state.bridge_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(found) = pick(&*state.bridge.read().await) {
             return Some(found);
         }

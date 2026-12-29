@@ -35,7 +35,7 @@ struct ContentView: View {
         switch controller.status.parsedState {
         case .connected, .active:
             return Color(red: 0.22, green: 0.85, blue: 0.56)
-        case .screenOnly, .connecting, .mountingDDI, .launchingWDA:
+        case .screenOnly, .connecting, .reconnecting, .mountingDDI, .launchingWDA:
             return Color(red: 0.98, green: 0.72, blue: 0.22)
         case .error:
             return Color(red: 0.96, green: 0.34, blue: 0.36)
@@ -53,8 +53,6 @@ struct ContentView: View {
                     }
                     statusHeroCard
                     controlsCard
-                    gate0Card
-                    authAndPairingCard
 
                     if let message = controller.bannerMessage {
                         Text(message)
@@ -65,6 +63,9 @@ struct ContentView: View {
                             .padding(.vertical, 10)
                             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                     }
+
+                    gate0Card
+                    authAndPairingCard
                 }
                 .padding(16)
             }
@@ -364,14 +365,24 @@ struct ContentView: View {
         VStack(spacing: 12) {
             HStack {
                 Image(systemName: "person.badge.key.fill")
-                    .foregroundStyle(controller.authSession != nil ? Color(red: 0.22, green: 0.85, blue: 0.56) : .secondary)
+                    .foregroundStyle(
+                        controller.authSession == nil
+                            ? Color.secondary
+                            : (controller.isAuthExpired
+                                ? Color(red: 0.98, green: 0.72, blue: 0.22)
+                                : Color(red: 0.22, green: 0.85, blue: 0.56))
+                    )
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Passkey")
                         .font(.subheadline.weight(.semibold))
-                    Text(controller.authSession != nil ? "Authenticated" : "Required")
+                    Text(
+                        controller.authSession == nil
+                            ? "Required"
+                            : (controller.isAuthExpired ? "Expired — sign in" : "Authenticated")
+                    )
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(controller.isAuthExpired ? Color(red: 0.98, green: 0.72, blue: 0.22) : .secondary)
                 }
                 Spacer()
                 Button(controller.authSession != nil ? "Re-auth" : "Sign In") {

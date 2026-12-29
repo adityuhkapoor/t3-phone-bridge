@@ -179,6 +179,9 @@ async fn e2e_auth_ws_proxy_frame_syslog_and_stop() {
     assert_eq!(st["wdaAuthorized"], true);
     assert_eq!(st["framesReceived"], 1);
     assert_eq!(st["syslogLines"], 2);
+    assert_eq!(st["wsConnects"], 1);
+    assert_eq!(st["authRejects"], 2);
+    assert_eq!(st["lastAuthError"], "invalid jwt signature");
 
     let frame_res = client
         .get(format!("http://{ctl_addr}/frame.jpg"))
@@ -607,8 +610,9 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     assert_eq!(tap_drop_json["value"]["via"], "ws3");
 
     // 4. If ws3 drops and never reconnects within wda_hold (800ms), returns 502 cleanly.
+    let client_c3 = client.clone();
     let tap_fail_task = tokio::spawn(async move {
-        client
+        client_c3
             .post(format!("http://{wda_addr}/session/s3/wda/tap/0"))
             .json(&serde_json::json!({ "x": 1, "y": 2 }))
             .send()
@@ -630,6 +634,21 @@ async fn e2e_wda_survives_wifi_5g_handoff_and_mjpg_skips_non_jpeg() {
     assert_eq!(fail_resp.status(), 502);
     let fail_json: serde_json::Value = fail_resp.json().await.unwrap();
     assert_eq!(fail_json["error"], "Phone bridge closed before responding");
+
+    let final_st: serde_json::Value = client
+        .get(format!("http://{ctl_addr}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_st["bridgeConnected"], false);
+    assert_eq!(final_st["wsConnects"], 3);
+    assert_eq!(final_st["wsReplacements"], 1);
+    assert_eq!(final_st["wsDisconnects"], 2);
+    assert!(final_st["lastDisconnectReason"].is_string());
+    assert!(final_st["lastDisconnectAgeMs"].is_u64());
 
     drop(ws1_tx);
     drop(ws1_rx);

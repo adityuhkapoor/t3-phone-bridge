@@ -51,6 +51,7 @@ struct GatewayProfile: Identifiable, Codable, Equatable {
 enum BridgeSessionState: String, Codable, Equatable {
     case idle
     case connecting
+    case reconnecting
     case mountingDDI = "mounting_ddi"
     case launchingWDA = "launching_wda"
     case connected
@@ -61,7 +62,7 @@ enum BridgeSessionState: String, Codable, Equatable {
 
     var isRunning: Bool {
         switch self {
-        case .connecting, .mountingDDI, .launchingWDA, .connected, .active, .screenOnly:
+        case .connecting, .reconnecting, .mountingDDI, .launchingWDA, .connected, .active, .screenOnly:
             return true
         case .idle, .stopping, .error:
             return false
@@ -72,6 +73,7 @@ enum BridgeSessionState: String, Codable, Equatable {
         switch self {
         case .idle: return "Idle"
         case .connecting: return "Connecting"
+        case .reconnecting: return "Reconnecting"
         case .mountingDDI: return "Mounting DDI"
         case .launchingWDA: return "Launching WDA"
         case .connected, .active: return "Live"
@@ -307,5 +309,21 @@ struct StoredAuthSession: Codable, Equatable {
             return nil
         }
         return Date(timeIntervalSince1970: exp)
+    }
+
+    func isExpired(at now: Date = Date(), leeway: TimeInterval = 30) -> Bool {
+        guard let exp = expirationDate else { return false }
+        return now.addingTimeInterval(leeway) >= exp
+    }
+
+    func needsRefresh(at now: Date = Date(), fraction: Double = 0.75) -> Bool {
+        let ttl: TimeInterval
+        if let exp = expirationDate {
+            ttl = exp.timeIntervalSince(issuedAt)
+        } else {
+            ttl = BridgeDefaults.sessionDurationSeconds
+        }
+        guard ttl > 60 else { return true }
+        return now.timeIntervalSince(issuedAt) >= ttl * fraction
     }
 }

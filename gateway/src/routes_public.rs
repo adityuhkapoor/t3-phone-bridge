@@ -19,7 +19,7 @@ use crate::protocol::{
 use crate::state::{unix_ms, AppState, SocketCommand};
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
-const WS_DEAD_TIMEOUT: Duration = Duration::from_secs(20);
+const WS_DEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -350,9 +350,13 @@ async fn ws_bridge(
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(token) = extract_ws_token(&headers, &q) else {
+        state.record_auth_reject("missing bearer token").await;
+        eprintln!("ws/bridge 401: missing bearer token");
         return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
     };
     if let Err(err) = state.auth.verify_jwt(&token) {
+        state.record_auth_reject(err).await;
+        eprintln!("ws/bridge 401: {err}");
         return (StatusCode::UNAUTHORIZED, err).into_response();
     }
     ws.max_message_size(16 * 1024 * 1024)
@@ -396,22 +400,36 @@ async fn handle_bridge_socket(state: Arc<AppState>, socket: WebSocket) {
     let mut ping_tick = tokio::time::interval(WS_PING_INTERVAL);
     ping_tick.tick().await; // skip immediate initial tick
     let mut last_activity = Instant::now();
+    let disconnect_reason: &str;
 
     loop {
         tokio::select! {
             _ = ping_tick.tick() => {
                 if last_activity.elapsed() >= WS_DEAD_TIMEOUT {
+                    disconnect_reason = "dead_timeout";
                     break;
                 }
-                if out_tx
-                    .try_send(SocketCommand::Send(GatewayToPhone::Ping { ts: unix_ms() }))
-                    .is_err()
-                {
-                    break;
+                match out_tx.try_send(SocketCommand::Send(GatewayToPhone::Ping { ts: unix_ms() })) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        disconnect_reason = "writer_closed";
+                        break;
+                    }
                 }
             }
             next_msg = ws_rx.next() => {
-                let Some(Ok(msg)) = next_msg else { break };
+                let msg = match next_msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
+                        eprintln!("bridge session={session_id} read error: {e}");
+                        disconnect_reason = "read_error";
+                        break;
+                    }
+                    None => {
+                        disconnect_reason = "read_eof";
+                        break;
+                    }
+                };
                 last_activity = Instant::now();
                 match msg {
                     Message::Text(text) => {
@@ -480,14 +498,17 @@ async fn handle_bridge_socket(state: Arc<AppState>, socket: WebSocket) {
                         }
                     }
                     Message::Pong(_) => {}
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        disconnect_reason = "client_close";
+                        break;
+                    }
                     _ => {}
                 }
             }
         }
     }
 
-    state.unregister_bridge(session_id).await;
+    state.unregister_bridge(session_id, disconnect_reason).await;
     writer.abort();
 }
 

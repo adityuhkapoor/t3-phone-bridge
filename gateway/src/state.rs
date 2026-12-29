@@ -32,6 +32,13 @@ pub struct BridgeMeta {
     pub connected_at: Option<Instant>,
 }
 
+#[derive(Clone, Default)]
+pub struct BridgeDiagnostics {
+    pub last_auth_error: Option<String>,
+    pub last_disconnect_reason: Option<String>,
+    pub last_disconnect_at: Option<Instant>,
+}
+
 #[derive(Debug, Clone)]
 pub enum SocketCommand {
     Send(GatewayToPhone),
@@ -72,10 +79,16 @@ pub struct AppState {
     pub syslog_total: AtomicU64,
     pub http_proxied: AtomicU64,
     pub rtt_ms: AtomicU64,
+    pub ws_connects: AtomicU64,
+    pub ws_disconnects: AtomicU64,
+    pub ws_replacements: AtomicU64,
+    pub auth_rejects: AtomicU64,
+    pub auth_expired_rejects: AtomicU64,
 
     pub bridge: RwLock<Option<ActiveBridge>>,
     pub bridge_notify: Arc<Notify>,
     pub meta: RwLock<BridgeMeta>,
+    pub diagnostics: RwLock<BridgeDiagnostics>,
     pub pending: Mutex<HashMap<String, oneshot::Sender<HttpRespData>>>,
 
     pub latest_frame: RwLock<Option<FrameSnapshot>>,
@@ -101,9 +114,15 @@ impl AppState {
             syslog_total: AtomicU64::new(0),
             http_proxied: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(RTT_UNKNOWN),
+            ws_connects: AtomicU64::new(0),
+            ws_disconnects: AtomicU64::new(0),
+            ws_replacements: AtomicU64::new(0),
+            auth_rejects: AtomicU64::new(0),
+            auth_expired_rejects: AtomicU64::new(0),
             bridge: RwLock::new(None),
             bridge_notify: Arc::new(Notify::new()),
             meta: RwLock::new(BridgeMeta::default()),
+            diagnostics: RwLock::new(BridgeDiagnostics::default()),
             pending: Mutex::new(HashMap::new()),
             latest_frame: RwLock::new(None),
             frame_tx,
@@ -118,11 +137,7 @@ impl AppState {
             let mut slot = self.bridge.write().await;
             slot.replace(ActiveBridge { session_id, tx })
         };
-        if let Some(prev) = old {
-            // Never send Stop on reconnect replacement; the old socket may simply be stale on LTE.
-            let _ = prev.tx.try_send(SocketCommand::ReplaceClose);
-            self.fail_all_pending().await;
-        }
+        self.ws_connects.fetch_add(1, Ordering::Relaxed);
         self.rtt_ms.store(RTT_UNKNOWN, Ordering::Relaxed);
         {
             let mut meta = self.meta.write().await;
@@ -132,11 +147,23 @@ impl AppState {
                 ..Default::default()
             };
         }
+        if let Some(prev) = old {
+            self.ws_replacements.fetch_add(1, Ordering::Relaxed);
+            // Never send Stop on reconnect replacement; the old socket may simply be stale on LTE.
+            let _ = prev.tx.try_send(SocketCommand::ReplaceClose);
+            self.fail_all_pending().await;
+            eprintln!(
+                "bridge session={} replaced previous session={}",
+                session_id, prev.session_id
+            );
+        } else {
+            eprintln!("bridge session={} connected", session_id);
+        }
         self.bridge_notify.notify_waiters();
         session_id
     }
 
-    pub async fn unregister_bridge(&self, session_id: u64) {
+    pub async fn unregister_bridge(&self, session_id: u64, reason: &str) {
         let removed = {
             let mut slot = self.bridge.write().await;
             if slot.as_ref().map(|b| b.session_id) == Some(session_id) {
@@ -147,14 +174,30 @@ impl AppState {
             }
         };
         if removed {
+            self.ws_disconnects.fetch_add(1, Ordering::Relaxed);
             self.rtt_ms.store(RTT_UNKNOWN, Ordering::Relaxed);
             let mut meta = self.meta.write().await;
             if meta.session_id == session_id {
                 *meta = BridgeMeta::default();
             }
             drop(meta);
+            {
+                let mut diag = self.diagnostics.write().await;
+                diag.last_disconnect_reason = Some(reason.to_string());
+                diag.last_disconnect_at = Some(Instant::now());
+            }
             self.fail_all_pending().await;
+            eprintln!("bridge session={} disconnected reason={}", session_id, reason);
         }
+    }
+
+    pub async fn record_auth_reject(&self, reason: &str) {
+        self.auth_rejects.fetch_add(1, Ordering::Relaxed);
+        if reason == "jwt expired" {
+            self.auth_expired_rejects.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut diag = self.diagnostics.write().await;
+        diag.last_auth_error = Some(reason.to_string());
     }
 
     pub fn set_rtt_ms(&self, rtt: u64) {
@@ -243,6 +286,7 @@ impl AppState {
     pub async fn status_json(&self) -> serde_json::Value {
         let connected = self.bridge.read().await.is_some();
         let meta = self.meta.read().await.clone();
+        let diag = self.diagnostics.read().await.clone();
         let frame = self.latest_frame.read().await.clone();
         let syslog_buf_len = self.syslog.read().await.len();
         let passkeys = self.auth.passkey_count().await;
@@ -265,6 +309,14 @@ impl AppState {
             "syslogLines": self.syslog_total.load(Ordering::Relaxed),
             "syslogBuffered": syslog_buf_len,
             "httpProxied": self.http_proxied.load(Ordering::Relaxed),
+            "wsConnects": self.ws_connects.load(Ordering::Relaxed),
+            "wsDisconnects": self.ws_disconnects.load(Ordering::Relaxed),
+            "wsReplacements": self.ws_replacements.load(Ordering::Relaxed),
+            "authRejects": self.auth_rejects.load(Ordering::Relaxed),
+            "authExpiredRejects": self.auth_expired_rejects.load(Ordering::Relaxed),
+            "lastAuthError": diag.last_auth_error,
+            "lastDisconnectReason": diag.last_disconnect_reason,
+            "lastDisconnectAgeMs": diag.last_disconnect_at.map(|t| t.elapsed().as_millis() as u64),
             "passkeysRegistered": passkeys,
             "devPinEnabled": self.config.dev_pin_enabled,
             "uptimeSec": self.started_at.elapsed().as_secs(),
