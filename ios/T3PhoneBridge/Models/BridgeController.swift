@@ -574,11 +574,26 @@ final class BridgeController: ObservableObject {
                 pairingPath = pairingURL.path
             }
 
-            // Start in-process WDA server on 127.0.0.1:8100 and probe actual UI testing auth
-            // so /status reports truthful ready/authorized state (never masking error 41 or timeouts).
+            // Start in-process WDA server on 127.0.0.1:8100 and authorize UI testing up front.
+            // testmanagerd clears automation-enabled on app exit, so a fresh session starts
+            // unauthorized until enableAutomationMode runs. Since the user just tapped Start
+            // Session in the foreground, attempt authorization once right away (silent <100ms
+            // when unlocked/trusted, or Face ID in place) before falling back to .needsAuthorization.
             do {
                 try await inProcessDriver.ensureSession()
-                _ = try await inProcessDriver.verifyAuthorization()
+                if inProcessDriver.isAuthorized {
+                    do {
+                        _ = try await inProcessDriver.verifyAuthorization()
+                    } catch {
+                        _ = try await inProcessDriver.authorizeAutomationMode(
+                            timeout: T3InProcessAutomationDriver.interactiveAuthTimeout
+                        )
+                    }
+                } else {
+                    _ = try await inProcessDriver.authorizeAutomationMode(
+                        timeout: T3InProcessAutomationDriver.interactiveAuthTimeout
+                    )
+                }
                 lastControlAuthError = nil
             } catch {
                 lastControlAuthError = Self.formatAuthError(error)

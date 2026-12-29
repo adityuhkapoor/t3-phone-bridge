@@ -122,8 +122,13 @@ fn is_heal_verified_ok(status: u16, decoded: &serde_json::Value) -> bool {
 
 async fn heal(State(state): State<Arc<AppState>>, Query(q): Query<HealQuery>) -> Response {
     let interactive = q.interactive == Some(1);
-    let bridge = state.bridge.read().await.as_ref().map(|b| b.tx.clone());
-    let Some(tx) = bridge else {
+    let bridge = state
+        .bridge
+        .read()
+        .await
+        .as_ref()
+        .map(|b| (b.session_id, b.tx.clone()));
+    let Some((session_id, tx)) = bridge else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -171,6 +176,9 @@ async fn heal(State(state): State<Arc<AppState>>, Query(q): Query<HealQuery>) ->
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .unwrap_or(serde_json::Value::Null);
             let healed_ok = is_heal_verified_ok(resp.status, &decoded);
+            if healed_ok {
+                state.mark_wda_healed(session_id).await;
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
