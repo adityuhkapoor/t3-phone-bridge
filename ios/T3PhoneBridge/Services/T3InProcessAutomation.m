@@ -91,8 +91,9 @@ implicitConfirmationInterval:(NSTimeInterval)interval
                                  arguments:(NSArray<NSString *> *)arguments
                                environment:(NSDictionary<NSString *, NSString *> *)environment
                                 completion:(void (^)(NSError * _Nullable error))completion;
-- (void)_XCT_openDefaultApplicationForURL:(NSURL *)url completion:(void (^)(NSError * _Nullable error))completion;
-- (void)_XCT_openURL:(NSURL *)url usingApplication:(NSString *)bundleID completion:(void (^)(NSError * _Nullable error))completion;
+// testmanagerd refuses the whole message, and never replies, if a reply block's signature differs from its own.
+- (void)_XCT_openDefaultApplicationForURL:(NSURL *)url completion:(void (^)(BOOL ok, NSError * _Nullable error))completion;
+- (void)_XCT_openURL:(NSURL *)url usingApplication:(NSString *)bundleID completion:(void (^)(BOOL ok, NSError * _Nullable error))completion;
 - (void)_XCT_requestElementAtPoint:(CGPoint)point reply:(void (^)(id _Nullable element, NSError * _Nullable error))reply;
 - (void)_XCT_fetchAttributes:(NSArray<NSString *> *)attributes
                   forElement:(id)element
@@ -1415,13 +1416,17 @@ maximumFrequency:(NSUInteger)frequency
         completion(err);
     };
 
+    void (^reply)(BOOL, NSError * _Nullable) = ^(BOOL ok, NSError * _Nullable err) {
+        finish(ok ? nil : (err ?: T3MakeError(-54, @"No app could open the URL")));
+    };
+
     id proxy = [self currentProxy];
     if (bundleID.length > 0 && proxy && [proxy respondsToSelector:@selector(_XCT_openURL:usingApplication:completion:)]) {
-        [proxy _XCT_openURL:url usingApplication:bundleID completion:finish];
+        [proxy _XCT_openURL:url usingApplication:bundleID completion:reply];
         return;
     }
     if (proxy && [proxy respondsToSelector:@selector(_XCT_openDefaultApplicationForURL:completion:)]) {
-        [proxy _XCT_openDefaultApplicationForURL:url completion:finish];
+        [proxy _XCT_openDefaultApplicationForURL:url completion:reply];
         return;
     }
 
@@ -1540,7 +1545,9 @@ static NSArray<NSString *> *T3SnapshotAttributesLean(void) {
         @"XC_kAXXCAttributeElementType",
         @"XC_kAXXCAttributePlaceholderValue",
         @"XC_kAXXCAttributeIsUserInteractionEnabled",
-        @"XC_kAXXCAttributeChildren",
+        // Never add XC_kAXXCAttributeChildren: its array lands in XCElementSnapshot.additionalAttributes, whose
+        // decoder rejects NSArray, so NSXPC drops the whole reply and the callback never runs. The snapshot
+        // already carries its child tree.
     ];
 }
 
@@ -2021,6 +2028,9 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
     }
 
     BOOL onScreen = (frame.size.width >= 2.0 && frame.size.height >= 2.0 && CGRectIntersectsRect(frame, screenBounds));
+    // Rows below the fold have a real frame, but the text inside them is not laid out yet and reports a placeholder
+    // frame at the top of the list. Listing it would let a tap land there.
+    if (!onScreen && frame.size.width >= 2.0 && frame.size.height >= 2.0) return;
     BOOL isContainerType = (rawType == 2 || rawType == 4 || rawType == 3 || rawType == 46 || rawType == 63 || rawType == 32);
 
     if (onScreen && !isContainerType) {
@@ -2355,6 +2365,27 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         if (!go) return;
         completion(result, err);
     };
+    // Names the daemon call we are waiting on, so a timeout says what stalled.
+    __block NSString *stage = @"queue";
+    NSMutableArray<NSString *> *trace = [NSMutableArray array];
+    CFAbsoluteTime traceStart = CFAbsoluteTimeGetCurrent();
+    void (^enter)(NSString *, NSError *) = ^(NSString *next, NSError *prevErr) {
+        [onceLock lock];
+        [trace addObject:[NSString stringWithFormat:@"%@@%dms%@", next,
+                          (int)((CFAbsoluteTimeGetCurrent() - traceStart) * 1000.0),
+                          prevErr ? [@" prevErr=" stringByAppendingString:T3FormatNSError(prevErr)] : @""]];
+        stage = next;
+        [onceLock unlock];
+    };
+    NSDictionary * (^timedOutResult)(void) = ^NSDictionary *(void) {
+        [onceLock lock];
+        NSDictionary *out = @{
+            @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES),
+            @"stalledAt": stage, @"trace": [trace copy],
+        };
+        [onceLock unlock];
+        return out;
+    };
     BOOL (^disarmForRetry)(void) = ^BOOL(void) {
         [onceLock lock];
         BOOL go = !finished;
@@ -2366,11 +2397,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
     // Strict deadline — NEVER touch the main thread on timeout, ALWAYS return clean HTTP 200 JSON!
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(budget * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        finish(@{
-            @"pts": ptsArr,
-            @"elements": @[],
-            @"timedOut": @(YES),
-        }, nil);
+        finish(timedOutResult(), nil);
     });
 
     void (^maybeRetry41)(NSError * _Nullable, dispatch_block_t) = ^(NSError * _Nullable err, dispatch_block_t onNon41) {
@@ -2405,18 +2432,21 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
             return MAX(0.15, MIN(rem, cap));
         };
 
+        enter(@"loadAccessibility", nil);
         [self ensureAccessibilityLoadedWithTimeout:remaining(0.8) completion:^(NSError * _Nullable axLoadErr) {
             maybeRetry41(axLoadErr, ^{
+                enter(@"systemApp", axLoadErr);
                 [self resolveSystemAppWithSession:session
                                             proxy:proxy
                                           timeout:remaining(0.6)
                                        completion:^(id _Nullable systemApp, NSError * _Nullable sysErr) {
                     maybeRetry41(sysErr, ^{
                         if (!systemApp) {
-                            finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                            finish(timedOutResult(), nil);
                             return;
                         }
 
+                        enter(@"focusedApp", sysErr);
                         [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
                                    forElement:systemApp
                                       session:session
@@ -2449,6 +2479,8 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                     }
                                 }
 
+                                enter([NSString stringWithFormat:@"snapshot(pid %d%@)", rootPID,
+                                       rootElem == systemApp ? @", system app" : @""], focusErr);
                                 [self fetchSnapshotForElement:rootElem
                                                    attributes:attrs
                                                    parameters:params
@@ -2481,6 +2513,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                         // If foreground app timed out and we still have >=350ms, try SpringBoard root once.
                                         NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
                                         if (rootElem != systemApp && rem >= 0.35) {
+                                            enter(@"systemSnapshot", snapErr);
                                             [self fetchSnapshotForElement:systemApp
                                                                attributes:attrs
                                                                parameters:params
@@ -2508,12 +2541,12 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                                     }, nil);
                                                 } else {
                                                     if (sbErr) T3RecordDaemonError(sbErr);
-                                                    finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                                                    finish(timedOutResult(), nil);
                                                 }
                                             }];
                                             return;
                                         }
-                                        finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                                        finish(timedOutResult(), nil);
                                     });
                                 }];
                             });

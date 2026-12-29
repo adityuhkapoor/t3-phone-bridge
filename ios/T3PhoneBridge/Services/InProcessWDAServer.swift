@@ -525,9 +525,14 @@ final class InProcessWDAServer {
         return snapshot.first(where: { $0.label.lowercased().contains(lower) })
     }
 
+    /// Settings nests its rows about 18 levels deep, and Calculator's keypad has over 50 siblings. Lower limits
+    /// returned a screen with rows silently missing.
+    private static let elementMaxDepth = 20
+    private static let elementMaxChildren = 128
+
     private func fetchAndCacheElements(
-        maxDepth: Int = 10,
-        maxChildren: Int = 48,
+        maxDepth: Int = elementMaxDepth,
+        maxChildren: Int = elementMaxChildren,
         maxNodes: Int = 120,
         timeout: TimeInterval = 1.5
     ) async throws -> [String: Any] {
@@ -599,11 +604,34 @@ final class InProcessWDAServer {
         let clampedSettle = max(50, min(settleMs, 1500))
         let dir = direction.lowercased()
 
+        let height = driver.windowSizePoints().height
+        var unreadableScreens = 0
+        var previousY: Double?
         for attempt in 0...clampedMaxSwipes {
             try gate.check()
             let payload = try await fetchAndCacheElements()
             try gate.check()
-            if (payload["timedOut"] as? Bool) != true, let hit = lookupLabel(label) {
+            let readable = (payload["timedOut"] as? Bool) != true
+            unreadableScreens = readable ? 0 : unreadableScreens + 1
+            // Swiping on without being able to read the list would report "not found" for a row we never looked for.
+            if unreadableScreens >= 2 {
+                throw InProcessWDAError(
+                    message: "scroll_to: screen elements are not readable, stopped after \(attempt) swipes"
+                )
+            }
+            let match = readable ? lookupLabel(label) : nil
+            // A row peeking in at the bottom edge may sit under a tab bar or the home indicator. Scroll it clear
+            // first, unless the list has already stopped moving.
+            let stoppedMoving = match != nil && match?.y == previousY
+            previousY = match?.y
+            if var hit = match, hit.y < height * 0.9 || (stoppedMoving && hit.y < height) {
+                if tap, attempt > 0 {
+                    // iOS spends a touch on a gliding list on stopping it, so let it rest and read the row again.
+                    await waitSettled(minMs: 0, maxMs: 1500)
+                    try gate.check()
+                    let settled = try await fetchAndCacheElements()
+                    if (settled["timedOut"] as? Bool) != true, let moved = lookupLabel(label) { hit = moved }
+                }
                 if tap {
                     try await driver.tap(x: hit.x, y: hit.y, duration: 0.02, waitForIdle: false)
                 }
@@ -841,8 +869,8 @@ final class InProcessWDAServer {
                 }
                 let maxDim = Int(qParams["maxdim"] ?? "") ?? 480
                 let quality = Double(qParams["q"] ?? qParams["quality"] ?? "") ?? 0.55
-                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
-                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? Self.elementMaxDepth
+                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? Self.elementMaxChildren
                 let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
                 let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
 
@@ -916,8 +944,8 @@ final class InProcessWDAServer {
                     ])
                 }
                 try await driver.ensureSession()
-                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
-                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? Self.elementMaxDepth
+                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? Self.elementMaxChildren
                 let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
                 let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
                 let payload = try await fetchAndCacheElements(
@@ -940,7 +968,7 @@ final class InProcessWDAServer {
                     timeoutSec = 3.0
                 }
                 if (qParams["format"] ?? "").lowercased() == "json" {
-                    let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                    let maxChildren = Int(qParams["maxchildren"] ?? "") ?? Self.elementMaxChildren
                     let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
                     let jsonTimeout = (qParams["timeoutms"] != nil || qParams["timeout"] != nil) ? timeoutSec : 1.5
                     let payload = try await fetchAndCacheElements(

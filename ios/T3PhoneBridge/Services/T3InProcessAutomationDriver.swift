@@ -414,6 +414,10 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
+    /// Opens normally answer in well under a second. A dropped reply must not hold the HTTP request open
+    /// until the tunnel gives up.
+    private static let openURLTimeout: TimeInterval = 5.0
+
     func openURL(_ urlString: String, bundleID: String?) async throws {
         try gate.check()
         guard let url = URL(string: urlString), let scheme = url.scheme, !scheme.isEmpty else {
@@ -421,7 +425,13 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
         let targetBundle = (bundleID?.isEmpty == false) ? bundleID : nil
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let once = OneShot()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.openURLTimeout) {
+                guard once.claim() else { return }
+                continuation.resume(throwing: InProcessWDAError(message: "open_url: testmanagerd did not reply"))
+            }
             T3InProcessAutomation.open(url, bundleID: targetBundle) { error in
+                guard once.claim() else { return }
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
@@ -486,6 +496,19 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                     finish(.success(xml ?? "<App/>"))
                 }
             }
+        }
+    }
+}
+
+/// Lets exactly one of several racing callbacks win.
+private final class OneShot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.withLock {
+            defer { claimed = true }
+            return !claimed
         }
     }
 }
