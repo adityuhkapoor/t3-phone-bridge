@@ -1,0 +1,146 @@
+namespace t3_phone_agent.macos
+
+pub shareable extern service AudioSys {
+    fn buf_len(handle: u64) -> u64 = "t3pa_sys_buf_len";
+    fn buf_copy(handle: u64, mut dst: [u8]) = "t3pa_sys_buf_copy";
+    fn buf_free(handle: u64) = "t3pa_sys_buf_free";
+
+    fn overflow_drops() -> u64 = "t3pa_sys_overflow_drops";
+    fn audio_source() -> i32 = "t3pa_sys_audio_source";
+    fn ring_test() -> i32 = "t3pa_sys_ring_test";
+    fn hook(path: [u8], input: [u8]) -> u64 = "t3pa_sys_hook";
+    fn tts_stream_test() -> i32 = "t3pa_sys_tts_stream_test";
+    fn tts_stream_start(text: [u8]) -> i32 = "t3pa_sys_tts_stream_start";
+    fn tts_stream_pop(mut dst: [u8]) -> i32 = "t3pa_sys_tts_stream_pop";
+    fn tts_stream_stop() = "t3pa_sys_tts_stream_stop";
+    fn rtp_input(pcm: [u8]) -> i32 = "t3pa_sys_rtp_input";
+    fn doctor() -> u64 = "t3pa_sys_doctor";
+    fn speech_probe(mode: i32) -> i64 = "t3pa_sys_speech_probe";
+    fn stt_start(on_device_only: i32) -> i32 = "t3pa_sys_stt_start";
+    fn stt_poll() -> u64 = "t3pa_sys_stt_poll";
+    fn stt_reset_text() = "t3pa_sys_stt_reset_text";
+    fn stt_stop() = "t3pa_sys_stt_stop";
+
+    fn frame(mut dst: [u8]) -> i32 = "t3pa_sys_frame";
+    fn tts_begin(text: [u8]) -> i32 = "t3pa_sys_tts_begin";
+    fn tts_stop() = "t3pa_sys_tts_stop";
+    fn tts_busy() -> i32 = "t3pa_sys_tts_busy";
+    fn tts_speak(text: [u8], max_wait_ms: i64) -> i32 = "t3pa_sys_tts_speak";
+    fn play_pcm_i16(pcm_bytes: [u8], sample_rate: i32) -> i32 = "t3pa_sys_play_pcm_i16";
+
+    fn secret_read_keychain(service: [u8], account: [u8]) -> u64 = "t3pa_sys_secret_read_keychain";
+    fn secret_read_file(path: [u8]) -> u64 = "t3pa_sys_secret_read_file";
+}
+
+priv fn wipe(mut bytes: [u8]) {
+    let i = 0u64
+    while i < bytes.len { bytes[i] = 0u8; i = i+1u64 }
+}
+
+pub fn take_buf(handle: u64) -> Option<str> needs { AudioSys } {
+    if handle == 0u64 {
+        return .None
+    }
+    defer AudioSys.buf_free(handle)
+    let n = AudioSys.buf_len(handle)
+    if n == 0u64 {
+        return .Some("")
+    }
+    let b = std.bytes.Bytes.zeroed(n)
+    AudioSys.buf_copy(handle, mut b.slice_mut(0u64, n))
+    let value: Option<str> = try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+    wipe(mut b.slice_mut(0u64,n))
+    value
+}
+
+pub fn doctor_json() -> str needs { AudioSys } {
+    take_buf(AudioSys.doctor()) ?? "{\"error\":\"doctor unavailable\"}"
+}
+
+pub fn stt_start(on_device_only: bool) -> bool needs { AudioSys } {
+    AudioSys.stt_start(if on_device_only { 1i32 } else { 0i32 }) != 0i32
+}
+
+pub fn transcript() -> str needs { AudioSys } {
+    take_buf(AudioSys.stt_poll()) ?? ""
+}
+
+pub fn frame() -> Option<Vec<u8>> needs { AudioSys } {
+    let buf = std.bytes.Bytes.zeroed(640u64)
+    let n = AudioSys.frame(mut buf.slice_mut(0u64,640u64))
+    if n < 0i32 { return .None }
+    if n == 0i32 { return .Some([]) }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn begin(text: str) -> bool needs { AudioSys } {
+    let b = std.bytes.of_str(text)
+    AudioSys.tts_begin(b.view_of()) != 0i32
+}
+
+pub fn stt_reset() needs { AudioSys } {
+    AudioSys.stt_reset_text()
+}
+
+pub fn stt_stop() needs { AudioSys } {
+    AudioSys.stt_stop()
+}
+
+pub fn tts_speak(text: str, max_wait_ms: i64) -> bool needs { AudioSys } {
+    let bytes = std.bytes.of_str(text)
+    AudioSys.tts_speak(bytes.view_of(), max_wait_ms) != 0i32
+}
+
+pub fn play_pcm_i16(pcm_bytes: Vec<u8>, sample_rate: i32) -> bool needs { AudioSys } {
+    if pcm_bytes.len() < 2u64 {
+        return false
+    }
+    AudioSys.play_pcm_i16(pcm_bytes.view_of(), sample_rate) != 0i32
+}
+
+pub fn read_keychain_secret(service: str, account: str) -> Option<str> needs { AudioSys } {
+    let sb = std.bytes.of_str(service)
+    let ab = std.bytes.of_str(account)
+    take_buf(AudioSys.secret_read_keychain(sb.view_of(), ab.view_of()))
+}
+
+pub fn read_file_secret(path: str) -> Option<str> needs { AudioSys } {
+    let pb = std.bytes.of_str(path)
+    take_buf(AudioSys.secret_read_file(pb.view_of()))
+}
+
+pub fn audio_source() -> str needs { AudioSys } {
+    match AudioSys.audio_source() { 1i32 => "tap", 2i32 => "mic", _ => "none" }
+}
+
+pub enum SpeechFrame {
+    Pending
+    Pcm { data: Vec<u8> }
+    Done
+    Failed
+}
+
+pub fn speech_frame() -> SpeechFrame needs { AudioSys } {
+    let b = std.bytes.Bytes.zeroed(320u64)
+    let n = AudioSys.tts_stream_pop(mut b.slice_mut(0u64,320u64))
+    if n == 320i32 { return .Pcm { data: std.bytes.Bytes.into_vec(move b) } }
+    if n == 0i32 { return .Pending }
+    if n == -1i32 { return .Done }
+    .Failed
+}
+
+// Offline fixtures only. Live RTP consumes speech_frame directly.
+pub fn render(text: str) -> Vec<u8> needs { AudioSys } {
+    if AudioSys.tts_stream_start(text) == 0i32 { return [] }
+    defer AudioSys.tts_stream_stop()
+    let out = std.bytes.Bytes.with_capacity(32000u64)
+    while true {
+        match speech_frame() {
+            .Pcm { data } => { out.push_bytes(data.view_of()) }
+            .Pending => ()
+            .Done => { break }
+            .Failed => { return [] }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

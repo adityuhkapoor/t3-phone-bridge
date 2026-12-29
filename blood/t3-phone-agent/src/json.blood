@@ -1,0 +1,38 @@
+namespace t3_phone_agent.json
+
+pub fn string(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(f) => f.as_str() ?? "", .None => "" }
+}
+
+pub fn integer(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) { .Some(f) => f.as_i64() ?? -1i64, .None => fallback }
+}
+
+pub fn flag(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) { .Some(f) => f.as_bool() ?? fallback, .None => fallback }
+}
+
+// Reject unknown keys, repeated keys and wrong field types at the boundary.
+pub fn fields(v: std.json.Value, strings: str, ints: str, flags: str, lists: str) -> bool {
+    let .Object { keys, values } = v else { return false }
+    let seen: Vec<str> = []
+    let i = 0u64
+    while i < keys.len() {
+        let name = keys.get(i)
+        if name.is_empty() || name.contains("|") || seen.contains(name) { return false }
+        seen.push(name.clone())
+        let key = "|${name}|"
+        let f = values.get(i)
+        if strings.contains(key) {
+            if f.as_str().is_none() { return false }
+        } else if ints.contains(key) {
+            if f.as_i64().is_none() { return false }
+        } else if flags.contains(key) {
+            if f.as_bool().is_none() { return false }
+        } else if lists.contains(key) {
+            if !f.is_array() { return false }
+        } else { return false }
+        i = i + 1u64
+    }
+    true
+}

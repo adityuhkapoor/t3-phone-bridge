@@ -1,0 +1,104 @@
+namespace t3_phone_agent.numbers
+
+// Split adjacent digits/words and make punctuation a word boundary.
+pub fn words(input: str) -> Vec<str> {
+    let s = t3_phone_agent.http.ascii_lower(input)
+    let out: Vec<str> = []
+    let start = 0u64
+    let kind = 0u8
+    let i = 0u64
+    while i <= s.len() {
+        let b = if i == s.len() { 0u8 } else { s.byte(i) }
+        let k = if b >= 48u8 && b <= 57u8 { 1u8 } else if b >= 97u8 && b <= 122u8 { 2u8 } else { 0u8 }
+        if k != kind {
+            if kind != 0u8 { out.push(s[start..i].clone()) }
+            start = i
+            kind = k
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn number(s: str) -> str {
+    match s {
+        "zero" | "oh" | "o" => "0", "one" => "1", "two" => "2", "three" => "3",
+        "four" => "4", "five" => "5", "six" => "6", "seven" => "7", "eight" => "8", "nine" => "9",
+        "ten" => "10", "eleven" => "11", "twelve" => "12", "thirteen" => "13", "fourteen" => "14",
+        "fifteen" => "15", "sixteen" => "16", "seventeen" => "17", "eighteen" => "18", "nineteen" => "19",
+        "twenty" => "20", "thirty" => "30", "forty" => "40", "fifty" => "50", "sixty" => "60",
+        "seventy" => "70", "eighty" => "80", "ninety" => "90",
+        _ => if !s.is_empty() && s.byte(0u64) <= 57u8 { s.clone() } else { "" },
+    }
+}
+
+priv fn group(tokens: Vec<str>, mut pos: u64) -> str {
+    let w = tokens[pos]
+    let d = number(w)
+    pos = pos + 1u64
+    if pos >= tokens.len() { return d }
+    let next = number(tokens[pos])
+    if (w == "double" || w == "triple") && next.len() == 1u64 {
+        pos = pos + 1u64
+        return if w == "double" { "${next}${next}" } else { "${next}${next}${next}" }
+    }
+    if d.len() == 2u64 && d.ends_with("0") && d != "10" && w.len() > 2u64 && next.len() == 1u64 && next != "0" {
+        pos = pos + 1u64
+        return "${d[0u64..1u64]}${next}"
+    }
+    d
+}
+
+pub fn read_group(tokens: Vec<str>, mut i: u64) -> str {
+    let part = group(tokens,mut i)
+    if part.len() == 1u64 && i < tokens.len() && tokens[i] == "hundred" {
+        i = i + 1u64
+        if i < tokens.len() && tokens[i] == "and" { i = i + 1u64 }
+        let tail = ""
+        if i < tokens.len() && !number(tokens[i]).is_empty() && number(tokens[i]).len() <= 2u64 {
+            tail = group(tokens, mut i)
+        }
+        if tail.is_empty() { tail = "00" }
+        if tail.len() == 1u64 { tail = "0${tail}" }
+        part = "${part}${tail}"
+    }
+    part
+}
+
+pub fn parse(input: str, require_cue: bool) -> Option<str> {
+    let tokens = words(input)
+    let ready = !require_cue
+    let out = ""
+    let i = 0u64
+    while i < tokens.len() {
+        let w = tokens[i]
+        if w == "pin" || w == "confirmation" || w == "reference" || w == "passcode" || w == "code" {
+            ready = true
+            out = ""
+            i = i + 1u64
+            continue
+        }
+        if !ready { i = i + 1u64; continue }
+        let part = read_group(tokens, mut i)
+        if part.is_empty() {
+            if w == "dash" || w == "space" || w == "hyphen" { continue }
+            if !out.is_empty() {
+                if !require_cue || out.len() >= 4u64 { break }
+                out = ""
+            }
+            continue
+        }
+        out.push(part)
+    }
+    if out.is_empty() || (require_cue && (out.len() < 4u64 || out.len() > 16u64)) { .None } else { .Some(out) }
+}
+
+pub fn has_number(input: str) -> bool {
+    let tokens = words(input)
+    let i = 0u64
+    while i < tokens.len() {
+        if !number(tokens[i]).is_empty() { return true }
+        i = i + 1u64
+    }
+    false
+}
