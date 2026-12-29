@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import UIKit
+import notify
 
 struct InProcessWDAError: LocalizedError {
     let message: String
@@ -120,6 +121,53 @@ private struct CachedElementRef {
     let label: String
     let x: Double
     let y: Double
+}
+
+/// Zero-private-framework real-time lock-state detector backed by SpringBoard's Darwin notification
+/// (`com.apple.springboard.lockstate`). Returns `true` immediately on side-button/auto-lock even
+/// during iOS's passcode grace period or on passcode-less devices where `isProtectedDataAvailable`
+/// may remain `true`.
+private enum DarwinLockStateDetector {
+    private static let notificationName = "com.apple.springboard.lockstate"
+    private static let lock = NSLock()
+    private static var token: Int32 = -1 // NOTIFY_TOKEN_INVALID
+    private static var registered = false
+
+    /// Returns `true` when locked, `false` when unlocked, or `nil` if Darwin notify is unavailable.
+    static func isLocked() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !registered || token == -1 {
+            var newToken: Int32 = -1
+            let status = notify_register_check(notificationName, &newToken)
+            guard status == NOTIFY_STATUS_OK, newToken != -1 else {
+                return nil
+            }
+            token = newToken
+            registered = true
+        }
+
+        var state: UInt64 = 0
+        var status = notify_get_state(token, &state)
+        if status != NOTIFY_STATUS_OK {
+            notify_cancel(token)
+            token = -1
+            registered = false
+            var retryToken: Int32 = -1
+            guard notify_register_check(notificationName, &retryToken) == NOTIFY_STATUS_OK, retryToken != -1 else {
+                return nil
+            }
+            token = retryToken
+            registered = true
+            state = 0
+            status = notify_get_state(token, &state)
+            guard status == NOTIFY_STATUS_OK else {
+                return nil
+            }
+        }
+        return state != 0
+    }
 }
 
 /// Lightweight HTTP/1.1 WDA-compatible server listening strictly on 127.0.0.1:8100.
@@ -636,8 +684,11 @@ final class InProcessWDAServer {
                 let authorized = driver.isAuthorized
                 let ready = driver.isReady && authorized
                 let gateState = gate.snapshot
+                let springboardLocked = DarwinLockStateDetector.isLocked()
+                let effectiveLocked = gateState.isLocked || (springboardLocked == true)
+                let holdState = effectiveLocked ? "locked" : gateState.hold?.state
                 // `ready` keeps describing the driver, so a pause never looks like something to heal.
-                let stateStr = gateState.hold?.state
+                let stateStr = holdState
                     ?? (ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready"))
                 var statusPayload = diagnosticFields()
                 statusPayload["ready"] = ready
@@ -647,7 +698,10 @@ final class InProcessWDAServer {
                 statusPayload["authProbed"] = driver.hasProbedAuthorization
                 statusPayload["state"] = stateStr
                 statusPayload["paused"] = gateState.isPaused
-                statusPayload["locked"] = gateState.isLocked
+                statusPayload["locked"] = effectiveLocked
+                if let springboardLocked {
+                    statusPayload["springboardLocked"] = springboardLocked
+                }
                 statusPayload["os"] = [
                     "name": "iOS",
                     "version": UIDevice.current.systemVersion
@@ -1013,13 +1067,40 @@ final class InProcessWDAServer {
 
             case ("GET", "/wda/locked"):
                 let gateState = gate.snapshot
-                return .json(200, [
+                let springboardLocked = DarwinLockStateDetector.isLocked()
+                let protectedDataLocked: Bool
+                if springboardLocked == nil && !gateState.isLocked {
+                    protectedDataLocked = await MainActor.run { !UIApplication.shared.isProtectedDataAvailable }
+                } else {
+                    protectedDataLocked = false
+                }
+                let isLocked = gateState.isLocked || (springboardLocked == true) || protectedDataLocked
+                let lockSource: String
+                if gateState.isLocked && springboardLocked == true {
+                    lockSource = "gate+springboard"
+                } else if springboardLocked == true {
+                    lockSource = "springboard_lockstate"
+                } else if gateState.isLocked {
+                    lockSource = "gate"
+                } else if protectedDataLocked {
+                    lockSource = "protected_data"
+                } else if springboardLocked == false {
+                    lockSource = "springboard_lockstate"
+                } else {
+                    lockSource = "gate"
+                }
+                var payload: [String: Any] = [
                     "sessionId": sid,
-                    "value": gateState.isLocked,
-                    "locked": gateState.isLocked,
+                    "value": isLocked,
+                    "locked": isLocked,
                     "paused": gateState.isPaused,
-                    "state": gateState.hold?.state ?? "success"
-                ])
+                    "state": isLocked ? "locked" : (gateState.hold?.state ?? "success"),
+                    "source": lockSource
+                ]
+                if let springboardLocked {
+                    payload["springboardLocked"] = springboardLocked
+                }
+                return .json(200, payload)
 
             default:
                 return fail(404, error: "unknown command", message: "\(method) \(path)")
