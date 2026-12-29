@@ -89,7 +89,7 @@ test "ivr_chexsystems_end_to_end_dry_run_and_redaction" {
     assert(rep.confirmed)
     assert(rep.actions.len() == 8u64)
     assert(!rep.report().contains("000000000"))
-    assert(!rep.report().contains("98421055"))
+    assert(rep.report().contains("98421055"))
 }
 
 test "ivr_human_agent_handoff_stops_immediately" {
@@ -107,6 +107,9 @@ test "ivr_human_agent_handoff_stops_immediately" {
 }
 
 test "noisy_q23_keys_repeats_and_rejection" {
+    assert(t3_phone_agent.bench.tones(1.0) == 16u64)
+    assert(t3_phone_agent.bench.tones(3.981071706) == 16u64)
+    assert(t3_phone_agent.bench.tones(0.0) == 16u64)
     assert(t3_phone_agent.bench.tones(1.995262315) == 16u64)
     assert(t3_phone_agent.bench.sequences() == 8u64)
     let twisted = t3_phone_agent.bench.wave(770.0,1336.0,0.15,0.0)
@@ -220,4 +223,148 @@ test "vault_date_validation_preserves_leading_zeroes" {
     assert(!v.load_json_str(r#"{"dob_mmddyyyy":"02/29/1900"}"#))
     assert(v.load_json_str(r#"{"dob_mmddyyyy":"02/29/2000"}"#))
     assert(v.get("dob_mmddyyyy") is .Some(d) && t3_phone_agent.vault.digits_only(d) == "02292000")
+}
+
+test "ring_drops_oldest_and_recovers" {
+    provide { t3_phone_agent.macos.AudioSys } {
+        assert(t3_phone_agent.macos.AudioSys.ring_test() == 1i32)
+    }
+}
+
+test "sip_rtp_real_udp_loopback" {
+    provide { std.sys.Host } {
+        assert(t3_phone_agent.sip_rtp.loopback()?)
+    }
+}
+
+test "speaker_direct_menu_and_already_enabled" {
+    let variants: Vec<(str,str)> = [
+        (r#"{"l":"Speaker"}"#,"speaker"),
+        (r#"{"l":"Audio"}"#,"audio"),
+        (r#"{"l":"Audio","value":"Speaker"}"#,"on"),
+        (r#"{"l":"Speaker","selected":true}"#,"on"),
+        (r#"{"l":"Speaker","v":"1"}"#,"on"),
+        (r#"{"l":"Speaker, On"}"#,"on"),
+    ]
+    let i = 0u64
+    while i < variants.len() {
+        let (raw,expected) = variants[i]
+        let body = raw.replace("{","[{\"t\":\"Btn\",\"c\":[2,3],")
+        let e = t3_phone_agent.phone.parse_elements_json("${body}]")
+        assert(t3_phone_agent.phone.speaker_button(e) is .Some((kind,_,_)) && kind == expected)
+        i = i+1u64
+    }
+    let menu = t3_phone_agent.phone.parse_elements_json(r#"[{"l":"Audio","t":"Btn","c":[1,1]},{"l":"Speaker","t":"MenuItem","c":[3,4]}]"#)
+    assert(t3_phone_agent.phone.speaker_button(menu) is .Some((s,x,_)) && s == "speaker" && x == 3.0)
+}
+
+test "redact_spans_preserve_public_prompts_and_confirmation" {
+    let v = t3_phone_agent.ivr.fixture()
+    v.put("passphrase","Purple Fern")
+    v.put("word","café")
+    assert(t3_phone_agent.vault.redact_text(v,"CAFÉ then press 1") == "[REDACTED] then press 1")
+    v.put("case","012345")
+    assert(t3_phone_agent.vault.redact_text(v,"Press 1 for English.") == "Press 1 for English.")
+    assert(t3_phone_agent.vault.redact_text(v,"a PURPLE fern b") == "a [REDACTED] b")
+    assert(t3_phone_agent.vault.redact_text(v,"PIN 98421055.") == "PIN 98421055.")
+    assert(t3_phone_agent.vault.redact_text(v,"echo 01(23)/45 ok") == "echo [REDACTED] ok")
+    assert(t3_phone_agent.vault.redact_text(v,"echo double zero oh zero ok") == "echo [REDACTED] ok")
+    assert(t3_phone_agent.vault.redact_text(v,"echo oh one two three ok") == "echo [REDACTED] ok")
+    let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let m = t3_phone_agent.ivr.simulate(pb,v,["PIN 2345","PIN 00 00 00 000","reference oh one two three"])
+    assert(!m.confirmed && m.confirmation_code.is_none())
+    assert(!m.report().contains("2345") && !m.report().contains("oh one"))
+    assert(m.report().contains("\"confirmationCode\":null"))
+}
+
+test "dual_mode_freeze_waits_for_separate_pin" {
+    let books = [t3_phone_agent.ivr.builtin_chexsystems_freeze(),t3_phone_agent.ivr.builtin_transunion_freeze()]
+    let i = 0u64
+    while i < books.len() {
+        let m = t3_phone_agent.ivr.simulate(books[i],t3_phone_agent.ivr.fixture(),[
+            "Say English.", "For yourself, stay on the line.", "Say “place a freeze”.",
+            "Say your social security number.", "Say your date of birth.", "Say your zip code.",
+            "Say confirm.", "Your freeze is now active.", "Your confirmation PIN is 98421055."
+        ])
+        assert(m.status == "freeze_confirmed" && m.actions[1u64] == "wait")
+        assert(m.actions[2u64] == "speak" && m.actions[3u64] == "speak_secret")
+        assert(m.confirmation_code is .Some(code) && code == "98421055")
+        assert(m.transcript.len() == 9u64)
+        i = i+1u64
+    }
+}
+
+test "hook_rejects_secret_actions_and_hides_all_numbers" {
+    let v = t3_phone_agent.ivr.fixture()
+    v.put("phrase","sample")
+    let line = t3_phone_agent.vault.hook_prompt(v,"Sample said pin 98421055 or five.")
+    assert(!line.contains("Sample") && !line.contains("98421055") && !line.contains("five"))
+    assert(t3_phone_agent.hook.parse(r#"{"action":"dtmf_secret","slot":"ssn"}"#,v).is_none())
+    assert(t3_phone_agent.hook.parse(r#"{"action":"speak","text":"SAMPLE"}"#,v).is_none())
+    assert(t3_phone_agent.hook.parse(r#"{"action":"speak","text":"zero zero zero zero"}"#,v).is_none())
+    assert(t3_phone_agent.hook.parse(r#"{"action":"dtmf","digits":"1234"}"#,v).is_none())
+    assert(t3_phone_agent.hook.parse(r#"{"action":"dtmf","digits":"2"}"#,v).is_some())
+}
+
+test "sip_registration_digest_cancel_and_bad_lengths" {
+    let d = t3_phone_agent.sip_rtp.Dialog { local: "127.0.0.1:5060", origin: "<sip:fixture@local>;tag=a",
+        target: "<sip:fixture@local>", uri: "sip:local", id: "test", branch: "start", seq: 1u64, contact: "sip:fixture@local" }
+    let auth = t3_phone_agent.sip_rtp.digest(r#"Digest realm="local", nonce="abc", qop="auth""#,"fixture","test","REGISTER",d.uri,"xyz") ?? ""
+    assert(auth.contains("86708da252b7783fab4a97b0d712c49e"))
+    let wire = d.request("REGISTER","","Authorization: ${auth}")
+    assert(t3_phone_agent.sip_rtp.parse(wire) is .Some(r) && r.authorization == auth && r.method == "REGISTER")
+    assert(t3_phone_agent.sip_rtp.parse("${wire}unexpected").is_none())
+    assert(t3_phone_agent.sip_rtp.parse(d.request("CANCEL","","")) is .Some(c) && c.seq == d.seq && c.via.contains("z9hG4bKstart"))
+}
+
+test "rtp_jitter_reordering_loss_duplicates_and_all_events" {
+    let stream = t3_phone_agent.sip_rtp.Stream { ssrc: 42u32, seq: 65535u16, timestamp: 4294967200u32 }
+    let q = t3_phone_agent.sip_rtp.Jitter { next: 65535u16, ssrc: 42u32 }
+    let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16("8",8000u64,20u64,0u64,0.5)
+    let .Some(first) = t3_phone_agent.sip_rtp.unpack(stream.audio(pcm,true,true)) else { assert(false); return }
+    let .Some(second) = t3_phone_agent.sip_rtp.unpack(stream.audio(pcm,true,false)) else { assert(false); return }
+    assert(first.pt == 8u8 && second.stream.timestamp == 64u32)
+    assert(q.insert(second) && !q.insert(second) && q.insert(first))
+    assert(q.pop() is .Some(p) && p.stream.seq == 65535u16)
+    assert(q.pop() is .Some(p) && p.stream.seq == 0u16)
+    let events = t3_phone_agent.sip_rtp.Events {}
+    let (gap,_) = q.play(mut events)
+    assert(t3_phone_agent.dtmf_dsp.rms_pcm16(gap) == 0.0 && q.losses == 1u64 && !q.insert(first))
+    let i = 0u64
+    while i < 16u64 {
+        let key = t3_phone_agent.sip_rtp.EVENTS.byte(i)
+        let batch = stream.event(key)
+        let j = 0u64
+        let hits = 0u64
+        while j < batch.len() {
+            let .Some(p) = t3_phone_agent.sip_rtp.unpack(batch[j]) else { assert(false); return }
+            assert(p.marker == (j == 0u64) && p.payload[0u64].to_u64() == i)
+            assert((p.payload[1u64] >= 128u8) == (j >= 4u64))
+            if events.feed(p) is .Some(c) && c == key { hits = hits+1u64 }
+            j = j+1u64
+        }
+        assert(j == 7u64 && hits == 1u64)
+        i = i+1u64
+    }
+}
+
+test "atomic_snapshot_keeps_only_last_redacted_lines_and_distinct_pin" {
+    provide { std.sys.Host } {
+        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot {})
+        assert(t3_phone_agent.status.reserve(lock))
+        assert(!t3_phone_agent.status.reserve(lock))
+        let pb = t3_phone_agent.ivr.builtin_transunion_freeze()
+        let m = t3_phone_agent.ivr.simulate(pb,t3_phone_agent.ivr.fixture(),[
+            "first line", "echo 000000000", "next", "another", "again", "hold", "longer", "waiting", "PIN 98421055"
+        ])
+        t3_phone_agent.status.update(lock,m,"tap",123u64,false)
+        let current = t3_phone_agent.status.report(lock)
+        assert(current.contains("\"active\":true") && current.contains("\"overflowDrops\":123"))
+        assert(!current.contains("first line") && current.contains("echo [REDACTED]"))
+        assert(!current.contains("000000000") && current.contains("\"confirmationCode\":\"98421055\""))
+        t3_phone_agent.status.update(lock,m,"",123u64,true)
+        let last = t3_phone_agent.status.report(lock)
+        assert(last.contains("\"active\":false") && last.contains("\"audioSource\":\"tap\""))
+        let _ = std.sync.Mutex.into_inner(move lock)
+    }
 }

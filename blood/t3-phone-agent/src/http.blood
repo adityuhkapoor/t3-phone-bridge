@@ -64,7 +64,7 @@ pub fn parse_endpoint(raw: str, default_port: u16) -> Option<Endpoint> {
     }
 }
 
-priv fn wait_readable(raw_fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+pub fn wait_readable(raw_fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
     try {
         let poller = std.sys.Poll.open()?
         let tok = std.sys.Token { raw: 1u64 }

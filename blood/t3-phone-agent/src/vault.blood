@@ -1,7 +1,7 @@
 namespace t3_phone_agent.vault
 
 // Validate a whole local bundle before replacing any bindings. The public
-// report contains action kinds only. No value or transcript is serialized.
+// report contains only redacted transcript lines and checked confirmations.
 pub struct SecretEntry {
     pub slot: str,
     pub value: str,
@@ -159,16 +159,103 @@ pub fn spoken_digits(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => d }
 }
 
-// Redact whole utterances to cover overlap, split slots, punctuation and
-// recognizer regrouping. Live reports never serialize recognition text.
-pub fn redact_text(v: SecretVault, input: str) -> str {
-    if t3_phone_agent.numbers.has_number(input) { return "[REDACTED]" }
-    let low = t3_phone_agent.http.ascii_lower(input)
+
+priv fn mark(mut mask: Vec<bool>, start: u64, end: u64) {
+    let i = start
+    while i < end { mask[i] = true; i = i+1u64 }
+}
+
+// Retain byte offsets through normalisation. Each expanded spoken group
+// owns its full source span, so even a partial match hides "triple zero".
+priv fn mask_numbers(input: str, secrets: Vec<str>, mut mask: Vec<bool>, hide_all: bool) {
+    let tokens = t3_phone_agent.numbers.words(input)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos = 0u64
+    let i = 0u64
+    while i < tokens.len() {
+        pos = try { std.text.find_fold_from(input,tokens[i],pos)? } catch { _ => { mark(mut mask,0u64,input.len()); return } }
+        starts.push(pos)
+        pos = pos + tokens[i].len()
+        ends.push(pos)
+        i = i+1u64
+    }
+    let digits = ""
+    let groups: Vec<u64> = []
+    let group = 0u64
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    i = 0u64
+    while i < tokens.len() {
+        let start = i
+        let part = t3_phone_agent.numbers.read_group(tokens,mut i)
+        if part.is_empty() {
+            if tokens[start] != "dash" && tokens[start] != "hyphen" && tokens[start] != "space" { group = group+1u64 }
+            continue
+        }
+        let k = 0u64
+        while k < part.len() {
+            let raw = tokens[start].byte(0u64) <= 57u8 && i == start+1u64
+            groups.push(group)
+            left.push(if raw { starts[start]+k } else { starts[start] })
+            right.push(if raw { starts[start]+k+1u64 } else { ends[i-1u64] })
+            k = k+1u64
+        }
+        digits.push(part)
+    }
+    i = 0u64
+    while i < digits.len() {
+        if hide_all { mark(mut mask,left[i],right[i]) }
+        let j = 0u64
+        while j < secrets.len() {
+            let d = secrets[j]
+            let width = if d.len() > 4u64 { 4u64 } else { d.len() }
+            if width > 0u64 && i+width <= digits.len() && groups[i] == groups[i+width-1u64]
+                && d.contains(digits[i..(i+width)]) {
+                let last = i+width-1u64
+                mark(mut mask,left[i],right[last])
+            }
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+}
+
+priv fn redact(v: SecretVault, input: str, hide_all: bool) -> str {
+    let mask = Vec.filled(input.len(),false)
+    let secrets: Vec<str> = []
     let i = 0u64
     while i < v.entries.len() {
-        let val = t3_phone_agent.http.ascii_lower(v.entries[i].value)
-        if low.contains(val) || !numeric(val) { return "[REDACTED]" }
-        i = i + 1u64
+        let val = v.entries[i].value
+        // Match Unicode scalars while keeping original UTF-8 byte offsets.
+        let at = 0u64
+        while at < input.len() {
+            let a = at
+            let b = 0u64
+            while a < input.len() && b < val.len() {
+                let x = std.text.decode_char(input,a)
+                let y = std.text.decode_char(val,b)
+                if std.text.fold_char(x.c) != std.text.fold_char(y.c) { break }
+                a = a+x.len
+                b = b+y.len
+            }
+            if b == val.len() { mark(mut mask,at,a) }
+            at = at+std.text.scalar_len(input.byte(at))
+        }
+        let d = digits_only(val)
+        if !d.is_empty() { secrets.push(d) }
+        i = i+1u64
     }
-    input.clone()
+    mask_numbers(input,secrets,mut mask,hide_all)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    i = 0u64
+    while i < input.len() {
+        if !mask[i] { out.push_byte(input.byte(i)) }
+        else if i == 0u64 || !mask[i-1u64] { out.push_str("[REDACTED]") }
+        i = i+1u64
+    }
+    try { out.to_str()? } catch { _ => "[REDACTED]" }
 }
+
+pub fn redact_text(v: SecretVault, input: str) -> str { redact(v,input,false) }
+pub fn hook_prompt(v: SecretVault, input: str) -> str { redact(v,input,true) }

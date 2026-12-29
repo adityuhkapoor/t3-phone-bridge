@@ -179,8 +179,19 @@ pub fn goertzel_power(pcm16: Vec<u8>, sample_rate: u64, target_hz: f64) -> f64 {
     (q1 * q1) + (q2 * q2) - (q1 * q2 * coeff)
 }
 
-/// Decodes a single DTMF tone buffer using 8 Goertzel bins (4 low + 4 high).
+// Long tones must resolve to the same row/column in both halves.
+
 pub fn decode_single_tone_pcm16(pcm16: Vec<u8>, sample_rate: u64) -> Option<u8> {
+    if pcm16.len()*1000u64 >= 120u64*sample_rate && sample_rate > 0u64 {
+        let mid = (pcm16.len()/4u64)*2u64
+        let .Some(a) = detect(pcm16.slice(0u64,mid),sample_rate) else { return .None }
+        if detect(pcm16.slice(mid,pcm16.len()),sample_rate) is .Some(b) && a == b { return .Some(a) }
+        return .None
+    }
+    detect(pcm16,sample_rate)
+}
+
+priv fn detect(pcm16: Vec<u8>, sample_rate: u64) -> Option<u8> {
     let lo_freqs: [f64; 4] = [697.0, 770.0, 852.0, 941.0]
     let hi_freqs: [f64; 4] = [1209.0, 1336.0, 1477.0, 1633.0]
     let best_lo_idx: u64 = 0u64
@@ -216,11 +227,23 @@ pub fn decode_single_tone_pcm16(pcm16: Vec<u8>, sample_rate: u64) -> Option<u8> 
     if n < sample_rate.to_f64() * 0.019 || level < 0.008
         || best_lo_p <= 4.0 * alt_lo || best_hi_p <= 4.0 * alt_hi
         || best_lo_p > 6.31 * best_hi_p || best_hi_p > 2.52 * best_lo_p
-        || 2.0 * (best_lo_p + best_hi_p) < 0.53 * level * level * n * n
+        || 2.0 * (best_lo_p + best_hi_p) < 0.32 * level * level * n * n
         || goertzel_power(pcm16, sample_rate, lo_freqs[best_lo_idx] * 2.0) > 0.2 * best_lo_p
         || goertzel_power(pcm16, sample_rate, hi_freqs[best_hi_idx] * 2.0) > 0.2 * best_hi_p {
         return .None
     }
+    // At 0 dB half the energy is broadband. Estimate that floor away
+    // from keypad bins and require both peaks to stand above it.
+    let guards: [f64; 8] = [320.0,480.0,590.0,1060.0,1850.0,2160.0,2770.0,3450.0]
+    let floor = 0.0
+    i = 0u64
+    while i < 8u64 {
+        let power = goertzel_power(pcm16,sample_rate,guards[i])
+        if power*3.0 > best_lo_p || power*3.0 > best_hi_p { return .None }
+        floor = floor + power
+        i = i+1u64
+    }
+    if best_lo_p < 1.5*floor || best_hi_p < 1.5*floor { return .None }
     let grid: [[u8; 4]; 4] = [
         [49u8, 50u8, 51u8, 65u8], // 1 2 3 A
         [52u8, 53u8, 54u8, 66u8], // 4 5 6 B

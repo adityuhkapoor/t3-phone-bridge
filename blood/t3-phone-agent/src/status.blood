@@ -1,0 +1,54 @@
+namespace t3_phone_agent.status
+
+// One in-memory snapshot per server. Publish the fields together and keep
+// the mutex out of all audio, process, network and JSON operations.
+pub struct Snapshot {
+    pub active: bool = false,
+    pub start: u64 = 0u64,
+    pub elapsed: u64 = 0u64,
+    pub source: str = "none",
+    pub state: str = "idle",
+    pub status: str = "idle",
+    pub code: Option<str> = .None,
+    pub tail: Vec<str> = [],
+    pub drops: u64 = 0u64,
+    pub hangup: bool = false,
+}
+
+pub fn reserve(lock: std.sync.Mutex<Snapshot>) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    lock.with { mut s =>
+        if s.active { false } else {
+            s = Snapshot { active: true, start: start, state: "starting", status: "starting" }
+            true
+        }
+    }
+}
+
+pub fn update(lock: std.sync.Mutex<Snapshot>, m: t3_phone_agent.ivr.Machine, source: str, drops: u64, done: bool)
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let n = m.transcript.len()
+    let tail = m.transcript.slice(if n > 8u64 { n-8u64 } else { 0u64 },n)
+    lock.with { mut s =>
+        s.active = !done
+        s.elapsed = (now-s.start)/1000000u64
+        s.state = m.state.clone()
+        s.status = if done { m.status.clone() } else { "running" }
+        s.code = m.confirmation_code.clone()
+        s.tail = tail.clone()
+        if !source.is_empty() { s.source = source.clone() }
+        s.drops = drops
+    }
+}
+
+pub fn report(lock: std.sync.Mutex<Snapshot>) -> str needs { std.sys.Clock } {
+    let snap = lock.with { mut s => s.clone() }
+    let ms = if snap.active { (std.sys.Clock.now()-snap.start)/1000000u64 } else { snap.elapsed }
+    let code = match snap.code { .Some(s) => std.json.encode(s), .None => "null" }
+    let out = "{\"ok\":true,\"active\":${snap.active},\"elapsedMs\":${ms},\"audioSource\":${std.json.encode(snap.source)},"
+    out.push("\"state\":${std.json.encode(snap.state)},\"status\":${std.json.encode(snap.status)},\"overflowDrops\":${snap.drops},")
+    out.push("\"confirmationCode\":${code},\"transcript\":${std.json.encode(snap.tail)}}")
+    out
+}

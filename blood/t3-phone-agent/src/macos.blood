@@ -5,8 +5,14 @@ pub shareable extern service AudioSys {
     fn buf_copy(handle: u64, mut dst: [u8]) = "t3pa_sys_buf_copy";
     fn buf_free(handle: u64) = "t3pa_sys_buf_free";
 
+    fn overflow_drops() -> u64 = "t3pa_sys_overflow_drops";
+    fn audio_source() -> i32 = "t3pa_sys_audio_source";
+    fn ring_test() -> i32 = "t3pa_sys_ring_test";
+    fn hook(path: [u8], input: [u8]) -> u64 = "t3pa_sys_hook";
+    fn render(text: [u8]) -> u64 = "t3pa_sys_render";
+    fn rtp_input(pcm: [u8]) -> i32 = "t3pa_sys_rtp_input";
     fn doctor() -> u64 = "t3pa_sys_doctor";
-    fn speech_probe() -> i64 = "t3pa_sys_speech_probe";
+    fn speech_probe(mode: i32) -> i64 = "t3pa_sys_speech_probe";
     fn stt_start(on_device_only: i32) -> i32 = "t3pa_sys_stt_start";
     fn stt_poll() -> u64 = "t3pa_sys_stt_poll";
     fn stt_reset_text() = "t3pa_sys_stt_reset_text";
@@ -98,4 +104,18 @@ pub fn read_keychain_secret(service: str, account: str) -> Option<str> needs { A
 pub fn read_file_secret(path: str) -> Option<str> needs { AudioSys } {
     let pb = std.bytes.of_str(path)
     take_buf(AudioSys.secret_read_file(pb.view_of()))
+}
+
+pub fn audio_source() -> str needs { AudioSys } {
+    match AudioSys.audio_source() { 1i32 => "tap", 2i32 => "mic", _ => "none" }
+}
+
+pub fn render(text: str) -> Vec<u8> needs { AudioSys } {
+    let handle = AudioSys.render(text)
+    if handle == 0u64 { return [] }
+    defer AudioSys.buf_free(handle)
+    let n = AudioSys.buf_len(handle)
+    let b = std.bytes.Bytes.zeroed(n)
+    AudioSys.buf_copy(handle,mut b.slice_mut(0u64,n))
+    std.bytes.Bytes.into_vec(move b)
 }

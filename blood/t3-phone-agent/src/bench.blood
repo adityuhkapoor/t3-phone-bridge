@@ -1,7 +1,7 @@
 namespace t3_phone_agent.bench
 
 // Deterministic, offline fixtures. Levels are measured from the actual
-// samples before mixing. The 0.50 peak leaves headroom at 6 dB SNR.
+// samples before mixing. The 0.50 peak leaves headroom at 0 dB SNR.
 pub fn noise(pcm: Vec<u8>, ratio: f64, seed: u64) -> Vec<u8> {
     let random: Vec<u8> = []
     let n = pcm.len() / 2u64
@@ -85,6 +85,8 @@ pub fn progress() -> (u64,u64) {
         let f = 95.0 + i.to_f64()*3.0
         let voiced = wave(f,3.0*f,0.6,0.7)
         let pcm = noise(voiced,if i % 2u64 == 0u64 { 1.5 } else { 5.0 },i)
+        if i >= 32u64 && i < 48u64 { pcm = wave(329.63+i.to_f64(),493.88,0.8,0.5) }
+        if i >= 48u64 { pcm = wave(770.0,1336.0,1.0,0.52+(i-48u64).to_f64()*0.02) }
         let random: Vec<u8> = []
         let seed = i+1u64
         let j = 0u64
@@ -100,6 +102,20 @@ pub fn progress() -> (u64,u64) {
         i = i + 1u64
     }
     (hits,fp)
+}
+
+// Exercise the detector on real system TTS output as well as the
+// deterministic 128-frame harmonic, chord, voiced and white-noise mix.
+priv fn speech_negatives() -> (u64,u64) needs { t3_phone_agent.macos.AudioSys } {
+    let pcm = t3_phone_agent.macos.render("Please press one for English. For yourself, stay on the line. To confirm, say yes.")
+    let i = 0u64
+    let errors = 0u64
+    while (i+1u64)*640u64 <= pcm.len() {
+        let frame = pcm.slice(i*640u64,(i+1u64)*640u64)
+        if t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(frame,8000u64).is_some() { errors = errors+1u64 }
+        i = i+1u64
+    }
+    (errors,i)
 }
 
 // 10*log10(power ratio) via range reduction and the atanh series.
@@ -190,7 +206,7 @@ pub fn redaction() -> u64 {
         j = 0u64
         while j < forms.len() {
             let s = forms[j]
-            if t3_phone_agent.vault.redact_text(v,"echo ${s} end") != "[REDACTED]" { leaks = leaks+1u64 }
+            if t3_phone_agent.vault.redact_text(v,"echo ${s} end") != "echo [REDACTED] end" { leaks = leaks+1u64 }
             j = j+1u64
         }
         i = i+1u64
@@ -258,10 +274,11 @@ priv fn latency() -> (u64,u64,u64,u64) needs { std.sys.Clock } {
     (dsp/i,voice/i,fsm/i,timings[989u64])
 }
 
-pub fn run() -> (bool,str) needs { std.sys.Clock } {
+pub fn run() -> (bool,str) needs { std.sys.Clock, t3_phone_agent.macos.AudioSys, std.sys.Net, std.sys.Poll } {
     let clean = tones(0.0)
     let medium = tones(3.981071706)
     let loud = tones(1.995262315)
+    let zero = tones(1.0)
     let seq = sequences()
     let (progress_hits,fp) = progress()
     let (mu,mu_db) = codec(false)
@@ -270,12 +287,24 @@ pub fn run() -> (bool,str) needs { std.sys.Clock } {
     let fsm = stress()
     let leaks = redaction()
     let (d,v,f,p99) = latency()
-    let ok = clean == 16u64 && medium == 16u64 && loud == 16u64 && seq == 8u64 && progress_hits == 9u64 && fp == 0u64
+    let (speech_fp,speech_n) = speech_negatives()
+    let (udp,pack,loop_us) = t3_phone_agent.sip_rtp.bench()
+    let cold = t3_phone_agent.macos.AudioSys.speech_probe(0i32)
+    let warm = t3_phone_agent.macos.AudioSys.speech_probe(0i32)
+    let dictation = t3_phone_agent.macos.AudioSys.speech_probe(1i32)
+    let confirmation = t3_phone_agent.macos.AudioSys.speech_probe(4i32)
+    let analyzer_cold = t3_phone_agent.macos.AudioSys.speech_probe(2i32)
+    let analyzer_warm = t3_phone_agent.macos.AudioSys.speech_probe(3i32)
+    let ok = speech_fp == 0u64 && speech_n > 0u64 && udp && cold >= 0i64 && warm >= 0i64 && zero == 16u64 && clean == 16u64 && medium == 16u64 && loud == 16u64 && seq == 8u64 && progress_hits == 9u64 && fp == 0u64
         && mu == 256u64 && a == 256u64 && mu_db > 35.0 && a_db > 35.0 && parser == 28u64 && fsm == 10u64 && leaks == 0u64 && p99 < 1000000u64
-    let out = "{\"ok\":${ok},\"dtmf\":{\"clean\":${clean},\"12dB\":${medium},\"6dB\":${loud},\"perLevel\":16,\"sequences\":${seq},\"sequenceTotal\":8},"
+    let out = "{\"ok\":${ok},\"dtmf0dB\":${zero},\"dtmf\":{\"0dB\":${zero},\"clean\":${clean},\"12dB\":${medium},\"6dB\":${loud},\"perLevel\":16,\"sequences\":${seq},\"sequenceTotal\":8},"
     out.push("\"progress\":{\"correct\":${progress_hits},\"total\":9,\"falsePositives\":${fp},\"negativeTotal\":128},")
+    out.push("\"speechDtmfFalsePositives\":${speech_fp},\"speechFrames\":${speech_n},")
     out.push("\"g711\":{\"muLaw\":${mu},\"aLaw\":${a},\"codes\":256,\"muSnrDb\":${mu_db},\"aSnrDb\":${a_db}},")
     out.push("\"parser\":${parser},\"parserTotal\":28,\"fsm\":${fsm},\"fsmTotal\":10,\"leaks\":${leaks},\"redactionTotal\":600,")
-    out.push("\"latencyUs\":{\"frames\":1000,\"frameMs\":40,\"dspMean\":${d.to_f64()/1000.0},\"vadMean\":${v.to_f64()/1000.0},\"fsmMean\":${f.to_f64()/1000.0},\"combinedP99\":${p99.to_f64()/1000.0}},\"sttLatencyMs\":null}")
+    out.push("\"latencyUs\":{\"frames\":1000,\"frameMs\":40,\"dspMean\":${d.to_f64()/1000.0},\"vadMean\":${v.to_f64()/1000.0},\"fsmMean\":${f.to_f64()/1000.0},\"combinedP99\":${p99.to_f64()/1000.0}},\"combinedP99Us\":${p99.to_f64()/1000.0},")
+    out.push("\"sipRtpLoopbackUs\":${loop_us},\"sipRtpLoopbackOk\":${udp},\"rtpPacketizeMeanUs\":${pack},")
+    out.push("\"sttColdFirstPartialMs\":${cold},\"sttWarmFirstPartialMs\":${warm},\"sttWarmDictationMs\":${dictation},\"sttWarmConfirmationMs\":${confirmation},")
+    out.push("\"analyzerColdFirstPartialMs\":${analyzer_cold},\"analyzerWarmFirstPartialMs\":${analyzer_warm},\"warmUnder150Ms\":${warm >= 0i64 && warm < 150i64}}")
     (ok,out)
 }

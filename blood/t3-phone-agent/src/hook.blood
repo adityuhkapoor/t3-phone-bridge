@@ -1,0 +1,51 @@
+namespace t3_phone_agent.hook
+
+pub fn parse(raw: str, v: t3_phone_agent.vault.SecretVault) -> Option<t3_phone_agent.ivr.IvrAction> {
+    let obj = try { std.json.Value.parse(raw)? } catch { _ => { return .None } }
+    let action = t3_phone_agent.json.string(obj,"action")
+    if action == "handoff" && t3_phone_agent.json.fields(obj,"|action|","","","") { return .Some(.Handoff) }
+    if action == "dtmf" && t3_phone_agent.json.fields(obj,"|action|digits|","","","") {
+        let d = t3_phone_agent.json.string(obj,"digits")
+        if d.len() == 1u64 && t3_phone_agent.ivr.valid_keys(d) && t3_phone_agent.vault.redact_text(v,d) == d {
+            return .Some(.Dtmf { digits: d })
+        }
+    }
+    if action == "speak" && t3_phone_agent.json.fields(obj,"|action|text|","","","") {
+        let t = t3_phone_agent.json.string(obj,"text")
+        if !t.trim().is_empty() && t.len() <= 120u64 && t3_phone_agent.vault.hook_prompt(v,t) == t {
+            return .Some(.Speak { text: t })
+        }
+    }
+    .None
+}
+
+pub fn choose(mut m: t3_phone_agent.ivr.Machine, pb: t3_phone_agent.ivr.IvrPlaybook,
+    v: t3_phone_agent.vault.SecretVault, idx: Option<u64>, prompt: str, hook: str) -> Option<t3_phone_agent.ivr.IvrAction>
+    needs { t3_phone_agent.macos.AudioSys }
+{
+    if idx is .Some(i) { return .Some(pb.rules[i].action.clone()) }
+    if !m.unmatched || hook.is_empty() || !m.status.is_empty() { return .None }
+    if m.actions.len().to_i64() >= pb.limit { m.status = "loop_breaker"; return .None }
+    let safe = t3_phone_agent.vault.hook_prompt(v,prompt)
+    let input = "{\"prompt\":${std.json.encode(safe)}}\n"
+    let raw = t3_phone_agent.macos.take_buf(t3_phone_agent.macos.AudioSys.hook(hook,input)) ?? ""
+    let .Some(a) = parse(raw,v) else { m.status = "hook_rejected"; return .None }
+    if a is .Handoff { m.status = "human_handoff" }
+    m.actions.push("hook")
+    .Some(a)
+}
+
+pub fn simulate(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVault, hook: str)
+    -> t3_phone_agent.ivr.Machine needs { t3_phone_agent.macos.AudioSys }
+{
+    let m = t3_phone_agent.ivr.Machine.new(pb)
+    let i = 0u64
+    while i < pb.prompts.len() && m.status.is_empty() {
+        let prompt = pb.prompts[i]
+        let idx = m.decide(pb,v,prompt,(i.to_i64()+1i64)*4000i64,if prompt.is_empty() { 15000i64 } else { 2000i64 },false)
+        let _ = choose(mut m,pb,v,idx,prompt,hook)
+        i = i+1u64
+    }
+    if m.status.is_empty() { m.status = "incomplete" }
+    m
+}

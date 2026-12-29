@@ -5,6 +5,7 @@ pub enum IvrAction {
     DtmfSecret { slot: str, suffix: str }
     Speak { text: str }
     SpeakSecret { slot: str, as_digits: bool }
+    Wait
     Hangup
     Handoff
 }
@@ -37,6 +38,10 @@ pub struct Machine {
     pub actions: Vec<str>,
     pub status: str,
     pub confirmed: bool,
+    pub confirmation_code: Option<str> = .None,
+    pub transcript: Vec<str> = [],
+    pub unmatched: bool = false,
+    pub placed: bool = false,
 }
 
 pub fn Machine.new(pb: IvrPlaybook) -> Machine {
@@ -79,16 +84,26 @@ priv fn freeze(chex: bool) -> IvrPlaybook {
     let rules: Vec<IvrRule> = []
     let prompts: Vec<str> = ["Press one for English."]
     let second = if chex { "identity" } else { "menu" }
+    rules.push(rule("say-english","start",second,"say english",.Speak { text: "English" }))
     rules.push(rule("english","start",second,"for english",.Dtmf { digits: "1" }))
+    let stay = rule("stay",second,"menu","stay on the line|remain on the line",.Wait)
+    stay.all_of = "yourself"
+    rules.push(stay)
     if chex {
         rules.push(rule("self","identity","menu","for yourself|on your own behalf",.Dtmf { digits: "1" }))
         prompts.push("If calling for yourself, press one.")
     }
+    rules.push(rule("say-freeze","menu","ssn","say place a freeze|say place a security freeze|say add a freeze|say freeze",.Speak { text: "Place a freeze" }))
     rules.push(rule("freeze","menu","ssn","place a security freeze|place a freeze|add a freeze|add a security freeze|freeze your file",.Dtmf { digits: "1" }))
+    rules.push(rule("say-social","ssn","dob","say your social security number|say your ssn|speak your social security number",.SpeakSecret { slot: "ssn", as_digits: true }))
+    rules.push(rule("say-birth","dob","zip","say your date of birth|say your birth date",.SpeakSecret { slot: "dob_mmddyyyy", as_digits: true }))
+    rules.push(rule("say-postal","zip","confirm","say your zip code|say your postal code",.SpeakSecret { slot: "zip", as_digits: true }))
     rules.push(rule("social","ssn","dob","social security number|enter your ssn",.DtmfSecret { slot: "ssn", suffix: "" }))
     rules.push(rule("birth","dob","zip","date of birth|birth date",.DtmfSecret { slot: "dob_mmddyyyy", suffix: "" }))
     rules.push(rule("postal","zip","confirm","zip code|postal code|five digit zip",.DtmfSecret { slot: "zip", suffix: "" }))
-    rules.push(rule("yes","confirm","finish","if this is correct|is that correct|press 1 to confirm|press one to confirm",.Dtmf { digits: "1" }))
+    rules.push(rule("say-yes","confirm","finish","say yes",.Speak { text: "Yes" }))
+    rules.push(rule("say-confirm","confirm","finish","say confirm|please confirm your request",.Speak { text: "Confirm" }))
+    rules.push(rule("yes","confirm","finish","if this is correct|is that correct|press 1 to confirm|press one to confirm|to confirm press 1|to confirm press one",.Dtmf { digits: "1" }))
     let done = rule("done","finish","","freeze has been placed|freeze has been added|successfully frozen|freeze is now active",.Hangup)
     done.min_silence = 1500i64
     rules.push(done)
@@ -106,7 +121,7 @@ priv fn freeze(chex: bool) -> IvrPlaybook {
     prompts.push(if chex { "Your security freeze has been placed. Your confirmation PIN is double zero triple one." } else { "Your file was successfully frozen. Your reference is twenty six double zero." })
     IvrPlaybook {
         name: if chex { "chexsystems" } else { "transunion" },
-        dial_number: if chex { "18008877652" } else { "18889098872" },
+        dial_number: "",
         initial: "start", limit: 14i64, rules: rules, prompts: prompts,
     }
 }
@@ -250,7 +265,7 @@ priv fn kind(action: IvrAction) -> str {
     match action {
         .Dtmf { .. } => "dtmf", .DtmfSecret { .. } => "dtmf_secret",
         .Speak { .. } => "speak", .SpeakSecret { .. } => "speak_secret",
-        .Hangup => "hangup", .Handoff => "handoff",
+        .Wait => "wait", .Hangup => "hangup", .Handoff => "handoff",
     }
 }
 
@@ -259,7 +274,24 @@ priv fn kind(action: IvrAction) -> str {
 pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vault.SecretVault,
     transcript: str, now: i64, silence: i64, beep: bool) -> Option<u64> {
     if !m.status.is_empty() { return .None }
-    let text = t3_phone_agent.http.ascii_lower(transcript)
+    m.unmatched = false
+    let text = t3_phone_agent.http.ascii_lower(transcript).replace("\"","").replace("“","").replace("”","").replace(",","")
+    // Never publish every intermediate hypothesis (a growing secret can
+    // otherwise be reconstructed from a series of short partials).
+    if !text.is_empty() && silence >= 500i64 {
+        let safe = t3_phone_agent.vault.redact_text(vault,transcript)
+        let n = m.transcript.len()
+        if n == 0u64 || m.transcript[n-1u64] != safe {
+            if n >= 128u64 { m.transcript = m.transcript.slice(1u64,n) }
+            m.transcript.push(safe)
+        }
+        if extract_confirmation_digits(text) is .Some(code) {
+            if t3_phone_agent.vault.redact_text(vault,code) == code {
+                m.confirmation_code = .Some(code)
+                m.confirmed = true
+            }
+        }
+    }
     if beep || matches_any_phrase(text,"leave a message|after the tone|after the beep|voice mailbox|record your message|voicemail box") {
         m.status = "voicemail_detected"
         return .None
@@ -268,15 +300,21 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
         m.status = "human_handoff"
         return .None
     }
-    if extract_confirmation_digits(text).is_some() { m.confirmed = true }
+    let freeze_call = pb.name == "chexsystems" || pb.name == "transunion"
+    if freeze_call && m.state == "finish" && matches_any_phrase(text,"freeze has been placed|freeze has been added|successfully frozen|freeze is now active") && silence >= 500i64 {
+        m.placed = true
+    }
     let pass = 0u64
     while pass < 2u64 {
         let i = 0u64
         while i < pb.rules.len() {
             let r = pb.rules[i]
             let scoped = if pass == 0u64 { r.state == m.state } else { r.state == "*" }
-            if scoped && ((text.is_empty() && r.any_of.is_empty()) ||
+            let explicit_confirm = freeze_call && r.id == "say-confirm" && (text.trim() == "confirm" || text.trim() == "confirm.")
+            let finishing = freeze_call && r.id == "done" && m.placed
+            if scoped && (explicit_confirm || finishing || (text.is_empty() && r.any_of.is_empty()) ||
                 (matches_any_phrase(text,r.any_of) && matches_all(text,r.all_of))) {
+                if finishing && !m.confirmed { return .None }
                 if silence < r.min_silence || (m.counts[i] > 0i64 && now - m.last[i] < r.cooldown) { return .None }
                 if m.actions.len().to_i64() >= pb.limit || m.counts[i] >= r.attempts {
                     m.status = "loop_breaker"
@@ -297,6 +335,7 @@ pub fn Machine.decide(mut m: Machine, pb: IvrPlaybook, vault: t3_phone_agent.vau
         }
         pass = pass + 1u64
     }
+    m.unmatched = !text.is_empty() && silence >= 1200i64 && !m.placed
     .None
 }
 
@@ -324,5 +363,6 @@ pub fn Machine.ok(m: Machine) -> bool {
 }
 
 pub fn Machine.report(m: Machine) -> str {
-    "{\"ok\":${m.ok()},\"status\":${std.json.encode(m.status)},\"confirmationDetected\":${m.confirmed},\"events\":${std.json.encode(m.actions)}}"
+    let code = match m.confirmation_code { .Some(s) => std.json.encode(s), .None => "null" }
+    "{\"confirmationCode\":${code},\"transcript\":${std.json.encode(m.transcript)},\"ok\":${m.ok()},\"status\":${std.json.encode(m.status)},\"confirmationDetected\":${m.confirmed},\"events\":${std.json.encode(m.actions)}}"
 }

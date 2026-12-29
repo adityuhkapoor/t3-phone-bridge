@@ -1,0 +1,747 @@
+namespace t3_phone_agent.sip_rtp
+
+// Single-dialog IPv4/UDP profile. Keep transaction identifiers separate
+// from dialog identifiers (CANCEL reuses INVITE's branch, 2xx ACK does not).
+pub struct Message {
+    pub method: str,
+    pub uri: str,
+    pub status: u64,
+    pub via: str,
+    pub origin: str,
+    pub target: str,
+    pub id: str,
+    pub seq: u64,
+    pub contact: str,
+    pub challenge: str,
+    pub authorization: str,
+    pub body: str,
+}
+
+priv fn decimal(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => 0u64 }
+}
+
+pub fn parse(raw: str) -> Option<Message> {
+    let sep = try { raw.find("\r\n\r\n")? } catch { _ => { return .None } }
+    let body = raw[(sep+4u64)..raw.len()].clone()
+    let rows = raw[0u64..sep].clone().split("\r\n")
+    if rows.len() < 6u64 || rows.len() > 128u64 { return .None }
+    let first = rows[0u64].split(" ")
+    if first.len() < 3u64 { return .None }
+    let response = first[0u64] == "SIP/2.0"
+    let code = if response { decimal(first[1u64]) } else { 0u64 }
+    if response && (code < 100u64 || code > 699u64) { return .None }
+    if !response && (first[2u64] != "SIP/2.0" || !first[1u64].starts_with("sip:")) { return .None }
+    let m = Message { method: "", uri: if response { "" } else { first[1u64].clone() }, status: code,
+        via: "", origin: "", target: "", id: "", seq: 0u64, contact: "", challenge: "", authorization: "", body: body }
+    let seen: Vec<str> = []
+    let i = 1u64
+    while i < rows.len() {
+        let line = rows[i]
+        i = i+1u64
+        if line.contains("\r") || line.contains("\n") { return .None }
+        let k = try { line.find(":")? } catch { _ => { return .None } }
+        let key = std.text.ascii_lower_str(line[0u64..k].trim())
+        let val = line[(k+1u64)..line.len()].trim().clone()
+        if seen.contains(key) && "|from|to|call-id|cseq|content-length|".contains("|${key}|") { return .None }
+        seen.push(key.clone())
+        match key {
+            "via" => { if m.via.is_empty() { m.via = val.clone() } }
+            "from" => { m.origin = val.clone() }
+            "to" => { m.target = val.clone() }
+            "call-id" => { m.id = val.clone() }
+            "contact" => { m.contact = val.clone() }
+            "www-authenticate" | "proxy-authenticate" => { m.challenge = val.clone() }
+            "authorization" | "proxy-authorization" => { m.authorization = val.clone() }
+            "cseq" => {
+                let pair = val.split(" ")
+                if pair.len() != 2u64 { return .None }
+                m.seq = decimal(pair[0u64])
+                m.method = pair[1u64].clone()
+            }
+            "content-length" => { if val != "${m.body.len()}" { return .None } }
+            _ => ()
+        }
+    }
+    if m.id.is_empty() || m.origin.is_empty() || m.target.is_empty() || !m.via.contains("branch=z9hG4bK")
+        || m.seq == 0u64 || m.seq >= 2147483648u64 || (!response && m.method != first[0u64]) { return .None }
+    .Some(m)
+}
+
+priv fn content(body: str) -> str {
+    let mime = if body.is_empty() { "" } else { "Content-Type: application/sdp\r\n" }
+    "${mime}Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+pub struct Dialog {
+    pub local: str,
+    pub origin: str,
+    pub target: str,
+    pub uri: str,
+    pub contact: str,
+    pub id: str,
+    pub branch: str,
+    pub seq: u64,
+}
+
+pub fn Dialog.request(d: Dialog, method: str, body: str, auth: str) -> str {
+    let via = "SIP/2.0/UDP ${d.local};branch=z9hG4bK${d.branch};rport"
+    let out = "${method} ${d.uri} SIP/2.0\r\nVia: ${via}\r\nMax-Forwards: 70\r\n"
+    out.push("From: ${d.origin}\r\nTo: ${d.target}\r\nCall-ID: ${d.id}\r\nCSeq: ${d.seq} ${method}\r\n")
+    if method == "REGISTER" || method == "INVITE" { out.push("Contact: <${d.contact}>\r\n") }
+    if method == "REGISTER" { out.push("Expires: 300\r\n") }
+    if !auth.is_empty() { out.push("${auth}\r\n") }
+    out.push(content(body))
+    out
+}
+
+pub fn reply(m: Message, status: u64, tag: str, contact: str, body: str) -> str {
+    let reason = match status {
+        100u64 => "Trying", 180u64 => "Ringing", 200u64 => "OK", 401u64 => "Unauthorized",
+        487u64 => "Request Terminated", 486u64 => "Busy Here", _ => "Failure",
+    }
+    let target = if status == 100u64 || m.target.contains(";tag=") { m.target.clone() } else { "${m.target};tag=${tag}" }
+    let out = "SIP/2.0 ${status} ${reason}\r\nVia: ${m.via}\r\nFrom: ${m.origin}\r\nTo: ${target}\r\n"
+    out.push("Call-ID: ${m.id}\r\nCSeq: ${m.seq} ${m.method}\r\n")
+    if !contact.is_empty() { out.push("Contact: <${contact}>\r\n") }
+    out.push(content(body))
+    out
+}
+
+pub fn Dialog.matches(d: Dialog, m: Message, method: str) -> bool {
+    m.status > 0u64 && m.id == d.id && m.method == method && m.seq == d.seq && m.origin == d.origin
+        && m.via.split("branch=z9hG4bK").len() == 2u64
+        && m.via.split("branch=z9hG4bK")[1u64].split(";")[0u64] == d.branch
+}
+
+priv fn hash(s: str) -> str {
+    let bytes = std.crypto.md5(s)
+    std.enc.hex_str(bytes)
+}
+
+priv fn param(input: str, key: str) -> str {
+    let fields = input.split(",")
+    let i = 0u64
+    while i < fields.len() {
+        let item = fields[i].trim().clone()
+        let prefix = "${key}="
+        if std.text.ascii_lower_str(item).starts_with(prefix) {
+            let v = item[prefix.len()..item.len()].trim().clone()
+            if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2u64 {
+                return v[1u64..(v.len()-1u64)].clone()
+            }
+            return v
+        }
+        i = i+1u64
+    }
+    ""
+}
+
+// First use of this nonce. Reject unsupported algorithms and qop modes.
+pub fn digest(challenge: str, user: str, password: str, method: str, uri: str, cnonce: str) -> Option<str> {
+    if !std.text.ascii_lower_str(challenge).starts_with("digest ") { return .None }
+    let params = challenge[7u64..challenge.len()].clone().replace("\"auth,auth-int\"","\"auth\"")
+    let nonce = param(params,"nonce")
+    let realm = param(params,"realm")
+    let qop = param(params,"qop")
+    let algorithm = std.text.ascii_lower_str(param(params,"algorithm"))
+    let opaque = param(params,"opaque")
+    if realm.is_empty() || nonce.is_empty() || (qop != "" && qop != "auth") || (algorithm != "" && algorithm != "md5") { return .None }
+    let fields = [user.clone(),nonce.clone(),realm.clone(),cnonce.clone(),uri.clone(),opaque.clone()]
+    let i = 0u64
+    while i < fields.len() {
+        let f = fields[i]
+        if f.contains("\"") || f.contains("\\") || f.contains("\r") || f.contains("\n") { return .None }
+        i = i+1u64
+    }
+    let ha1 = hash("${user}:${realm}:${password}")
+    let ha2 = hash("${method}:${uri}")
+    let extra = if qop == "auth" { "00000001:${cnonce}:auth:" } else { "" }
+    let response = hash("${ha1}:${nonce}:${extra}${ha2}")
+    let line = "Digest username=\"${user}\", realm=\"${realm}\", nonce=\"${nonce}\", uri=\"${uri}\", response=\"${response}\", algorithm=MD5"
+    if qop == "auth" { line.push(", qop=auth, nc=00000001, cnonce=\"${cnonce}\"") }
+    if !opaque.is_empty() { line.push(", opaque=\"${opaque}\"") }
+    .Some(line)
+}
+
+pub struct Media {
+    pub addr: std.sys.SocketAddr,
+    pub alaw: bool,
+    pub events: bool,
+}
+
+pub fn sdp(ip: str, port: u16, answer: Option<Media>) -> str {
+    let out = "v=0\r\no=- 1 1 IN IP4 ${ip}\r\ns=IVR\r\nc=IN IP4 ${ip}\r\nt=0 0\r\nm=audio ${port} RTP/AVP"
+    let mu = match answer { .Some(m) => !m.alaw, .None => true }
+    let a = match answer { .Some(m) => m.alaw, .None => true }
+    let events = match answer { .Some(m) => m.events, .None => true }
+    if mu { out.push(" 0") }
+    if a { out.push(" 8") }
+    if events { out.push(" 101") }
+    out.push("\r\n")
+    if mu { out.push("a=rtpmap:0 PCMU/8000\r\n") }
+    if a { out.push("a=rtpmap:8 PCMA/8000\r\n") }
+    if events { out.push("a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\n") }
+    out.push("a=ptime:20\r\na=sendrecv\r\n")
+    out
+}
+
+pub fn media(body: str) -> Option<Media> {
+    let lines = body.split("\r\n")
+    let ip = ""
+    let port = 0u64
+    let codec = ""
+    let offered = false
+    let mapped = false
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i = i+1u64
+        if line.starts_with("c=IN IP4 ") { ip = line[9u64..line.len()].clone() }
+        if line.starts_with("m=") {
+            if !line.starts_with("m=audio ") || port != 0u64 { return .None }
+            let parts = line.split(" ")
+            if parts.len() < 4u64 || parts[2u64] != "RTP/AVP" { return .None }
+            port = decimal(parts[1u64])
+            let j = 3u64
+            while j < parts.len() {
+                let pt = parts[j]
+                if codec.is_empty() && (pt == "0" || pt == "8") { codec = pt.clone() }
+                if pt == "101" { offered = true }
+                j = j+1u64
+            }
+        }
+        if std.text.ascii_lower_str(line) == "a=rtpmap:101 telephone-event/8000" { mapped = true }
+    }
+    if port == 0u64 || port > 65535u64 || codec.is_empty() { return .None }
+    let addr = try { std.sys.SocketAddr.parse_ip(ip,port.to_u16())? } catch { _ => { return .None } }
+    .Some(Media { addr: addr, alaw: codec == "8", events: offered && mapped })
+}
+
+pub struct Stream {
+    pub ssrc: u32,
+    pub seq: u16,
+    pub timestamp: u32,
+}
+
+pub struct Packet {
+    pub stream: Stream,
+    pub pt: u8,
+    pub marker: bool,
+    pub payload: Vec<u8>,
+}
+
+priv fn Stream.header(mut tx: Stream, pt: u8, marker: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(172u64)
+    b.push_byte(128u8)
+    b.push_byte(if marker { pt+128u8 } else { pt })
+    b.push_u16_be(tx.seq)
+    b.push_u32_be(tx.timestamp)
+    b.push_u32_be(tx.ssrc)
+    tx.seq = ((tx.seq.to_u64()+1u64)%65536u64).to_u16()
+    b
+}
+
+priv fn Stream.advance(mut tx: Stream, samples: u64) {
+    tx.timestamp = ((tx.timestamp.to_u64()+samples)%4294967296u64).to_u32()
+}
+
+pub fn Stream.audio(mut tx: Stream, pcm: Vec<u8>, alaw: bool, marker: bool) -> Vec<u8> {
+    if pcm.len() != 320u64 { return [] }
+    let b = tx.header(if alaw { 8u8 } else { 0u8 },marker)
+    let i = 0u64
+    while i < 160u64 {
+        b.push_byte(t3_phone_agent.dtmf_dsp.g711_encode(t3_phone_agent.dtmf_dsp.sample(pcm,i),alaw))
+        i = i+1u64
+    }
+    tx.advance(160u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn unpack(raw: Vec<u8>) -> Option<Packet> {
+    if raw.len() < 12u64 || raw[0u64] != 128u8 { return .None }
+    let pt = raw[1u64]%128u8
+    if !((pt == 101u8 && raw.len() == 16u64) || ((pt == 0u8 || pt == 8u8) && raw.len() == 172u64)) { return .None }
+    let stream = Stream { seq: std.bytes.load_u16_be(raw.view_of(),2u64),
+        timestamp: std.bytes.load_u32_be(raw.view_of(),4u64), ssrc: std.bytes.load_u32_be(raw.view_of(),8u64) }
+    .Some(Packet { stream: stream, pt: pt, marker: raw[1u64] >= 128u8, payload: raw.slice(12u64,raw.len()) })
+}
+
+pub fn Packet.pcm(p: Packet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if p.pt == 101u8 { return out }
+    let i = 0u64
+    while i < p.payload.len() {
+        t3_phone_agent.dtmf_dsp.push_i16_le(mut out,t3_phone_agent.dtmf_dsp.g711_decode(p.payload[i],p.pt == 8u8))
+        i = i+1u64
+    }
+    out
+}
+
+pub const EVENTS: str = "0123456789*#ABCD"
+
+// 100 ms tone, three final packets with identical timestamp and duration.
+// Sequence numbers advance on every packet, including redundant endings.
+pub fn Stream.event(mut tx: Stream, key: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let code = 0u64
+    while code < EVENTS.len() && EVENTS.byte(code) != key { code = code+1u64 }
+    if code == EVENTS.len() { return out }
+    let i = 1u64
+    while i <= 7u64 {
+        let b = tx.header(101u8,i == 1u64)
+        b.push_byte(code.to_u8())
+        b.push_byte(if i >= 5u64 { 138u8 } else { 10u8 })
+        b.push_u16_be(if i >= 5u64 { 800u16 } else { (160u64*i).to_u16() })
+        out.push(std.bytes.Bytes.into_vec(move b))
+        i = i+1u64
+    }
+    tx.advance(1120u64)
+    out
+}
+
+pub struct Events {
+    pub last: Option<Stream> = .None,
+    pub duration: u16 = 0u16,
+    pub code: u8 = 0u8,
+    pub done: bool = false,
+}
+
+pub fn Events.feed(mut e: Events, p: Packet) -> Option<u8> {
+    if p.pt != 101u8 || p.payload.len() != 4u64 || p.payload[0u64] > 15u8 || p.payload[1u64]%128u8 >= 64u8 { return .None }
+    let duration = std.bytes.load_u16_be(p.payload.view_of(),2u64)
+    if duration == 0u16 { return .None }
+    if e.last is .Some(prev) && prev.ssrc == p.stream.ssrc && prev.timestamp == p.stream.timestamp {
+        if e.done || duration < e.duration || e.code != p.payload[0u64] { return .None }
+    }
+    e.last = .Some(p.stream.clone())
+    e.code = p.payload[0u64]
+    e.duration = duration
+    e.done = p.payload[1u64] >= 128u8
+    if e.done { .Some(EVENTS.byte(e.code.to_u64())) } else { .None }
+}
+
+// Bounded reorder window, driven by a 20 ms playout clock. A missing
+// sequence advances the cursor and yields one frame of silence.
+pub struct Jitter {
+    pub next: u16,
+    pub ssrc: u32,
+    pub queue: Vec<Packet> = [],
+    pub losses: u64 = 0u64,
+}
+
+pub fn Jitter.insert(mut j: Jitter, p: Packet) -> bool {
+    let distance = (65536u64+p.stream.seq.to_u64()-j.next.to_u64())%65536u64
+    if p.stream.ssrc != j.ssrc || distance >= 64u64 { return false }
+    let i = 0u64
+    while i < j.queue.len() {
+        if j.queue[i].stream.seq == p.stream.seq { return false }
+        i = i+1u64
+    }
+    j.queue.push(p.clone())
+    true
+}
+
+pub fn Jitter.pop(mut j: Jitter) -> Option<Packet> {
+    let seq = j.next.clone()
+    j.next = ((seq.to_u64()+1u64)%65536u64).to_u16()
+    let i = 0u64
+    while i < j.queue.len() {
+        if j.queue[i].stream.seq == seq {
+            return try { .Some(j.queue.swap_remove(i)?) } catch { _ => .None }
+        }
+        i = i+1u64
+    }
+    j.losses = j.losses+1u64
+    .None
+}
+
+pub fn Jitter.play(mut j: Jitter, mut events: Events) -> (Vec<u8>,Option<u8>) {
+    if j.pop() is .Some(p) {
+        if p.pt != 101u8 { return (p.pcm(),.None) }
+        return (Vec.filled(320u64,0u8),events.feed(p))
+    }
+    (Vec.filled(320u64,0u8),.None)
+}
+
+pub fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send_to(fd,peer,data)? == data.len } catch { _ => false }
+}
+
+pub fn receive(fd: std.os.Fd, peer: std.sys.SocketAddr, timeout: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if !t3_phone_agent.http.wait_readable(fd.borrow().raw_fd(),timeout) { return .None }
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    let info = try { std.sys.Net.recv_from(fd,mut b,8192u64)? } catch { _ => { return .None } }
+    if info.addr != peer || info.len >= 8192u64 { return .None }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn read_sip(fd: std.os.Fd, peer: std.sys.SocketAddr, timeout: u64) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let .Some(raw) = receive(fd,peer,timeout) else { return .None }
+    let b = std.bytes.Bytes.from_vec(move raw)
+    try { parse(b.to_str()?) } catch { _ => .None }
+}
+
+priv fn local(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+}
+
+priv fn verify_audio(tx: std.os.Fd, rx: std.os.Fd, src: Media, dst: Media, key: str, ssrc: u32) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let stream = Stream { ssrc: ssrc, seq: 65535u16, timestamp: 4294967200u32 }
+    let buf = Jitter { ssrc: ssrc, next: stream.seq }
+    let events = Events {}
+    let tone = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(key,8000u64,80u64,0u64,0.5)
+    let pcm: Vec<u8> = []
+    let i = 0u64
+    while i < 4u64 {
+        let frame = stream.audio(tone.slice(320u64*i,320u64*(i+1u64)),dst.alaw,i == 0u64)
+        if !send(tx,dst.addr,frame.view_of()) { return false }
+        let .Some(raw) = receive(rx,src.addr,500u64) else { return false }
+        let .Some(pkt) = unpack(raw) else { return false }
+        if !buf.insert(pkt) || pkt.marker != (i == 0u64) { return false }
+        let (audio,_) = buf.play(mut events)
+        let k = 0u64
+        while k < audio.len() { pcm.push(audio[k]); k = k+1u64 }
+        i = i+1u64
+    }
+    if (t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(pcm,8000u64) ?? 0u8) != key.byte(0u64) { return false }
+    let batch = stream.event(key.byte(0u64))
+    let hits = 0u64
+    i = 0u64
+    while i < batch.len() {
+        if !send(tx,dst.addr,batch[i].view_of()) { return false }
+        let .Some(raw) = receive(rx,src.addr,500u64) else { return false }
+        let .Some(pkt) = unpack(raw) else { return false }
+        if !buf.insert(pkt) { return false }
+        let (_,event) = buf.play(mut events)
+        if event is .Some(c) && c == key.byte(0u64) { hits = hits+1u64 }
+        i = i+1u64
+    }
+    hits == 1u64 && events.duration == 800u16 && buf.losses == 0u64
+}
+
+// Both endpoints use independent kernel UDP sockets. Interleave their
+// transactions without sleeps to measure processing and local transport.
+pub fn loopback() -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let caller = std.sys.bind_udp(local(0u16))?
+    defer std.sys.Net.close_quiet(move caller)
+    let server = std.sys.bind_udp(local(0u16))?
+    defer std.sys.Net.close_quiet(move server)
+    let a = std.sys.bind_udp(local(0u16))?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.bind_udp(local(0u16))?
+    defer std.sys.Net.close_quiet(move b)
+    let client = local(std.sys.Net.local_port(caller)?)
+    let peer = local(std.sys.Net.local_port(server)?)
+    let local_uri = "127.0.0.1:${client.port()}"
+    let dest = "sip:ivr@127.0.0.1:${peer.port()}"
+    let d = Dialog { local: local_uri.clone(), origin: "<sip:caller@127.0.0.1>;tag=local",
+        target: "<${dest}>", uri: dest.clone(), contact: "sip:caller@${local_uri}", id: "local-dialog", seq: 1u64, branch: "first" }
+    let offer = sdp("127.0.0.1",std.sys.Net.local_port(a)?,.None)
+    if !send(caller,peer,d.request("INVITE",offer,"")) { return false }
+    let .Some(inv) = read_sip(server,client,500u64) else { return false }
+    if inv.method != "INVITE" || inv.uri != dest || !inv.origin.contains(";tag=") { return false }
+    let .Some(src) = media(inv.body) else { return false }
+    let answer = sdp("127.0.0.1",std.sys.Net.local_port(b)?,.Some(src.clone()))
+    let codes = [100u64,180u64,200u64]
+    let i = 0u64
+    let negotiated: Option<Media> = .None
+    while i < codes.len() {
+        let code = codes[i]
+        let body = if code == 200u64 { answer.clone() } else { "" }
+        if !send(server,client,reply(inv,code,"ivr",dest,body)) { return false }
+        let .Some(r) = read_sip(caller,peer,500u64) else { return false }
+        if !d.matches(r,"INVITE") || r.status != code { return false }
+        if code == 200u64 {
+            if !r.target.ends_with(";tag=ivr") { return false }
+            d.target = r.target.clone()
+            negotiated = media(r.body)
+        }
+        i = i+1u64
+    }
+    let .Some(dst) = negotiated else { return false }
+    if !src.events || !dst.events || dst.alaw { return false }
+    d.branch = "ack"
+    if !send(caller,peer,d.request("ACK","","")) { return false }
+    let .Some(ack) = read_sip(server,client,500u64) else { return false }
+    if ack.method != "ACK" || ack.seq != inv.seq || ack.id != inv.id || ack.target != d.target { return false }
+    if !verify_audio(a,b,src,dst,"5",7u32) || !verify_audio(b,a,dst,src,"#",8u32) { return false }
+    d.branch = "bye"
+    d.seq = d.seq+1u64
+    if !send(caller,peer,d.request("BYE","","")) { return false }
+    let .Some(bye) = read_sip(server,client,500u64) else { return false }
+    if bye.method != "BYE" || bye.seq <= inv.seq || bye.id != inv.id || bye.target != ack.target { return false }
+    if !send(server,client,reply(bye,200u64,"ivr","","")) { return false }
+    let .Some(ok) = read_sip(caller,peer,500u64) else { return false }
+    ok.status == 200u64 && d.matches(ok,"BYE")
+}
+
+pub fn bench() -> (bool,f64,f64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stream = Stream { ssrc: 123u32, seq: 0u16, timestamp: 0u32 }
+    let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16("7",8000u64,20u64,0u64,0.5)
+    let start = std.sys.Clock.now()
+    let i = 0u64
+    while i < 1000u64 {
+        let wire = stream.audio(pcm,i%2u64 == 0u64,false)
+        if wire.len() != 172u64 { return (false,0.0,0.0) }
+        i = i+1u64
+    }
+    let mid = std.sys.Clock.now()
+    let ok = try { loopback()? } catch { _ => false }
+    (ok,(mid-start).to_f64()/1000000.0,(std.sys.Clock.now()-mid).to_f64()/1000.0)
+}
+
+pub struct Route {
+    pub local_ip: str,
+    pub peer: std.sys.SocketAddr,
+    pub domain: str,
+    pub user: str,
+}
+
+pub fn route() -> Option<Route> needs { std.sys.Env } {
+    let address = std.sys.Env.var("T3_PHONE_SIP_PEER") ?? ""
+    let ip = std.sys.Env.var("T3_PHONE_SIP_LOCAL") ?? ""
+    let user = std.sys.Env.var("T3_PHONE_SIP_USER") ?? ""
+    let pair = address.split(":")
+    if pair.len() != 2u64 || user.is_empty() || user.len() > 64u64 { return .None }
+    let i = 0u64
+    while i < user.len() {
+        let ch = user.byte(i)
+        if !std.text.is_ascii_lower(std.text.ascii_lower(ch)) && !(ch >= 48u8 && ch <= 57u8)
+            && ch != 45u8 && ch != 95u8 { return .None }
+        i = i+1u64
+    }
+    let port = decimal(pair[1u64])
+    if port == 0u64 || port > 65535u64 { return .None }
+    let _ = try { std.sys.Ipv4Addr.parse(ip)? } catch { _ => { return .None } }
+    let host = try { std.sys.Ipv4Addr.parse(pair[0u64])? } catch { _ => { return .None } }
+    .Some(Route { peer: .V4 { ip: host, port: port.to_u16() }, domain: address, local_ip: ip, user: user })
+}
+
+// One outstanding client transaction. Retransmit UDP requests until a
+// provisional INVITE response, then wait for the final response.
+pub fn transact(fd: std.os.Fd, peer: std.sys.SocketAddr, d: Dialog, method: str, body: str, auth: str,
+    lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let wire = d.request(method,body,auth)
+    let clock = std.time.Timer.start()
+    let next = 0u64
+    let delay = 500u64
+    let provisional = false
+    let cancelled = false
+    let budget = if method == "INVITE" { 30000u64 } else { 5000u64 }
+    while clock.elapsed_ms() < budget {
+        let now = clock.elapsed_ms()
+        if method == "INVITE" && (lock.with { mut s => s.hangup }) && !cancelled {
+            if provisional { let _ = send(fd,peer,d.request("CANCEL","","")); cancelled = true }
+            else if next == 0u64 { return .None }
+        }
+        if now >= next && !provisional {
+            if !send(fd,peer,wire) { return .None }
+            next = now+delay
+            if delay < 4000u64 { delay = delay*2u64 }
+        }
+        let .Some(m) = read_sip(fd,peer,100u64) else { continue }
+        if !d.matches(m,method) { continue }
+        if m.status >= 200u64 { return .Some(m) }
+        if method == "INVITE" { provisional = true }
+    }
+    if provisional && !cancelled { let _ = send(fd,peer,d.request("CANCEL","","")) }
+    .None
+}
+
+pub fn establish(fd: std.os.Fd, cfg: Route, mut d: Dialog, method: str, offer: str, password: str,
+    lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let auth = ""
+    let attempts = 0u64
+    while attempts < 2u64 {
+        let .Some(r) = transact(fd,cfg.peer,d,method,offer,auth,lock) else { return .None }
+        if method == "INVITE" {
+            let ack = d.clone()
+            ack.target = r.target.clone()
+            if r.status < 300u64 {
+                ack.branch.push("-ack")
+                let contact = r.contact.split(">")
+                if r.contact.starts_with("<sip:") && contact.len() >= 2u64 {
+                    ack.uri = contact[0u64][1u64..contact[0u64].len()].clone()
+                }
+                d = ack.clone()
+            }
+            if !send(fd,cfg.peer,ack.request("ACK","","")) { return .None }
+        }
+        if r.status == 200u64 { return .Some(r) }
+        if (r.status != 401u64 && r.status != 407u64) || password.is_empty() || attempts != 0u64 { return .None }
+        let .Some(value) = digest(r.challenge,cfg.user,password,method,d.uri,"${d.branch}-nonce") else { return .None }
+        auth = if r.status == 407u64 { "Proxy-Authorization: ${value}" } else { "Authorization: ${value}" }
+        d.branch.push("-auth")
+        d.seq = d.seq+1u64
+        attempts = attempts+1u64
+    }
+    .None
+}
+
+priv fn outbound(action: t3_phone_agent.ivr.IvrAction, vault: t3_phone_agent.vault.SecretVault,
+    mut tx: Stream, remote: Media, inband: bool) -> Vec<Vec<u8>> needs { t3_phone_agent.macos.AudioSys }
+{
+    let packets: Vec<Vec<u8>> = []
+    let keys = ""
+    let phrase = ""
+    match action {
+        .Dtmf { digits } => { keys = digits.clone() }
+        .DtmfSecret { slot, suffix } => {
+            let .Some(value) = vault.get(slot) else { return [] }
+            keys = "${t3_phone_agent.vault.digits_only(value)}${suffix}"
+        }
+        .Speak { text } => { phrase = text.clone() }
+        .SpeakSecret { slot, as_digits } => {
+            let .Some(value) = vault.get(slot) else { return [] }
+            phrase = if as_digits { t3_phone_agent.vault.spoken_digits(value) } else { value }
+        }
+        _ => { return [] }
+    }
+    let i = 0u64
+    if !keys.is_empty() && remote.events && !inband {
+        while i < keys.len() {
+            let batch = tx.event(keys.byte(i))
+            let j = 0u64
+            while j < batch.len() { packets.push(batch[j].clone()); j = j+1u64 }
+            i = i+1u64
+        }
+        return packets
+    }
+    let pcm = if !keys.is_empty() { t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(keys,8000u64,120u64,100u64,0.5) }
+        else { t3_phone_agent.macos.render(phrase) }
+    while i+320u64 <= pcm.len() {
+        packets.push(tx.audio(pcm.slice(i,i+320u64),remote.alaw,i == 0u64))
+        i = i+320u64
+    }
+    packets
+}
+
+priv fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: Media,
+    mut tx: Stream, pb: t3_phone_agent.ivr.IvrPlaybook, vault: t3_phone_agent.vault.SecretVault,
+    mut m: t3_phone_agent.ivr.Machine, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>,
+    seconds: i64, hook: str, inband: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let clock = std.time.Timer.start()
+    let next = 0u64
+    let play_at = 0u64
+    let queue = Jitter { ssrc: 0u32, next: 0u16 }
+    let events = Events {}
+    let vad = t3_phone_agent.vad.Detector.new()
+    let waiting: Vec<Vec<u8>> = []
+    let cursor = 0u64
+    let silence = Vec.filled(320u64,0u8)
+    let previous: Vec<u8> = []
+    let beeps = 0u64
+    while m.status.is_empty() {
+        let now = clock.elapsed_ms()
+        if now.to_i64() >= seconds*1000i64 { m.status = "timeout"; break }
+        if (lock.with { mut s => s.hangup }) { m.status = "hung_up"; break }
+        if t3_phone_agent.http.wait_readable(sig.borrow().raw_fd(),0u64) {
+            if read_sip(sig,cfg.peer,1u64) is .Some(req) && req.id == d.id {
+                if req.method == "BYE" && req.status == 0u64 && req.origin == d.target && req.target == d.origin {
+                    let _ = send(sig,cfg.peer,reply(req,200u64,"","",""))
+                    m.status = "remote_hangup"
+                    return true
+                }
+                if req.method == "INVITE" && req.status == 200u64 && req.seq == d.seq {
+                    let _ = send(sig,cfg.peer,d.request("ACK","",""))
+                }
+            }
+        }
+        if now < next {
+            if receive(rtp,remote.addr,next-now) is .Some(raw) && unpack(raw) is .Some(pkt) {
+                if pkt.pt != (if remote.alaw { 8u8 } else { 0u8 }) && !(remote.events && pkt.pt == 101u8) { continue }
+                if play_at == 0u64 {
+                    queue = Jitter { ssrc: pkt.stream.ssrc, next: pkt.stream.seq }
+                    play_at = now+40u64
+                }
+                let _ = queue.insert(pkt)
+            }
+            continue
+        }
+        next = if now > next+20u64 { now+20u64 } else { next+20u64 }
+        let playing = cursor < waiting.len()
+        let datagram = if playing { waiting[cursor].clone() } else { tx.audio(silence,remote.alaw,now == 0u64) }
+        if !send(rtp,remote.addr,datagram.view_of()) { m.status = "rtp_failed"; break }
+        if playing { cursor = cursor+1u64 }
+        if play_at == 0u64 || now < play_at { continue }
+        let (pcm,_) = queue.play(mut events)
+        if playing { continue }
+        if t3_phone_agent.macos.AudioSys.rtp_input(pcm.view_of()) == 0i32 { m.status = "stt_failed"; break }
+        let _ = vad.feed(pcm,8000u64)
+        if previous.is_empty() { previous = pcm.clone(); continue }
+        let i = 0u64
+        while i < pcm.len() { previous.push(pcm[i]); i = i+1u64 }
+        let tone = t3_phone_agent.dtmf_dsp.progress(previous,8000u64)
+        previous = []
+        beeps = if tone == "voicemail_beep" { beeps+1u64 } else { 0u64 }
+        let text = t3_phone_agent.macos.transcript()
+        let quiet = if vad.active { -1i64 } else { vad.silence_ms }
+        let idx = m.decide(pb,vault,text,now.to_i64(),quiet,beeps >= 3u64)
+        t3_phone_agent.status.update(lock,m,"rtp",0u64,false)
+        if t3_phone_agent.hook.choose(mut m,pb,vault,idx,text,hook) is .Some(action) {
+            if action is .Hangup || action is .Handoff { break }
+            waiting = outbound(action,vault,mut tx,remote,inband)
+            if waiting.is_empty() && !(action is .Wait) { m.status = "media_failed"; break }
+            cursor = 0u64
+            t3_phone_agent.macos.stt_reset()
+            vad = t3_phone_agent.vad.Detector.new()
+        }
+    }
+    false
+}
+
+pub fn run(cfg: Route, pb: t3_phone_agent.ivr.IvrPlaybook, vault: t3_phone_agent.vault.SecretVault,
+    mut m: t3_phone_agent.ivr.Machine, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>,
+    seconds: i64, hook: str, inband: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, t3_phone_agent.macos.AudioSys }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed }
+{
+    let local_addr = std.sys.SocketAddr.parse_ip(cfg.local_ip,0u16)?
+    let sig = std.sys.bind_udp(local_addr)?
+    defer std.sys.Net.close_quiet(move sig)
+    let rtp = std.sys.bind_udp(local_addr)?
+    defer std.sys.Net.close_quiet(move rtp)
+    let random = std.sys.Random.bytes(32u64)?
+    let token = std.enc.hex_str(random.view_of())
+    let endpoint = "${cfg.local_ip}:${std.sys.Net.local_port(sig)?}"
+    let aor = "<sip:${cfg.user}@${cfg.domain}>"
+    let d = Dialog { local: endpoint.clone(), origin: "${aor};tag=${token[0u64..16u64]}", target: aor.clone(),
+        uri: "sip:${cfg.domain}", contact: "sip:${cfg.user}@${endpoint}", id: "${token}-reg", seq: 1u64, branch: "${token}-reg" }
+    let password = vault.get("sip_password") ?? ""
+    if t3_phone_agent.macos.AudioSys.stt_start(2i32) == 0i32 { m.status = "stt_unavailable"; return }
+    defer t3_phone_agent.macos.stt_stop()
+    t3_phone_agent.status.update(lock,m,"rtp",0u64,false)
+    if !password.is_empty() && establish(sig,cfg,mut d,"REGISTER","",password,lock).is_none() {
+        m.status = "registration_failed"
+        return
+    }
+    d.id = "${token}-call"
+    d.branch = "${token}-invite"
+    d.uri = "sip:${pb.dial_number}@${cfg.domain}"
+    d.target = "<${d.uri}>"
+    let offer = sdp(cfg.local_ip,std.sys.Net.local_port(rtp)?,.None)
+    let .Some(ok) = establish(sig,cfg,mut d,"INVITE",offer,password,lock) else { m.status = "invite_failed"; return }
+    if media(ok.body) is .Some(remote) && remote.addr.ip() == cfg.peer.ip() && ok.target.contains(";tag=") {
+        t3_phone_agent.macos.stt_reset()
+        let tx = Stream { ssrc: std.bytes.load_u32_be(random.view_of(),0u64), seq: std.bytes.load_u16_be(random.view_of(),4u64),
+            timestamp: std.bytes.load_u32_be(random.view_of(),6u64) }
+        if converse(sig,rtp,cfg,d,remote,mut tx,pb,vault,mut m,lock,seconds,hook,inband) { return }
+    } else { m.status = "invalid_sdp" }
+    d.seq = d.seq+1u64
+    d.branch.push("-bye")
+    let result = transact(sig,cfg.peer,d,"BYE","","",lock)
+    if !(result is .Some(r) && r.status == 200u64) { m.status = "bye_failed" }
+}

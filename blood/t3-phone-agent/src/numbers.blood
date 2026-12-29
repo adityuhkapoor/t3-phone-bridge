@@ -49,6 +49,22 @@ priv fn group(tokens: Vec<str>, mut pos: u64) -> str {
     d
 }
 
+pub fn read_group(tokens: Vec<str>, mut i: u64) -> str {
+    let part = group(tokens,mut i)
+    if part.len() == 1u64 && i < tokens.len() && tokens[i] == "hundred" {
+        i = i + 1u64
+        if i < tokens.len() && tokens[i] == "and" { i = i + 1u64 }
+        let tail = ""
+        if i < tokens.len() && !number(tokens[i]).is_empty() && number(tokens[i]).len() <= 2u64 {
+            tail = group(tokens, mut i)
+        }
+        if tail.is_empty() { tail = "00" }
+        if tail.len() == 1u64 { tail = "0${tail}" }
+        part = "${part}${tail}"
+    }
+    part
+}
+
 pub fn parse(input: str, require_cue: bool) -> Option<str> {
     let tokens = words(input)
     let ready = !require_cue
@@ -63,7 +79,7 @@ pub fn parse(input: str, require_cue: bool) -> Option<str> {
             continue
         }
         if !ready { i = i + 1u64; continue }
-        let part = group(tokens, mut i)
+        let part = read_group(tokens, mut i)
         if part.is_empty() {
             if w == "dash" || w == "space" || w == "hyphen" { continue }
             if !out.is_empty() {
@@ -71,17 +87,6 @@ pub fn parse(input: str, require_cue: bool) -> Option<str> {
                 out = ""
             }
             continue
-        }
-        if part.len() == 1u64 && i < tokens.len() && tokens[i] == "hundred" {
-            i = i + 1u64
-            if i < tokens.len() && tokens[i] == "and" { i = i + 1u64 }
-            let tail = ""
-            if i < tokens.len() && !number(tokens[i]).is_empty() && number(tokens[i]).len() <= 2u64 {
-                tail = group(tokens, mut i)
-            }
-            if tail.is_empty() { tail = "00" }
-            if tail.len() == 1u64 { tail = "0${tail}" }
-            part = "${part}${tail}"
         }
         out.push(part)
     }

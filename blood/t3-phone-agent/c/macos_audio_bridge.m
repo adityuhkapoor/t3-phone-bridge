@@ -12,7 +12,11 @@
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #include <fcntl.h>
-#include <stdatomic.h>
+#include <os/lock.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -143,13 +147,16 @@ uint64_t t3pa_sys_doctor(void) {
 // Streaming On-Device Speech Recognition (SFSpeechRecognizer + AVAudioEngine)
 // ============================================================================
 
-// One audio producer, one polling consumer. No allocation, lock or Speech
-// calls on the HAL IO thread. The consumer gates recognition during mic
-// playback while retaining frame energy for barge-in.
+// Only sample copies and cursor updates hold the lock. Neither allocation
+// nor Speech runs under the lock, and the consumer never sees a torn frame.
 #define RING_SIZE (1u << 18)
-static float ring[RING_SIZE];
-static atomic_uint head, tail;
-static atomic_bool overflow;
+typedef struct {
+    os_unfair_lock lock;
+    uint64_t head, tail, overflow_drops;
+    float data[RING_SIZE];
+} AudioRing;
+static AudioRing ring;
+static unsigned analysisFrames;
 static AVAudioEngine *engine;
 static AVAudioFormat *format;
 static SFSpeechRecognizer *recognizer;
@@ -160,23 +167,66 @@ static uint64_t generation;
 static BOOL failed, rollover;
 static AudioObjectID tap, aggregate;
 static AudioDeviceIOProcID proc;
-static int64_t started, suppressUntil;
-static BOOL gotAudio;
+static int64_t suppressUntil, nextTapCheck;
 static AVSpeechSynthesizer *synth;
 
 static int64_t nowMs(void) {
     return (int64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
 }
 
-static void capture(const float *p, unsigned n, unsigned stride) {
+static void capture(AudioRing *r, const float *p, unsigned n, unsigned stride) {
     if (!p || !stride) return;
-    unsigned h = atomic_load(&head);
-    if (n > RING_SIZE - (h - atomic_load(&tail))) {
-        atomic_store(&overflow, true);
-        return;
+    os_unfair_lock_lock(&r->lock);
+    uint64_t end = r->head + n;
+    if (end - r->tail > RING_SIZE) {
+        r->overflow_drops += end - r->tail - RING_SIZE;
+        r->tail = end - RING_SIZE;
     }
-    for (unsigned i = 0; i < n; ++i) ring[(h + i) % RING_SIZE] = p[i * stride];
-    atomic_store(&head, h + n);
+    for (unsigned i = n > RING_SIZE ? n - RING_SIZE : 0; i < n; ++i)
+        r->data[(r->head + i) % RING_SIZE] = p[i * stride];
+    r->head = end;
+    os_unfair_lock_unlock(&r->lock);
+}
+
+static BOOL drain(AudioRing *r, float *p, unsigned n) {
+    os_unfair_lock_lock(&r->lock);
+    BOOL ready = r->head - r->tail >= n;
+    if (ready) {
+        for (unsigned i = 0; i < n; ++i) p[i] = r->data[(r->tail + i) % RING_SIZE];
+        r->tail += n;
+    }
+    os_unfair_lock_unlock(&r->lock);
+    return ready;
+}
+
+static void discardAudio(void) {
+    os_unfair_lock_lock(&ring.lock);
+    ring.tail = ring.head;
+    os_unfair_lock_unlock(&ring.lock);
+    analysisFrames = 0;
+}
+
+uint64_t t3pa_sys_overflow_drops(void) {
+    os_unfair_lock_lock(&ring.lock);
+    uint64_t n = ring.overflow_drops;
+    os_unfair_lock_unlock(&ring.lock);
+    return n;
+}
+
+int32_t t3pa_sys_ring_test(void) {
+    AudioRing *r = calloc(1, sizeof(*r));
+    if (!r) return 0;
+    float input[512], output[512];
+    for (unsigned i = 0; i < 512; ++i) input[i] = i;
+    for (unsigned i = 0; i < RING_SIZE / 512; ++i) capture(r, input, 512, 1);
+    capture(r, input, 123, 1);
+    BOOL ok = r->overflow_drops == 123 && drain(r, output, 512)
+        && output[0] == 123 && output[511] == 122;
+    while (drain(r, output, 512)) {}
+    capture(r, input, 512, 1);
+    ok &= drain(r, output, 512) && !memcmp(input, output, sizeof(input));
+    free(r);
+    return ok;
 }
 
 static void endTap(void) {
@@ -236,7 +286,7 @@ static BOOL startTap(void) {
         ^(const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *inputTime,
           AudioBufferList *out, const AudioTimeStamp *outputTime) {
             if (in && in->mNumberBuffers == 1 && in->mBuffers[0].mNumberChannels == 1)
-                capture(in->mBuffers[0].mData, in->mBuffers[0].mDataByteSize / sizeof(float), 1);
+                capture(&ring, in->mBuffers[0].mData, in->mBuffers[0].mDataByteSize / sizeof(float), 1);
         });
     return !status && AudioDeviceStart(aggregate, proc) == noErr;
 }
@@ -254,20 +304,31 @@ static BOOL startMic(void) {
     format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:fmt.sampleRate channels:1];
     [input installTapOnBus:0 bufferSize:512 format:fmt block:^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
         if (buf.floatChannelData)
-            capture(buf.floatChannelData[0], buf.frameLength, buf.format.interleaved ? buf.format.channelCount : 1);
+            capture(&ring, buf.floatChannelData[0], buf.frameLength, buf.format.interleaved ? buf.format.channelCount : 1);
     }];
     return [engine startAndReturnError:NULL];
 }
+
+static SFSpeechAudioBufferRecognitionRequest *newRequest(void) {
+    SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
+    req.requiresOnDeviceRecognition = YES;
+    req.taskHint = SFSpeechRecognitionTaskHintSearch;
+    req.addsPunctuation = NO;
+    req.shouldReportPartialResults = YES;
+    req.contextualStrings = @[@"English", @"press", @"security freeze", @"confirmation", @"reference",
+        @"zip code", @"social security number", @"date of birth", @"PIN", @"confirm", @"zero", @"one",
+        @"two", @"three", @"four", @"five", @"six", @"seven", @"eight", @"nine", @"double", @"triple"];
+    return req;
+}
+
+static int64_t probe(SFSpeechRecognizer *rec, int mode);
 
 static void recognize(void) {
     uint64_t epoch = ++generation;
     [task cancel];
     [request endAudio];
     rollover = NO;
-    request = [SFSpeechAudioBufferRecognitionRequest new];
-    request.requiresOnDeviceRecognition = YES;
-    request.shouldReportPartialResults = YES;
-    request.contextualStrings = @[@"English", @"press", @"security freeze", @"confirmation", @"reference", @"zip code"];
+    request = newRequest();
     task = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
         // Speech is delivered on the main operation queue. Ignore canceled generations.
         if (epoch != generation) return;
@@ -286,7 +347,7 @@ void t3pa_sys_tts_stop(void) {
     [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     synth = nil;
     suppressUntil = nowMs() + 180;
-    if (!tap) atomic_store(&tail, atomic_load(&head));
+    if (!tap) discardAudio();
 }
 
 void t3pa_sys_stt_stop(void) {
@@ -306,7 +367,7 @@ void t3pa_sys_stt_stop(void) {
         recognizer = nil;
         transcript = nil;
         format = nil;
-        memset_s(ring, sizeof(ring), 0, sizeof(ring));
+        memset_s(ring.data, sizeof(ring.data), 0, sizeof(ring.data));
     }
 }
 
@@ -319,13 +380,23 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
             recognizer = nil;
             return 0;
         }
-        atomic_store(&head, 0);
-        atomic_store(&tail, 0);
-        atomic_store(&overflow, false);
-        failed = gotAudio = NO;
+        // Warm the actual recognizer with public, non-played speech before
+        // opening the audio device or initiating an outbound call.
+        if (probe(recognizer, 0) < 0) { recognizer = nil; return 0; }
+        discardAudio();
+        ring.overflow_drops = 0;
+        failed = NO;
         transcript = @"";
+        if (onDevice == 2) {
+            format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000 channels:1];
+            recognize();
+            if (!format || failed) { t3pa_sys_stt_stop(); return 0; }
+            return 1;
+        }
         BOOL ok = NO;
-        if (@available(macOS 14.2, *)) ok = startTap();
+        if (![[NSProcessInfo.processInfo.environment objectForKey:@"T3_PHONE_AUDIO_MODE"] isEqual:@"mic"]) {
+            if (@available(macOS 14.2, *)) ok = startTap();
+        }
         if (!ok) {
             endTap();
             if (!startMic()) {
@@ -333,7 +404,6 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
                 return 0;
             }
         }
-        started = nowMs();
         recognize();
         if (failed) { t3pa_sys_stt_stop(); return 0; }
         return 1;
@@ -343,45 +413,51 @@ int32_t t3pa_sys_stt_start(int32_t onDevice) {
 void t3pa_sys_stt_reset_text(void) {
     @autoreleasepool {
         transcript = @"";
-        atomic_store(&tail, atomic_load(&head));
-        atomic_store(&overflow, false);
-        if (!gotAudio) started = nowMs();
+        discardAudio();
         if (recognizer) recognize();
     }
 }
 
-// Drain 40 ms at native rate into Speech; return an 8 kHz PCM16 analysis frame.
+int32_t t3pa_sys_audio_source(void) { return tap ? 1 : engine ? 2 : 0; }
+
+// Deliver 10 ms to Speech as soon as available. Keep four blocks for DSP.
 int32_t t3pa_sys_frame(uint8_t *dst, uint64_t len) {
+    static int16_t analysis[320];
     @autoreleasepool {
         pump();
-        if (!format || len < 640 || failed || atomic_load(&overflow)) return -1;
-        if (tap && !gotAudio && nowMs() - started > 4000) {
-            endTap();
-            atomic_store(&tail, atomic_load(&head));
-            if (!startMic()) return -1;
-            recognize();
+        if (!format || len < sizeof(analysis) || failed) return -1;
+        // A silent stream is healthy. Change routes only on an explicit
+        // HAL device-liveness error, never on an energy or elapsed threshold.
+        if (tap && nowMs() >= nextTapCheck) {
+            nextTapCheck = nowMs() + 1000;
+            UInt32 alive = 0;
+            if (property(aggregate, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof(alive)) && !alive) {
+                endTap();
+                discardAudio();
+                if (!startMic()) return -1;
+                recognize();
+                return 0;
+            }
         }
         if (rollover) recognize();
-        unsigned n = (unsigned)llround(format.sampleRate / 25);
-        unsigned t = atomic_load(&tail);
-        if (atomic_load(&head) - t < n) return 0;
-        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:n];
-        if (!buf) return -1;
-        buf.frameLength = n;
-        float *p = buf.floatChannelData[0];
-        for (unsigned i = 0; i < n; ++i) {
-            p[i] = ring[(t + i) % RING_SIZE];
-            if (fabsf(p[i]) > 0.0005f) gotAudio = YES;
+        while (analysisFrames < 4) {
+            unsigned n = (unsigned)llround(format.sampleRate / 100);
+            AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:n];
+            if (!buf) return -1;
+            buf.frameLength = n;
+            float *p = buf.floatChannelData[0];
+            if (!drain(&ring, p, n)) return 0;
+            if (tap || (!synth && nowMs() >= suppressUntil)) [request appendAudioPCMBuffer:buf];
+            for (unsigned i = 0; i < 80; ++i) {
+                unsigned a = i*n/80, b = (i+1)*n/80;
+                float sum = 0;
+                for (unsigned j = a; j < b; ++j) sum += p[j];
+                analysis[analysisFrames*80+i] = (int16_t)(fminf(1, fmaxf(-1, sum/(b-a))) * 32767);
+            }
+            ++analysisFrames;
         }
-        atomic_store(&tail, t + n);
-        if (tap || (!synth && nowMs() >= suppressUntil)) [request appendAudioPCMBuffer:buf];
-        for (unsigned i = 0; i < 320; ++i) {
-            unsigned a = i*n/320, b = (i+1)*n/320;
-            float sum = 0;
-            for (unsigned j = a; j < b; ++j) sum += p[j];
-            int16_t s = (int16_t)(fminf(1, fmaxf(-1, sum/(b-a))) * 32767);
-            memcpy(dst + i*2, &s, 2);
-        }
+        memcpy(dst, analysis, sizeof(analysis));
+        analysisFrames = 0;
         return 1;
     }
 }
@@ -455,7 +531,7 @@ int32_t t3pa_sys_play_pcm_i16(const uint8_t *pcm_bytes, uint64_t byte_len, int32
         long timedOut = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, durMs * NSEC_PER_MSEC));
         [player stop];
         [engine stop];
-        atomic_store(&tail, atomic_load(&head));
+        discardAudio();
         suppressUntil = nowMs() + 180;
         return !timedOut;
     }
@@ -465,6 +541,77 @@ int32_t t3pa_sys_play_pcm_i16(const uint8_t *pcm_bytes, uint64_t byte_len, int32
 // Zero-Leak Secret Vault (macOS Keychain + 0600 File, memset_s wipe)
 // ============================================================================
 
+// No shell, inherited environment, temporary files or diagnostic output.
+// Keep the input below pipe capacity and bound both output and child lifetime.
+static uint64_t runPrivate(char *argv[], const uint8_t *input, size_t len, BOOL keychain) {
+    if (len > 4096) return 0;
+    int in[2], out[2];
+    if (pipe(in)) return 0;
+    if (pipe(out)) { close(in[0]); close(in[1]); return 0; }
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    pid_t pid = -1;
+    char *env[] = {"PATH=/usr/bin:/bin", NULL};
+    int64_t deadline = nowMs() + 2500;
+    if (!posix_spawn_file_actions_init(&actions)) {
+        if (!posix_spawnattr_init(&attr)) {
+            if (!posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP) &&
+                !posix_spawnattr_setpgroup(&attr, 0) &&
+                !posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO) &&
+                !posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO) &&
+                !posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) &&
+                posix_spawn(&pid, argv[0], &actions, &attr, argv, env)) pid = -1;
+            posix_spawnattr_destroy(&attr);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(in[0]);
+    close(out[1]);
+    BOOL valid = pid > 0 && (!len || write(in[1], input, len) == (ssize_t)len);
+    close(in[1]);
+    uint8_t buf[65538];
+    size_t used = 0, limit = keychain ? sizeof(buf) : 4097;
+    BOOL eof = NO;
+    while (valid && used < limit) {
+        int64_t remaining = deadline - nowMs();
+        struct pollfd fd = {out[0], POLLIN, 0};
+        if (remaining <= 0 || poll(&fd, 1, (int)remaining) <= 0) break;
+        ssize_t n = read(out[0], buf+used, limit-used);
+        if (!n) { eof = YES; break; }
+        if (n < 0) break;
+        used += n;
+    }
+    close(out[0]);
+    int status = 0;
+    BOOL done = NO;
+    if (pid > 0) {
+        while (eof && nowMs() < deadline) {
+            pid_t rc = waitpid(pid, &status, WNOHANG);
+            if (rc == pid) { done = YES; break; }
+            if (rc < 0 && errno != EINTR) break;
+            usleep(1000);
+        }
+        if (!done) {
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    if (used && buf[used-1] == '\n') --used;
+    uint64_t result = done && WIFEXITED(status) && !WEXITSTATUS(status) && used && used <= 65536
+        ? t3pa_buf_alloc_bytes(buf, used, 1) : 0;
+    memset_s(buf, sizeof(buf), 0, sizeof(buf));
+    return result;
+}
+
+uint64_t t3pa_sys_hook(const uint8_t *path, uint64_t n, const uint8_t *input, uint64_t len) {
+    @autoreleasepool {
+        if (!n || path[0] != '/' || memchr(path, 0, n)) return 0;
+        NSString *cmd = t3pa_nsstring(path, n);
+        char *argv[] = {(char *)cmd.fileSystemRepresentation, NULL};
+        return runPrivate(argv, input, len, NO);
+    }
+}
+
 uint64_t t3pa_sys_secret_read_keychain(
     const uint8_t *svc_ptr, uint64_t svc_len,
     const uint8_t *acct_ptr, uint64_t acct_len
@@ -472,7 +619,7 @@ uint64_t t3pa_sys_secret_read_keychain(
     @autoreleasepool {
         NSString *svc = t3pa_nsstring(svc_ptr, svc_len);
         NSString *acct = t3pa_nsstring(acct_ptr, acct_len);
-        if (svc.length == 0 || acct.length == 0) return 0;
+        if (!svc.length || !acct.length || memchr(svc_ptr, 0, svc_len) || memchr(acct_ptr, 0, acct_len)) return 0;
 
         LAContext *la = [[LAContext alloc] init];
         la.interactionNotAllowed = YES;
@@ -492,6 +639,11 @@ uint64_t t3pa_sys_secret_read_keychain(
             return t3pa_buf_alloc_bytes(d.bytes, d.length, 1);
         }
         if (result) CFRelease(result);
+        if (st == errSecAuthFailed || st == errSecInteractionNotAllowed || st == errSecItemNotFound) {
+            char *argv[] = {"/usr/bin/security", "find-generic-password", "-s", (char *)svc.UTF8String,
+                "-a", (char *)acct.UTF8String, "-w", NULL};
+            return runPrivate(argv, NULL, 0, YES);
+        }
         return 0;
     }
 }
@@ -519,42 +671,86 @@ uint64_t t3pa_sys_secret_read_file(const uint8_t *ptr, uint64_t len) {
     }
 }
 
-// Optional offline probe. Render a public fixture into memory (no player,
-// microphone or phone), then pace the samples into an on-device request.
-// Measure first partial from first non-silent input, including speech time.
-int64_t t3pa_sys_speech_probe(void) {
-    @autoreleasepool {
-        if ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return -1;
-        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
-        if (!rec.isAvailable || !rec.supportsOnDeviceRecognition) return -1;
-        rec.queue = NSOperationQueue.mainQueue;
-        AVSpeechSynthesizer *renderer = [AVSpeechSynthesizer new];
-        AVSpeechUtterance *line = [AVSpeechUtterance speechUtteranceWithString:@"Please press one for English."];
-        line.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
-        NSMutableData *samples = [NSMutableData data];
-        __block double rate = 0;
-        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-        [renderer writeUtterance:line toBufferCallback:^(AVAudioBuffer *audio) {
-            AVAudioPCMBuffer *b = (AVAudioPCMBuffer *)audio;
-            if (!b.frameLength) { dispatch_semaphore_signal(ready); return; }
-            if (b.floatChannelData && b.format.channelCount == 1) {
-                rate = b.format.sampleRate;
-                [samples appendBytes:b.floatChannelData[0] length:b.frameLength*sizeof(float)];
-            }
-        }];
-        int64_t deadline = nowMs() + 6000;
-        while (dispatch_semaphore_wait(ready, DISPATCH_TIME_NOW)) {
-            if (nowMs() > deadline) return -1;
-            pump();
+extern int64_t t3pa_analyze(const float *pcm, intptr_t count, double rate, bool warm);
+
+static NSMutableData *render(NSString *text, double *sampleRate) {
+    AVSpeechSynthesizer *renderer = [AVSpeechSynthesizer new];
+    AVSpeechUtterance *line = [AVSpeechUtterance speechUtteranceWithString:text];
+    line.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+    NSMutableData *samples = [NSMutableData data];
+    __block double rate = 0;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    [renderer writeUtterance:line toBufferCallback:^(AVAudioBuffer *audio) {
+        AVAudioPCMBuffer *b = (AVAudioPCMBuffer *)audio;
+        if (!b.frameLength) { dispatch_semaphore_signal(ready); return; }
+        if (b.floatChannelData && b.format.channelCount == 1) {
+            rate = b.format.sampleRate;
+            [samples appendBytes:b.floatChannelData[0] length:b.frameLength*sizeof(float)];
         }
-        if (rate < 8000 || !samples.length) return -1;
-        SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
-        req.requiresOnDeviceRecognition = YES;
-        req.shouldReportPartialResults = YES;
-        req.contextualStrings = @[@"English", @"press", @"security freeze", @"confirmation", @"reference", @"zip code"];
+    }];
+    int64_t deadline = nowMs() + 6000;
+    while (dispatch_semaphore_wait(ready, DISPATCH_TIME_NOW)) {
+        if (nowMs() > deadline) return nil;
+        pump();
+    }
+    if (rate < 8000 || !samples.length) return nil;
+    *sampleRate = rate;
+    return samples;
+}
+
+uint64_t t3pa_sys_render(const uint8_t *ptr, uint64_t len) {
+    @autoreleasepool {
+        double rate = 0;
+        NSMutableData *samples = render(t3pa_nsstring(ptr, len), &rate);
+        if (!samples) return 0;
+        const float *p = samples.bytes;
+        size_t count = samples.length/sizeof(float);
+        size_t frames = (size_t)(count * 8000 / rate);
+        NSMutableData *pcm = [NSMutableData dataWithLength:((frames+159)/160)*320];
+        int16_t *out = pcm.mutableBytes;
+        for (size_t i = 0; i < frames; ++i) {
+            size_t a = i * count / frames, b = (i+1) * count / frames;
+            float sum = 0;
+            for (size_t k = a; k < b; ++k) sum += p[k];
+            out[i] = (int16_t)(fminf(1, fmaxf(-1, sum/(b-a))) * 32767);
+        }
+        uint64_t result = t3pa_buf_alloc_bytes(out, pcm.length, 1);
+        memset_s(out, pcm.length, 0, pcm.length);
+        memset_s(samples.mutableBytes, samples.length, 0, samples.length);
+        return result;
+    }
+}
+
+int32_t t3pa_sys_rtp_input(const uint8_t *ptr, uint64_t len) {
+    @autoreleasepool {
+        pump();
+        if (!format || format.sampleRate != 8000 || failed || len != 320) return 0;
+        if (rollover) recognize();
+        AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:160];
+        if (!b) return 0;
+        b.frameLength = 160;
+        for (unsigned i = 0; i < 160; ++i) {
+            int16_t sample;
+            memcpy(&sample, ptr+2*i, 2);
+            b.floatChannelData[0][i] = sample/32768.0f;
+        }
+        [request appendAudioPCMBuffer:b];
+        return 1;
+    }
+}
+
+static int64_t probe(SFSpeechRecognizer *rec, int mode) {
+    @autoreleasepool {
+        double rate = 0;
+        NSData *samples = render(@"Please press one for English.", &rate);
+        if (!samples) return -1;
+        if (mode == 2 || mode == 3) return t3pa_analyze(samples.bytes, samples.length/sizeof(float), rate, mode == 3);
+        SFSpeechAudioBufferRecognitionRequest *req = newRequest();
+        if (mode == 1) req.taskHint = SFSpeechRecognitionTaskHintDictation;
+        if (mode == 4) req.taskHint = SFSpeechRecognitionTaskHintConfirmation;
         __block int64_t first = 0;
         SFSpeechRecognitionTask *probe = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *r, NSError *error) {
-            if (!first && r.bestTranscription.formattedString.length) first = nowMs();
+            if (!first && !r.isFinal && r.bestTranscription.formattedString.length) first = nowMs();
             if (!first && error) first = -1;
         }];
         AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
@@ -563,7 +759,7 @@ int64_t t3pa_sys_speech_probe(void) {
         int64_t base = nowMs(), onset = 0;
         unsigned i = 0;
         while (i < count && !first) {
-            unsigned n = MIN(count-i, (unsigned)(rate/50));
+            unsigned n = MIN(count-i, (unsigned)(rate/100));
             AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:n];
             b.frameLength = n;
             memcpy(b.floatChannelData[0], p+i, n*sizeof(float));
@@ -576,5 +772,18 @@ int64_t t3pa_sys_speech_probe(void) {
         while (!first && nowMs() < base + 6000) pump();
         [probe cancel];
         return first > 0 && onset ? first-onset : -1;
+    }
+}
+
+int64_t t3pa_sys_speech_probe(int32_t mode) {
+    @autoreleasepool {
+        static SFSpeechRecognizer *rec;
+        if ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return -1;
+        if (!rec) {
+            rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
+            rec.queue = NSOperationQueue.mainQueue;
+        }
+        if (!rec.isAvailable || !rec.supportsOnDeviceRecognition) return -1;
+        return probe(rec, mode);
     }
 }

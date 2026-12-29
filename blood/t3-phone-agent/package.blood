@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["t3pa_sys_*"]
         macos: Link {
-            lib_dirs: [".build/lib"]
+            lib_dirs: [".build/lib", ".build/lib/swift"]
             libs: ["t3pa_macos"]
             frameworks: [
                 "Foundation",
