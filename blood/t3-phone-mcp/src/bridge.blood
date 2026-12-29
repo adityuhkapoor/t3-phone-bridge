@@ -251,8 +251,97 @@ priv enum ImageFetch {
 
 priv enum OpOutcome {
     Ok
+    OkScroll { json: str }
+    OkClipboard { text: str }
     Locked { json: str }
     Err { msg: str }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn normalize_scroll_dir(dir: str) -> str {
+    let low = t3_phone_mcp.http.ascii_lower(dir)
+    if low == "up" || low == "left" || low == "right" || low == "down" {
+        low
+    } else {
+        "down"
+    }
+}
+
+priv fn parse_pasteboard_text(val: std.json.Value) -> Option<str> {
+    if val.get_view("value") is .Some(vv) {
+        if vv.is_object() {
+            if jstr(vv, "text") is .Some(t) {
+                return .Some(t)
+            }
+        } else if vv.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    if jstr(val, "clipboard") is .Some(c) {
+        return .Some(c)
+    }
+    jstr(val, "text")
+}
+
+priv fn extract_clipboard_str(val: std.json.Value) -> Option<str> {
+    jstr(val, "clipboard")
+}
+
+priv fn extract_scroll_json(val: std.json.Value) -> Option<str> {
+    if val.get_view("scroll") is .Some(sv) {
+        if sv.is_object() {
+            return .Some(sv.encode())
+        }
+    }
+    let last_match: Option<str> = .None
+    if val.get_view("results") is .Some(rv) {
+        if rv.is_array() {
+            let n = rv.len()
+            let i: u64 = 0u64
+            while i < n {
+                if rv.at_view(i) is .Some(item) {
+                    if jstr(item, "op") is .Some(op) {
+                        if op == "scroll_to" {
+                            if item.get_view("scroll") is .Some(sv) {
+                                if sv.is_object() {
+                                    last_match = .Some(sv.encode())
+                                } else {
+                                    last_match = .Some(item.encode())
+                                }
+                            } else {
+                                last_match = .Some(item.encode())
+                            }
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    last_match
+}
+
+priv fn append_extra_fields(base_kv: str, val: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(base_kv.len() + 64u64)
+    out.push_str(base_kv)
+    if extract_scroll_json(val) is .Some(scroll_json) {
+        if out.len() > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("\"scroll\":")
+        out.push_str(scroll_json)
+    }
+    if extract_clipboard_str(val) is .Some(clip) {
+        if out.len() > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("\"clipboard\":")
+        out.push_str(std.json.encode(clip))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => base_kv }
 }
 
 priv fn reprobe_if_auto(mut b: BridgeClient) needs { std.sys.Env, std.sys.Net } {
@@ -869,6 +958,7 @@ priv fn classify_wda_resp(resp: Option<t3_phone_mcp.http.HttpResponse>) -> OpOut
 priv fn exec_single_wda_op(
     mut b: BridgeClient,
     args: std.json.Value,
+    is_top_level_act: bool,
 ) -> OpOutcome
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -921,7 +1011,7 @@ priv fn exec_single_wda_op(
         let dur = jf64(args, "duration") ?? 0.02
         let tap_payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)},\"duration\":${fmt_num(dur)}}"
         match classify_wda_resp(wda_req(mut b, "POST", "/wda/tap/0", tap_payload, 8000u64)) {
-            .Ok => ()
+            .Ok | .OkScroll { .. } | .OkClipboard { .. } => ()
             .Locked { json } => { return .Locked { json: json } }
             .Err { msg } => { return .Err { msg: msg } }
         }
@@ -1023,12 +1113,93 @@ priv fn exec_single_wda_op(
         let path = if op == "launch" { "/wda/apps/launch" } else { "/wda/apps/activate" }
         let payload = "{\"bundleId\":${std.json.encode(bid)}}"
         classify_wda_resp(wda_req(mut b, "POST", path, payload, 12000u64))
+    } else if op == "open_url" {
+        let .Some(url) = jstr(args, "url") else { return .Err { msg: "missing url" } }
+        if url.is_empty() { return .Err { msg: "missing url" } }
+        let payload = match jstr(args, "bundleId") {
+            .Some(bid) if !bid.is_empty() => "{\"url\":${std.json.encode(url)},\"bundleId\":${std.json.encode(bid)}}",
+            _ => "{\"url\":${std.json.encode(url)}}",
+        }
+        classify_wda_resp(wda_req(mut b, "POST", "/wda/url", payload, 12000u64))
+    } else if op == "scroll_to" {
+        let .Some(lbl) = jstr(args, "label") else { return .Err { msg: "missing label" } }
+        if lbl.is_empty() { return .Err { msg: "missing label" } }
+        let dir = normalize_scroll_dir(jstr(args, "direction") ?? "down")
+        let max_swipes = clamp_i64(ji64(args, "maxSwipes") ?? 8i64, 1i64, 20i64)
+        let tap_match = jbool(args, "tap") ?? false
+        let step_settle_raw = if is_top_level_act {
+            ji64(args, "stepSettleMs") ?? 180i64
+        } else {
+            ji64(args, "settleMs") ?? ji64(args, "stepSettleMs") ?? 180i64
+        }
+        let step_settle_ms = clamp_i64(step_settle_raw, 50i64, 1500i64)
+        let payload = "{\"label\":${std.json.encode(lbl)},\"direction\":${std.json.encode(dir)},\"maxSwipes\":${max_swipes},\"tap\":${tap_match},\"settleMs\":${step_settle_ms}}"
+        match wda_req(mut b, "POST", "/wda/scroll_to", payload, 35000u64) {
+            .Some(r) if r.status == 423u16 => .Locked { json: format_locked_json(r, 0u64) },
+            .Some(r) if r.status < 400u16 => {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                match parsed_opt {
+                    .Some(val) => {
+                        if jbool(val, "ok") is .Some(false) {
+                            return .Err { msg: jstr(val, "error") ?? "scroll_to failed" }
+                        }
+                        if val.get_view("scroll") is .Some(sv) {
+                            if sv.is_object() {
+                                return .OkScroll { json: sv.encode() }
+                            }
+                        }
+                        if val.get_view("value") is .Some(vv) {
+                            if vv.is_object() {
+                                return .OkScroll { json: vv.encode() }
+                            }
+                        }
+                        if val.is_object() {
+                            return .OkScroll { json: val.encode() }
+                        }
+                        .Ok
+                    }
+                    .None => .Ok,
+                }
+            }
+            .Some(r) => .Err { msg: "http ${r.status}" },
+            .None => .Err { msg: "wda unreachable" },
+        }
+    } else if op == "set_clipboard" {
+        let .Some(text) = jstr(args, "text") else { return .Err { msg: "missing text" } }
+        let payload = "{\"text\":${std.json.encode(text)}}"
+        classify_wda_resp(wda_req(mut b, "POST", "/wda/pasteboard", payload, 8000u64))
+    } else if op == "get_clipboard" {
+        match wda_req(mut b, "GET", "/wda/pasteboard", "", 8000u64) {
+            .Some(r) if r.status == 423u16 => .Locked { json: format_locked_json(r, 0u64) },
+            .Some(r) if r.status < 400u16 => {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                match parsed_opt {
+                    .Some(val) => .OkClipboard { text: parse_pasteboard_text(val) ?? "" },
+                    .None => .Err { msg: "invalid /wda/pasteboard response" },
+                }
+            }
+            .Some(r) => .Err { msg: "http ${r.status}" },
+            .None => .Err { msg: "wda unreachable" },
+        }
     } else {
         .Err { msg: "unknown op: ${op}" }
     }
 }
 
-priv fn append_normalized_step(mut out: std.bytes.Bytes, step: std.json.Value, mut count: u64) -> Option<str> {
+priv fn append_normalized_step(
+    mut out: std.bytes.Bytes,
+    step: std.json.Value,
+    mut count: u64,
+    is_top_level_act: bool,
+) -> Option<str> {
     let .Some(op) = jstr(step, "op") else {
         return .Some("missing op")
     }
@@ -1149,6 +1320,50 @@ priv fn append_normalized_step(mut out: std.bytes.Bytes, step: std.json.Value, m
         let .Some(bid) = jstr(step, "bundleId") else { return .Some("missing bundleId") }
         if count > 0u64 { out.push_byte(44u8) }
         out.push_str("{\"op\":${std.json.encode(op)},\"bundleId\":${std.json.encode(bid)}}")
+        count = count + 1u64
+        return .None
+    }
+    if op == "open_url" {
+        let .Some(url) = jstr(step, "url") else { return .Some("missing url") }
+        if url.is_empty() { return .Some("missing url") }
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"open_url\",\"url\":${std.json.encode(url)}")
+        if jstr(step, "bundleId") is .Some(bid) {
+            if !bid.is_empty() {
+                out.push_str(",\"bundleId\":${std.json.encode(bid)}")
+            }
+        }
+        out.push_byte(125u8)
+        count = count + 1u64
+        return .None
+    }
+    if op == "scroll_to" {
+        let .Some(lbl) = jstr(step, "label") else { return .Some("missing label") }
+        if lbl.is_empty() { return .Some("missing label") }
+        let dir = normalize_scroll_dir(jstr(step, "direction") ?? "down")
+        let max_swipes = clamp_i64(ji64(step, "maxSwipes") ?? 8i64, 1i64, 20i64)
+        let tap_match = jbool(step, "tap") ?? false
+        let step_settle_raw = if is_top_level_act {
+            ji64(step, "stepSettleMs") ?? 180i64
+        } else {
+            ji64(step, "settleMs") ?? ji64(step, "stepSettleMs") ?? 180i64
+        }
+        let step_settle_ms = clamp_i64(step_settle_raw, 50i64, 1500i64)
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"scroll_to\",\"label\":${std.json.encode(lbl)},\"direction\":${std.json.encode(dir)},\"maxSwipes\":${max_swipes},\"tap\":${tap_match},\"settleMs\":${step_settle_ms}}")
+        count = count + 1u64
+        return .None
+    }
+    if op == "set_clipboard" {
+        let .Some(text) = jstr(step, "text") else { return .Some("missing text") }
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"set_clipboard\",\"text\":${std.json.encode(text)}}")
+        count = count + 1u64
+        return .None
+    }
+    if op == "get_clipboard" {
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"get_clipboard\"}")
         count = count + 1u64
         return .None
     }
@@ -1290,13 +1505,14 @@ priv fn exec_fused_batch(
                             }
                         }
                     }
+                    let merged_prefix = append_extra_fields(ok_prefix_kv, val)
                     update_pts_from_field(mut b, val)
                     let got_elems = parse_elements_cache(mut b, val)
                     if obs_mode == "none" {
                         let ms = t0.elapsed_ms()
                         return .Done {
                             obs: Observation {
-                                text_json: "{${ok_prefix_kv},\"ms\":${ms}}",
+                                text_json: "{${merged_prefix},\"ms\":${ms}}",
                                 image_b64: .None,
                                 image_mime: "image/jpeg",
                             }
@@ -1305,7 +1521,7 @@ priv fn exec_fused_batch(
                     let jb64 = extract_jpeg_b64(val)
                     let img_src = if jb64.is_some() { "observe" } else { "none" }
                     .Done {
-                        obs: build_obs_result(b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), ok_prefix_kv)
+                        obs: build_obs_result(b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), merged_prefix)
                     }
                 }
                 .None => {
@@ -1362,10 +1578,12 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     let op = jstr(args, "op") ?? ""
 
     // 1. Single-RTT fused POST /wda/batch (action + smart waitSettled + observe)
-    if b.has_batch_endpoint && (op != "wait" || obs_mode != "none") {
+    // Bypass batch when observe="none" on pure wait or get_clipboard (direct GET /wda/pasteboard).
+    let bypass_batch_for_none = (op == "wait" || op == "get_clipboard") && obs_mode == "none"
+    if b.has_batch_endpoint && !bypass_batch_for_none {
         let steps_buf = std.bytes.Bytes.with_capacity(192u64)
         let step_count: u64 = 0u64
-        if append_normalized_step(mut steps_buf, args, mut step_count) is .Some(err_msg) {
+        if append_normalized_step(mut steps_buf, args, mut step_count, true) is .Some(err_msg) {
             let ms = t0.elapsed_ms()
             return Observation {
                 text_json: "{\"ok\":false,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
@@ -1374,21 +1592,23 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
             }
         }
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
-        let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, op == "wait")
-        match exec_fused_batch(mut b, body_str, obs_mode, "\"ok\":true", 30000u64, t0) {
+        let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, op == "wait" || op == "get_clipboard")
+        match exec_fused_batch(mut b, body_str, obs_mode, "\"ok\":true", 35000u64, t0) {
             .Done { obs } => { return obs }
             .Fallback404 => ()
         }
     }
 
     // 2. Fallback: single-op HTTP call + settle sleep + post-action observe (with min_ts_ms guard)
-    let outcome = exec_single_wda_op(mut b, args)
-    let default_settle = if op == "wait" || op == "wait_settled" { 0i64 } else { 250i64 }
+    let outcome = exec_single_wda_op(mut b, args, true)
+    let default_settle = if op == "wait" || op == "wait_settled" || op == "get_clipboard" || op == "set_clipboard" { 0i64 } else { 250i64 }
     let settle_raw = ji64(args, "settleMs") ?? default_settle
     let settle_ms = if settle_raw < 0i64 { 0i64 } else if settle_raw > 10000i64 { 10000i64 } else { settle_raw }
 
-    match outcome {
-        .Ok => (),
+    let extra_prefix = match outcome {
+        .Ok => "\"ok\":true",
+        .OkScroll { json } => "\"ok\":true,\"scroll\":${json}",
+        .OkClipboard { text } => "\"ok\":true,\"clipboard\":${std.json.encode(text)}",
         .Locked { json } => {
             return Observation {
                 text_json: json,
@@ -1409,7 +1629,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     if obs_mode == "none" {
         let ms = t0.elapsed_ms()
         return Observation {
-            text_json: "{\"ok\":true,\"ms\":${ms}}",
+            text_json: "{${extra_prefix},\"ms\":${ms}}",
             image_b64: .None,
             image_mime: "image/jpeg",
         }
@@ -1419,7 +1639,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts(mut b, obs_mode, max_dim, quality, "\"ok\":true", post_action_ms)
+    observe_with_min_ts(mut b, obs_mode, max_dim, quality, extra_prefix, post_action_ms)
 }
 
 pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
@@ -1454,7 +1674,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
         while i < n {
             if steps_arr.at_view(i) is .Some(st) {
                 let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
-                if append_normalized_step(mut steps_buf, st_owned, mut step_count) is .Some(err_msg) {
+                if append_normalized_step(mut steps_buf, st_owned, mut step_count, false) is .Some(err_msg) {
                     let ms = t0.elapsed_ms()
                     return Observation {
                         text_json: "{\"ok\":false,\"step\":${i},\"executed\":0,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
@@ -1468,7 +1688,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, false)
         let ok_kv = "\"ok\":true,\"executed\":${n},\"nativeBatch\":true"
-        match exec_fused_batch(mut b, body_str, obs_mode, ok_kv, 30000u64, t0) {
+        match exec_fused_batch(mut b, body_str, obs_mode, ok_kv, 35000u64, t0) {
             .Done { obs } => { return obs }
             .Fallback404 => ()
         }
@@ -1476,12 +1696,22 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
 
     // 2. Sequential fallback over keep-alive TCP socket (only when /wda/batch returned 404 or empty steps)
     let executed: u64 = 0u64
+    let last_scroll: Option<str> = .None
+    let last_clip: Option<str> = .None
     let i: u64 = 0u64
     while i < n {
         if steps_arr.at_view(i) is .Some(st) {
             let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
-            match exec_single_wda_op(mut b, st_owned) {
+            match exec_single_wda_op(mut b, st_owned, false) {
                 .Ok => {
+                    executed = executed + 1u64
+                }
+                .OkScroll { json } => {
+                    last_scroll = .Some(json)
+                    executed = executed + 1u64
+                }
+                .OkClipboard { text } => {
+                    last_clip = .Some(text)
                     executed = executed + 1u64
                 }
                 .Locked { json } => {
@@ -1504,10 +1734,22 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
         i = i + 1u64
     }
 
+    let extra_buf = std.bytes.Bytes.with_capacity(128u64)
+    extra_buf.push_str("\"ok\":true,\"executed\":${executed},\"nativeBatch\":false")
+    if last_scroll is .Some(sj) {
+        extra_buf.push_str(",\"scroll\":")
+        extra_buf.push_str(sj)
+    }
+    if last_clip is .Some(ct) {
+        extra_buf.push_str(",\"clipboard\":")
+        extra_buf.push_str(std.json.encode(ct))
+    }
+    let fallback_prefix = try { extra_buf.to_str()? } catch { std.Malformed { .. } => "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false" }
+
     if obs_mode == "none" {
         let ms = t0.elapsed_ms()
         return Observation {
-            text_json: "{\"ok\":true,\"executed\":${executed},\"nativeBatch\":false,\"ms\":${ms}}",
+            text_json: "{${fallback_prefix},\"ms\":${ms}}",
             image_b64: .None,
             image_mime: "image/jpeg",
         }
@@ -1517,7 +1759,7 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts(mut b, obs_mode, max_dim, quality, "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false", post_action_ms)
+    observe_with_min_ts(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms)
 }
 
 pub fn status(mut b: BridgeClient) -> str
