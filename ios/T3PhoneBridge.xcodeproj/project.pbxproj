@@ -42,6 +42,8 @@
 		B50000000000000000000002 /* T3BridgeActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000002 /* T3BridgeActivityAttributes.swift */; };
 		B1000000000000000000001C /* BridgeIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000006 /* BridgeIntents.swift */; };
 		B50000000000000000000006 /* BridgeIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000006 /* BridgeIntents.swift */; };
+		B1000000000000000000001D /* ScreenHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000007 /* ScreenHold.swift */; };
+		B20000000000000000000003 /* ScreenHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000007 /* ScreenHold.swift */; };
 		B50000000000000000000005 /* T3BridgeLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = P10000000000000000000003 /* T3BridgeLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -118,6 +120,7 @@
 		F50000000000000000000001 /* T3PhaseStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3PhaseStyle.swift; sourceTree = "<group>"; };
 		F50000000000000000000002 /* T3BridgeActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3BridgeActivityAttributes.swift; sourceTree = "<group>"; };
 		F50000000000000000000006 /* BridgeIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeIntents.swift; sourceTree = "<group>"; };
+		F50000000000000000000007 /* ScreenHold.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenHold.swift; sourceTree = "<group>"; };
 		F50000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		P10000000000000000000003 /* T3BridgeLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = T3BridgeLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -269,6 +272,7 @@
 				F50000000000000000000001 /* T3PhaseStyle.swift */,
 				F50000000000000000000002 /* T3BridgeActivityAttributes.swift */,
 				F50000000000000000000006 /* BridgeIntents.swift */,
+				F50000000000000000000007 /* ScreenHold.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -440,6 +444,7 @@
 				B10000000000000000000016 /* T3PhaseStyle.swift in Sources */,
 				B10000000000000000000017 /* T3BridgeActivityAttributes.swift in Sources */,
 				B1000000000000000000001C /* BridgeIntents.swift in Sources */,
+				B1000000000000000000001D /* ScreenHold.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -449,6 +454,7 @@
 			files = (
 				B20000000000000000000001 /* SampleHandler.swift in Sources */,
 				B20000000000000000000002 /* FrameEncoder.swift in Sources */,
+				B20000000000000000000003 /* ScreenHold.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

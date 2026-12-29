@@ -159,6 +159,8 @@ final class BridgeController: ObservableObject {
             self.wake(.feedback, at: self.wakes[.feedback].map { min($0, due) } ?? due)
         }
         observeLifecycle()
+        // Clears a hold left behind by a run that was killed while paused.
+        syncGate()
 
         importDroppedPairingIfPresent()
         hasPairingFile = pairingStore.hasStoredPairing()
@@ -610,6 +612,7 @@ final class BridgeController: ObservableObject {
     /// The gate changes before any UI does, so the agent is stopped by the time anyone sees it.
     private func syncGate() {
         gate.set(isPaused: isPaused, isLocked: isDeviceLocked)
+        ScreenHold.publish(gate.snapshot.hold != nil)
     }
 
     private func deviceDidLock() {
