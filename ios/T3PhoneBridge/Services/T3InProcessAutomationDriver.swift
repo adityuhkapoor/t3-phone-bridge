@@ -7,8 +7,6 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     static let interactiveAuthTimeout: TimeInterval = 65.0
 
     private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
-    private let windowSizeLock = NSLock()
-    private var cachedWindowSize: (width: Double, height: Double) = (393, 852)
 
     var isReady: Bool {
         T3InProcessAutomation.isSessionOpen()
@@ -131,29 +129,9 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func windowSizePoints() -> (width: Double, height: Double) {
-        if Thread.isMainThread {
-            let bounds = UIScreen.main.bounds
-            let size = (Double(bounds.width), Double(bounds.height))
-            windowSizeLock.lock()
-            cachedWindowSize = size
-            windowSizeLock.unlock()
-            return size
-        }
-        let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.main.async { [weak self] in
-            let bounds = UIScreen.main.bounds
-            if let self {
-                self.windowSizeLock.lock()
-                self.cachedWindowSize = (Double(bounds.width), Double(bounds.height))
-                self.windowSizeLock.unlock()
-            }
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 0.25)
-        windowSizeLock.lock()
-        let size = cachedWindowSize
-        windowSizeLock.unlock()
-        return size
+        // Zero main-thread wait: read passively cached screen metrics directly.
+        let size = T3InProcessAutomation.cachedScreenSizePoints()
+        return (Double(size.width), Double(size.height))
     }
 
     func screenshotBase64PNG() async throws -> String {
@@ -169,6 +147,44 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
             }
         }
         return data.base64EncodedString()
+    }
+
+    func screenshotJPEG(maxDim: Int, quality: Double) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            T3InProcessAutomation.captureScreenshotJPEG(withMaxDim: maxDim, quality: CGFloat(quality)) { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: InProcessWDAError(message: "Empty JPEG screenshot"))
+                }
+            }
+        }
+    }
+
+    func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any] {
+        try await withCheckedThrowingContinuation { continuation in
+            T3InProcessAutomation.fetchElements(
+                withTimeout: timeout,
+                maxDepth: maxDepth,
+                maxChildren: maxChildren,
+                maxNodes: maxNodes
+            ) { result, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let result {
+                    continuation.resume(returning: result)
+                } else {
+                    let size = self.windowSizePoints()
+                    continuation.resume(returning: [
+                        "pts": [Int(size.width.rounded()), Int(size.height.rounded())],
+                        "elements": [],
+                        "timedOut": true
+                    ])
+                }
+            }
+        }
     }
 
     func tap(x: Double, y: Double, duration: Double) async throws {
@@ -239,9 +255,9 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                     if let s = startPoint {
                         let e = endPoint ?? s
                         let dist = hypot(e.x - s.x, e.y - s.y)
-                        let sec = max(0.05, totalDurationMs / 1000.0)
+                        let sec = max(0.025, totalDurationMs / 1000.0)
                         if dist > 4.0 {
-                            try await swipe(fromX: s.x, fromY: s.y, toX: e.x, toY: e.y, duration: sec)
+                            try await swipe(fromX: s.x, fromY: s.y, toX: e.x, toY: e.y, duration: max(0.05, sec))
                         } else {
                             try await tap(x: s.x, y: s.y, duration: sec)
                         }

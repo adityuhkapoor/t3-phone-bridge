@@ -26,6 +26,7 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func verifyAuthorization() async throws -> String
     func windowSizePoints() -> (width: Double, height: Double)
     func screenshotBase64PNG() async throws -> String
+    func screenshotJPEG(maxDim: Int, quality: Double) async throws -> Data
     func tap(x: Double, y: Double, duration: Double) async throws
     func swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws
     func performW3CActions(_ actions: [[String: Any]]) async throws
@@ -34,6 +35,7 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func launchApp(bundleID: String) async throws
     func activateApp(bundleID: String) async throws
     func pageSourceXML() async throws -> String
+    func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any]
 }
 
 extension InProcessAutomationDriverProtocol {
@@ -59,16 +61,31 @@ private actor InProcessHealCoordinator {
     }
 }
 
+private enum WDAResponse {
+    case json(Int, [String: Any])
+    case binary(Int, String, Data)
+}
+
+private struct CachedElementRef {
+    let ref: String
+    let label: String
+    let x: Double
+    let y: Double
+}
+
 /// Lightweight HTTP/1.1 WDA-compatible server listening strictly on 127.0.0.1:8100.
 /// `libt3bridge_core.a` attaches via L0 (`existing_wda`) with 0 ms latency and proxies
 /// gateway HTTP requests straight to this server — zero Clash Mi, zero VPN, zero separate WDA app!
 final class InProcessWDAServer {
     private let port: UInt16
     private let driver: InProcessAutomationDriverProtocol
-    private let queue = DispatchQueue(label: "dev.t3bridge.inprocess-wda", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "dev.t3bridge.inprocess-wda", qos: .userInteractive)
     private var listener: NWListener?
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
+    private let elementsLock = NSLock()
+    private var cachedRefMap: [String: CachedElementRef] = [:]
+    private var cachedElementsList: [CachedElementRef] = []
     private let healCoordinator = InProcessHealCoordinator()
     var onPrepareHeal: (@Sendable () async -> Void)?
     var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
@@ -161,14 +178,15 @@ final class InProcessWDAServer {
                     let path = targetComps.first.map(String.init) ?? rawTarget
                     let query = targetComps.count > 1 ? String(targetComps[1]) : ""
                     let connHeader = headers["connection"]?.lowercased() ?? ""
-                    let keepAlive = !isComplete && connHeader.contains("keep-alive")
+                    let isHTTP10 = parts.count > 2 && parts[2].uppercased().hasPrefix("HTTP/1.0")
+                    // HTTP/1.1 defaults to keep-alive unless "close" is explicitly requested.
+                    let keepAlive = !isComplete && (isHTTP10 ? connHeader.contains("keep-alive") : !connHeader.contains("close"))
 
                     Task {
-                        let (statusCode, jsonObject) = await self.route(method: method, path: path, query: query, body: body)
-                        self.sendJSON(
+                        let response = await self.route(method: method, path: path, query: query, body: body)
+                        self.sendResponse(
                             connection: connection,
-                            status: statusCode,
-                            object: jsonObject,
+                            response: response,
                             keepAlive: keepAlive,
                             nextBuffer: remainder
                         )
@@ -185,14 +203,26 @@ final class InProcessWDAServer {
         }
     }
 
-    private func sendJSON(
+    private func sendResponse(
         connection: NWConnection,
-        status: Int,
-        object: [String: Any],
+        response: WDAResponse,
         keepAlive: Bool,
         nextBuffer: Data
     ) {
-        let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
+        let status: Int
+        let contentType: String
+        let data: Data
+        switch response {
+        case .json(let code, let object):
+            status = code
+            contentType = "application/json; charset=utf-8"
+            data = (try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
+        case .binary(let code, let mime, let bytes):
+            status = code
+            contentType = mime
+            data = bytes
+        }
+
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -204,13 +234,14 @@ final class InProcessWDAServer {
         }
         let header = [
             "HTTP/1.1 \(status) \(reason)",
-            "Content-Type: application/json; charset=utf-8",
+            "Content-Type: \(contentType)",
             "Content-Length: \(data.count)",
             "Connection: \(keepAlive ? "keep-alive" : "close")",
             "",
             ""
         ].joined(separator: "\r\n")
-        var payload = Data(header.utf8)
+        var payload = Data(capacity: header.utf8.count + data.count)
+        payload.append(contentsOf: header.utf8)
         payload.append(data)
         connection.send(content: payload, completion: .contentProcessed { [weak self] sendError in
             if keepAlive && sendError == nil, let self {
@@ -221,16 +252,16 @@ final class InProcessWDAServer {
         })
     }
 
-    private func ok(_ value: Any, sessionId: String? = nil) -> (Int, [String: Any]) {
+    private func ok(_ value: Any, sessionId: String? = nil) -> WDAResponse {
         var obj: [String: Any] = ["value": value]
         if let sessionId {
             obj["sessionId"] = sessionId
         }
-        return (200, obj)
+        return .json(200, obj)
     }
 
-    private func fail(_ status: Int, error: String, message: String) -> (Int, [String: Any]) {
-        return (status, [
+    private func fail(_ status: Int, error: String, message: String) -> WDAResponse {
+        return .json(status, [
             "sessionId": currentSessionID(),
             "value": [
                 "error": error,
@@ -247,18 +278,167 @@ final class InProcessWDAServer {
         return obj
     }
 
-    private func isInteractiveQuery(_ query: String) -> Bool {
-        guard !query.isEmpty else { return false }
+    private func parseQuery(_ query: String) -> [String: String] {
+        guard !query.isEmpty else { return [:] }
+        var out: [String: String] = [:]
         for item in query.split(separator: "&") {
             let kv = item.split(separator: "=", maxSplits: 1)
-            if kv.count == 2 && kv[0].lowercased() == "interactive" {
-                let v = kv[1].lowercased()
-                if v == "1" || v == "true" || v == "yes" {
-                    return true
-                }
+            if kv.count == 2 {
+                let k = String(kv[0]).lowercased()
+                let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                out[k] = v
+            } else if kv.count == 1 {
+                out[String(kv[0]).lowercased()] = "1"
             }
         }
-        return false
+        return out
+    }
+
+    private func isTruthy(_ value: String?) -> Bool {
+        guard let v = value?.lowercased() else { return false }
+        return v == "1" || v == "true" || v == "yes"
+    }
+
+    private func updateElementCache(from payload: [String: Any]) {
+        guard let rawElements = payload["elements"] as? [[String: Any]] else { return }
+        var map: [String: CachedElementRef] = [:]
+        var list: [CachedElementRef] = []
+        list.reserveCapacity(rawElements.count)
+        for item in rawElements {
+            guard let ref = item["r"] as? String,
+                  let center = item["c"] as? [NSNumber],
+                  center.count >= 2 else {
+                continue
+            }
+            let label = (item["l"] as? String) ?? ""
+            let entry = CachedElementRef(
+                ref: ref,
+                label: label,
+                x: center[0].doubleValue,
+                y: center[1].doubleValue
+            )
+            map[ref] = entry
+            list.append(entry)
+        }
+        elementsLock.lock()
+        cachedRefMap = map
+        cachedElementsList = list
+        elementsLock.unlock()
+    }
+
+    private func lookupRef(_ ref: String) -> CachedElementRef? {
+        elementsLock.lock()
+        defer { elementsLock.unlock() }
+        return cachedRefMap[ref]
+    }
+
+    private func lookupLabel(_ needle: String) -> CachedElementRef? {
+        let lower = needle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        elementsLock.lock()
+        let snapshot = cachedElementsList
+        elementsLock.unlock()
+
+        // Prefer exact case-insensitive match, then substring match.
+        if let exact = snapshot.first(where: { $0.label.lowercased() == lower }) {
+            return exact
+        }
+        return snapshot.first(where: { $0.label.lowercased().contains(lower) })
+    }
+
+    private func fetchAndCacheElements(
+        maxDepth: Int = 10,
+        maxChildren: Int = 48,
+        maxNodes: Int = 120,
+        timeout: TimeInterval = 1.5
+    ) async throws -> [String: Any] {
+        let payload = try await driver.elementsJSON(
+            maxDepth: maxDepth,
+            maxChildren: maxChildren,
+            maxNodes: maxNodes,
+            timeout: timeout
+        )
+        if (payload["timedOut"] as? Bool) != true {
+            updateElementCache(from: payload)
+        }
+        return payload
+    }
+
+    private func resolveCoordinates(
+        step: [String: Any],
+        op: String
+    ) async throws -> (x: Double, y: Double, matchedRef: String?, matchedLabel: String?) {
+        if let ref = step["ref"] as? String, !ref.isEmpty {
+            if let hit = lookupRef(ref) {
+                return (hit.x, hit.y, hit.ref, hit.label)
+            }
+            _ = try? await fetchAndCacheElements()
+            if let hit = lookupRef(ref) {
+                return (hit.x, hit.y, hit.ref, hit.label)
+            }
+            throw InProcessWDAError(message: "\(op): ref '\(ref)' not found")
+        }
+        if let label = step["label"] as? String, !label.isEmpty {
+            if let hit = lookupLabel(label) {
+                return (hit.x, hit.y, hit.ref, hit.label)
+            }
+            _ = try? await fetchAndCacheElements()
+            if let hit = lookupLabel(label) {
+                return (hit.x, hit.y, hit.ref, hit.label)
+            }
+            throw InProcessWDAError(message: "\(op): label '\(label)' not found")
+        }
+        if let x = (step["x"] as? NSNumber)?.doubleValue,
+           let y = (step["y"] as? NSNumber)?.doubleValue {
+            return (x, y, nil, nil)
+        }
+        throw InProcessWDAError(message: "\(op): missing x/y, ref, or label")
+    }
+
+    private func waitSettled(minMs: Int, maxMs: Int) async {
+        let clampedMin = max(0, min(minMs, 3000))
+        let clampedMax = max(clampedMin, min(maxMs, 5000))
+        let start = CFAbsoluteTimeGetCurrent()
+        if clampedMin > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(clampedMin) * 1_000_000)
+        }
+        var prevSample: Data?
+        while Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0) < clampedMax {
+            guard let sample = try? await driver.screenshotJPEG(maxDim: 120, quality: 0.30) else {
+                break
+            }
+            if let prev = prevSample {
+                if Self.framesRoughlyEqual(prev, sample) {
+                    return
+                }
+            }
+            prevSample = sample
+            let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            let remainMs = clampedMax - elapsedMs
+            if remainMs <= 0 { break }
+            try? await Task.sleep(nanoseconds: UInt64(min(100, remainMs)) * 1_000_000)
+        }
+    }
+
+    private static func framesRoughlyEqual(_ a: Data, _ b: Data) -> Bool {
+        if a == b { return true }
+        let maxLen = max(a.count, b.count)
+        guard maxLen > 0 else { return true }
+        let lenDiff = Double(abs(a.count - b.count)) / Double(maxLen)
+        if lenDiff > 0.015 { return false }
+        // Sample 64 evenly spaced bytes across the payload body.
+        let minLen = min(a.count, b.count)
+        guard minLen > 64 else { return a == b }
+        var diffs = 0
+        let stride = max(1, (minLen - 32) / 64)
+        var i = 32
+        var checks = 0
+        while i < minLen && checks < 64 {
+            if a[i] != b[i] { diffs += 1 }
+            i += stride
+            checks += 1
+        }
+        return diffs <= 2
     }
 
     private func diagnosticFields() -> [String: Any] {
@@ -283,7 +463,7 @@ final class InProcessWDAServer {
         return fields
     }
 
-    private func route(method: String, path: String, query: String, body: Data) async -> (Int, [String: Any]) {
+    private func route(method: String, path: String, query: String, body: Data) async -> WDAResponse {
         // Strip optional /session/<id> prefix so both bare and session-scoped WDA routes work cleanly.
         let normalizedPath: String
         if path.hasPrefix("/session/") {
@@ -302,6 +482,7 @@ final class InProcessWDAServer {
 
         let sid = currentSessionID()
         let json = decodeJSON(body)
+        let qParams = parseQuery(query)
 
         do {
             switch (method, normalizedPath) {
@@ -350,13 +531,54 @@ final class InProcessWDAServer {
                 let size = driver.windowSizePoints()
                 return ok(["width": size.width, "height": size.height], sessionId: sid)
 
+            case ("GET", "/screenshot.jpg"):
+                try await driver.ensureSession()
+                let maxDim = Int(qParams["maxdim"] ?? "") ?? 480
+                let quality = Double(qParams["q"] ?? qParams["quality"] ?? "") ?? 0.55
+                let jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
+                return .binary(200, "image/jpeg", jpegData)
+
             case ("GET", "/screenshot"):
                 try await driver.ensureSession()
+                let fmt = (qParams["format"] ?? "png").lowercased()
+                if fmt == "jpeg" || fmt == "jpg" {
+                    let maxDim = Int(qParams["maxdim"] ?? "") ?? 480
+                    let quality = Double(qParams["q"] ?? qParams["quality"] ?? "") ?? 0.55
+                    let jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
+                    return ok(jpegData.base64EncodedString(), sessionId: sid)
+                }
                 let b64 = try await driver.screenshotBase64PNG()
                 return ok(b64, sessionId: sid)
 
+            case ("GET", "/elements"), ("GET", "/wda/screen"):
+                try await driver.ensureSession()
+                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
+                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
+                let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
+                let payload = try await fetchAndCacheElements(
+                    maxDepth: maxDepth,
+                    maxChildren: maxChildren,
+                    maxNodes: maxNodes,
+                    timeout: timeout
+                )
+                return .json(200, payload)
+
             case ("GET", "/source"):
                 try await driver.ensureSession()
+                if (qParams["format"] ?? "").lowercased() == "json" {
+                    let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
+                    let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                    let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
+                    let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
+                    let payload = try await fetchAndCacheElements(
+                        maxDepth: maxDepth,
+                        maxChildren: maxChildren,
+                        maxNodes: maxNodes,
+                        timeout: timeout
+                    )
+                    return .json(200, payload)
+                }
                 let xml = try await driver.pageSourceXML()
                 return ok(xml, sessionId: sid)
 
@@ -370,10 +592,9 @@ final class InProcessWDAServer {
 
             case ("POST", "/wda/tap/0"), ("POST", "/wda/tap"):
                 try await driver.ensureSession()
-                let x = (json["x"] as? NSNumber)?.doubleValue ?? 0
-                let y = (json["y"] as? NSNumber)?.doubleValue ?? 0
-                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.05
-                try await driver.tap(x: x, y: y, duration: dur)
+                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                let pt = try await resolveCoordinates(step: json, op: "tap")
+                try await driver.tap(x: pt.x, y: pt.y, duration: dur)
                 return ok(NSNull(), sessionId: sid)
 
             case ("POST", "/wda/dragfromtoforduration"):
@@ -382,7 +603,7 @@ final class InProcessWDAServer {
                 let fy = (json["fromY"] as? NSNumber)?.doubleValue ?? 0
                 let tx = (json["toX"] as? NSNumber)?.doubleValue ?? 0
                 let ty = (json["toY"] as? NSNumber)?.doubleValue ?? 0
-                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.35
+                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.22
                 try await driver.swipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: dur)
                 return ok(NSNull(), sessionId: sid)
 
@@ -409,7 +630,7 @@ final class InProcessWDAServer {
                 } else {
                     return fail(400, error: "invalid argument", message: "Missing value/text")
                 }
-                let freq = (json["frequency"] as? NSNumber)?.intValue ?? 60
+                let freq = (json["frequency"] as? NSNumber)?.intValue ?? 120
                 try await driver.typeText(text, frequency: freq)
                 return ok(NSNull(), sessionId: sid)
 
@@ -429,6 +650,10 @@ final class InProcessWDAServer {
                 try await driver.activateApp(bundleID: bundleID)
                 return ok(NSNull(), sessionId: sid)
 
+            case ("POST", "/wda/batch"):
+                try await driver.ensureSession()
+                return await handleBatch(json: json)
+
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
                 let result = try await driver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
@@ -438,9 +663,9 @@ final class InProcessWDAServer {
                 return ok(payload, sessionId: sid)
 
             case ("POST", "/wda/heal"):
-                let interactive = isInteractiveQuery(query)
+                let interactive = isTruthy(qParams["interactive"])
                 let authTimeout: TimeInterval = interactive ? T3InProcessAutomationDriver.interactiveAuthTimeout : 12.0
-                return await healCoordinator.run { [weak self] in
+                let (code, obj) = await healCoordinator.run { [weak self] in
                     guard let self else {
                         return (503, [
                             "healed": false,
@@ -526,6 +751,7 @@ final class InProcessWDAServer {
                     }
                     return (503, topLevel)
                 }
+                return .json(code, obj)
 
             case ("GET", "/wda/locked"):
                 return ok(false, sessionId: sid)
@@ -536,7 +762,7 @@ final class InProcessWDAServer {
         } catch {
             let nsErr = error as NSError
             if nsErr.domain == "XCTDaemonErrorDomain" && nsErr.code == 41 {
-                return (403, [
+                return .json(403, [
                     "sessionId": currentSessionID(),
                     "value": [
                         "error": "unauthorized",
@@ -548,5 +774,177 @@ final class InProcessWDAServer {
             }
             return fail(500, error: "unknown error", message: error.localizedDescription)
         }
+    }
+
+    private func handleBatch(json: [String: Any]) async -> WDAResponse {
+        let batchStart = CFAbsoluteTimeGetCurrent()
+        let steps = (json["steps"] as? [[String: Any]]) ?? []
+        let continueOnError = (json["continueOnError"] as? Bool) ?? false
+
+        var results: [[String: Any]] = []
+        results.reserveCapacity(steps.count)
+        var allOK = true
+
+        for (idx, step) in steps.enumerated() {
+            let stepStart = CFAbsoluteTimeGetCurrent()
+            let op = ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
+            var stepEntry: [String: Any] = ["i": idx, "op": op]
+
+            do {
+                switch op {
+                case "tap":
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    let pt = try await resolveCoordinates(step: step, op: op)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    stepEntry["ok"] = true
+
+                case "tap_ref":
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    guard let ref = (step["ref"] as? String) ?? (step["r"] as? String), !ref.isEmpty else {
+                        throw InProcessWDAError(message: "tap_ref: missing ref")
+                    }
+                    var resolved = step
+                    resolved["ref"] = ref
+                    let pt = try await resolveCoordinates(step: resolved, op: op)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    stepEntry["ok"] = true
+                    stepEntry["ref"] = ref
+                    stepEntry["c"] = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+
+                case "tap_label":
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    guard let label = (step["label"] as? String) ?? (step["l"] as? String), !label.isEmpty else {
+                        throw InProcessWDAError(message: "tap_label: missing label")
+                    }
+                    var resolved = step
+                    resolved["label"] = label
+                    let pt = try await resolveCoordinates(step: resolved, op: op)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    stepEntry["ok"] = true
+                    if let ref = pt.matchedRef { stepEntry["ref"] = ref }
+                    if let lbl = pt.matchedLabel { stepEntry["label"] = lbl }
+                    stepEntry["c"] = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+
+                case "double_tap":
+                    let pt = try await resolveCoordinates(step: step, op: op)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    stepEntry["ok"] = true
+
+                case "long_press":
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.65
+                    let pt = try await resolveCoordinates(step: step, op: op)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: max(0.3, dur))
+                    stepEntry["ok"] = true
+
+                case "swipe":
+                    let fx = (step["fromX"] as? NSNumber)?.doubleValue ?? 0
+                    let fy = (step["fromY"] as? NSNumber)?.doubleValue ?? 0
+                    let tx = (step["toX"] as? NSNumber)?.doubleValue ?? 0
+                    let ty = (step["toY"] as? NSNumber)?.doubleValue ?? 0
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.22
+                    try await driver.swipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: dur)
+                    stepEntry["ok"] = true
+
+                case "keys":
+                    let text: String
+                    if let arr = step["value"] as? [String] {
+                        text = arr.joined()
+                    } else if let s = step["text"] as? String {
+                        text = s
+                    } else if let s = step["value"] as? String {
+                        text = s
+                    } else {
+                        throw InProcessWDAError(message: "keys: missing text/value")
+                    }
+                    let freq = (step["frequency"] as? NSNumber)?.intValue ?? 120
+                    try await driver.typeText(text, frequency: freq)
+                    stepEntry["ok"] = true
+
+                case "button":
+                    let name = (step["name"] as? String) ?? "home"
+                    try await driver.pressButton(name: name)
+                    stepEntry["ok"] = true
+
+                case "launch":
+                    guard let bundleID = step["bundleId"] as? String, !bundleID.isEmpty else {
+                        throw InProcessWDAError(message: "launch: missing bundleId")
+                    }
+                    try await driver.launchApp(bundleID: bundleID)
+                    stepEntry["ok"] = true
+
+                case "activate":
+                    guard let bundleID = step["bundleId"] as? String, !bundleID.isEmpty else {
+                        throw InProcessWDAError(message: "activate: missing bundleId")
+                    }
+                    try await driver.activateApp(bundleID: bundleID)
+                    stepEntry["ok"] = true
+
+                case "wait":
+                    let ms = max(0, min((step["ms"] as? NSNumber)?.intValue ?? 100, 10_000))
+                    if ms > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                    }
+                    stepEntry["ok"] = true
+
+                case "wait_settled":
+                    let minMs = (step["minMs"] as? NSNumber)?.intValue ?? 100
+                    let maxMs = (step["maxMs"] as? NSNumber)?.intValue ?? 800
+                    await waitSettled(minMs: minMs, maxMs: maxMs)
+                    stepEntry["ok"] = true
+
+                default:
+                    throw InProcessWDAError(message: "Unsupported batch op '\(op)'")
+                }
+            } catch {
+                allOK = false
+                stepEntry["ok"] = false
+                stepEntry["error"] = error.localizedDescription
+            }
+
+            stepEntry["ms"] = Int(((CFAbsoluteTimeGetCurrent() - stepStart) * 1000.0).rounded())
+            results.append(stepEntry)
+            if !allOK && !continueOnError {
+                break
+            }
+        }
+
+        // Parse optional observe block (supports object {"mode":..., "maxDim":..., "quality":...} or string shorthand).
+        var observeMode = "none"
+        var maxDim = 480
+        var quality = 0.55
+        if let obsDict = json["observe"] as? [String: Any] {
+            observeMode = ((obsDict["mode"] as? String) ?? "none").lowercased()
+            if let md = (obsDict["maxDim"] as? NSNumber)?.intValue { maxDim = md }
+            if let q = ((obsDict["quality"] as? NSNumber) ?? (obsDict["q"] as? NSNumber))?.doubleValue { quality = q }
+        } else if let obsStr = json["observe"] as? String {
+            observeMode = obsStr.lowercased()
+        }
+
+        let size = driver.windowSizePoints()
+        var response: [String: Any] = [
+            "ok": allOK,
+            "results": results,
+            "pts": [Int(size.width.rounded()), Int(size.height.rounded())]
+        ]
+
+        if observeMode == "jpeg" || observeMode == "jpg" || observeMode == "both" {
+            if let jpegData = try? await driver.screenshotJPEG(maxDim: maxDim, quality: quality) {
+                response["jpeg_b64"] = jpegData.base64EncodedString()
+            }
+        }
+        if observeMode == "elements" || observeMode == "both" {
+            if let elemPayload = try? await fetchAndCacheElements() {
+                response["elements"] = elemPayload["elements"] ?? []
+                response["timedOut"] = elemPayload["timedOut"] ?? false
+            } else {
+                response["elements"] = []
+                response["timedOut"] = true
+            }
+        }
+
+        response["elapsedMs"] = Int(((CFAbsoluteTimeGetCurrent() - batchStart) * 1000.0).rounded())
+        return .json(200, response)
     }
 }

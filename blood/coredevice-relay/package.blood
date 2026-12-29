@@ -1,0 +1,5 @@
+Package {
+    name: "t3_coredevice_relay"
+    version: "5.0.0"
+    entry: "t3_coredevice_relay.main"
+}

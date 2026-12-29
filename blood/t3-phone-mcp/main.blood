@@ -1,0 +1,51 @@
+namespace t3_phone_mcp
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if !args.is_empty() {
+            let cmd = args[0u64]
+            if cmd == "--version" || cmd == "-V" {
+                let _ = write_stdout_line("${t3_phone_mcp.mcp.SERVER_NAME} ${t3_phone_mcp.mcp.SERVER_VERSION}")
+                return 0u8
+            }
+            if cmd == "--help" || cmd == "-h" {
+                let _ = write_stdout_line("t3-phone-mcp ${t3_phone_mcp.mcp.SERVER_VERSION} — pure-Blood MCP stdio server for T3 Phone Bridge")
+                let _ = write_stdout_line("Usage: t3-phone-mcp [--version | --help | status | observe [json]]")
+                let _ = write_stdout_line("Env: T3_PHONE_WDA_URL, T3_PHONE_CTL_URL (auto-probes 127.0.0.1:8100/8101 -> 18100/18101)")
+                return 0u8
+            }
+            if cmd == "status" {
+                let client = t3_phone_mcp.bridge.BridgeClient.new()
+                let _ = write_stdout_line(t3_phone_mcp.bridge.status(mut client))
+                client.wda.close()
+                client.ctl.close()
+                return 0u8
+            }
+            if cmd == "observe" {
+                let client = t3_phone_mcp.bridge.BridgeClient.new()
+                let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
+                let av = try { std.json.Value.parse(json_str)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                let content = t3_phone_mcp.mcp.dispatch_tool_content(mut client, "phone_observe", av)
+                let _ = write_stdout_line(content)
+                client.wda.close()
+                client.ctl.close()
+                return 0u8
+            }
+        }
+
+        let client = t3_phone_mcp.bridge.BridgeClient.new()
+        t3_phone_mcp.mcp.run_stdio_server(mut client)
+        client.wda.close()
+        client.ctl.close()
+        0u8
+    }
+}

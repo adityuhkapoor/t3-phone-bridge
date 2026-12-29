@@ -1,0 +1,417 @@
+namespace t3_coredevice_relay.relay
+
+pub struct RelayPeer {
+    peer_fd: i32,
+    port: u16,
+    outbox: std.bytes.Bytes,
+    eof_in: bool,
+}
+
+pub struct ListenerInfo {
+    port: u16,
+    label: str,
+}
+
+pub struct TcpRelay {
+    bind_ip: str,
+    device_ip: str,
+    verbose: bool,
+    active_ports: Set<u16>,
+    listeners: Map<i32, ListenerInfo>,
+    peers: Map<i32, RelayPeer>,
+}
+
+pub fn TcpRelay.new(bind_ip: str, device_ip: str, verbose: bool) -> TcpRelay {
+    TcpRelay {
+        bind_ip: bind_ip.clone(),
+        device_ip: device_ip.clone(),
+        verbose: verbose,
+        active_ports: Set.new(),
+        listeners: Map.new(),
+        peers: Map.new(),
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn shutdown_write_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        let _ = try { std.sys.Net.shutdown_write(f)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        let _ = std.os.into_raw(move f)
+    }
+}
+
+priv fn watch_fd(mut poller: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    try {
+        std.sys.Poll.modify(mut poller, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Poll.register(mut poller, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        },
+    }
+}
+
+pub fn TcpRelay.ensure_forwarding(
+    mut r: TcpRelay,
+    mut poller: std.sys.Poller,
+    port: u16,
+    label: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if r.active_ports.contains(port) {
+        return true
+    }
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(r.bind_ip, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(addr) = addr_opt else {
+        std.sys.Stdio.eprintln("[relay] invalid bind IP: ${r.bind_ip}")
+        return false
+    }
+
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: true,
+        backlog: 64i32,
+        v6_only: .None,
+    }
+    let lfd_opt: Option<i32> = try {
+        let fd = std.sys.Net.listen(addr, opts)?
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        } else {
+            .Some(std.os.into_raw(move fd))
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("[relay] bind/listen ${r.bind_ip}:${port} (${label}) failed: ${kind.message()}")
+            .None
+        }
+    }
+    let .Some(raw) = lfd_opt else { return false }
+
+    if !watch_fd(mut poller, raw, std.sys.Interest.of(.Readable)) {
+        close_raw(raw)
+        return false
+    }
+
+    let _ = r.active_ports.insert(port)
+    r.listeners.insert(raw, ListenerInfo { port: port, label: label.clone() })
+    std.sys.Stdio.eprintln("[relay] [${label}] ${r.bind_ip}:${port} -> ${r.device_ip}:${port}")
+    true
+}
+
+priv fn drop_pair(mut r: TcpRelay, mut poller: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let peer_fd = match r.peers.remove(fd) {
+        .Some(p) => p.peer_fd,
+        .None => -1i32,
+    }
+    let _ = try { std.sys.Poll.deregister(mut poller, fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    close_raw(fd)
+
+    if peer_fd >= 0i32 && r.peers.contains(peer_fd) {
+        let _ = r.peers.remove(peer_fd)
+        let _ = try { std.sys.Poll.deregister(mut poller, peer_fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        close_raw(peer_fd)
+    }
+}
+
+priv fn flush_outbox(mut r: TcpRelay, mut poller: std.sys.Poller, fd: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(st) = r.peers.remove(fd) else { return false }
+    let ok = true
+    while !st.outbox.is_empty() {
+        let f = std.os.from_raw(fd)
+        let res: i64 = try {
+            std.sys.Net.send_from(f, st.outbox, 0u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1i64,
+                _ => -2i64,
+            }
+        }
+        let _ = std.os.into_raw(move f)
+        if res > 0i64 {
+            st.outbox.consume(res.to_u64())
+        } else if res == -1i64 {
+            break
+        } else {
+            ok = false
+            break
+        }
+    }
+
+    if !ok {
+        let peer_fd = st.peer_fd
+        let _ = try { std.sys.Poll.deregister(mut poller, fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        close_raw(fd)
+        if peer_fd >= 0i32 && r.peers.contains(peer_fd) {
+            let _ = r.peers.remove(peer_fd)
+            let _ = try { std.sys.Poll.deregister(mut poller, peer_fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            close_raw(peer_fd)
+        }
+        return false
+    }
+
+    let interest = if !st.outbox.is_empty() {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let _ = watch_fd(mut poller, fd, interest)
+    r.peers.insert(fd, move st)
+    true
+}
+
+priv fn accept_listener(
+    mut r: TcpRelay,
+    mut poller: std.sys.Poller,
+    listen_fd: i32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let .Some(info) = r.listeners.lookup(listen_fd) else { return }
+    let up_addr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(r.device_ip, info.port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(up_addr) = up_addr_opt else { return }
+
+    while true {
+        let lf = std.os.from_raw(listen_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(lf)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move lf)
+        let .Some(cfd) = accepted else { break }
+        let client_raw = std.os.into_raw(move cfd)
+
+        let ts = std.os.Timespec { sec: 3i64, nsec: 0i64 }
+        let ufd_opt: Option<i32> = try {
+            let u = std.sys.Net.connect(up_addr, .Some(ts))?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(u, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move u)
+                .None
+            } else {
+                .Some(std.os.into_raw(move u))
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(up_raw) = ufd_opt else {
+            if r.verbose {
+                std.sys.Stdio.eprintln("[relay] [${info.label}] upstream connect ${r.device_ip}:${info.port} failed")
+            }
+            close_raw(client_raw)
+            continue
+        }
+
+        if !watch_fd(mut poller, client_raw, std.sys.Interest.of(.Readable)) || !watch_fd(mut poller, up_raw, std.sys.Interest.of(.Readable)) {
+            close_raw(client_raw)
+            close_raw(up_raw)
+            continue
+        }
+
+        r.peers.insert(client_raw, RelayPeer {
+            peer_fd: up_raw,
+            port: info.port,
+            outbox: std.bytes.Bytes.with_capacity(8192u64),
+            eof_in: false,
+        })
+        r.peers.insert(up_raw, RelayPeer {
+            peer_fd: client_raw,
+            port: info.port,
+            outbox: std.bytes.Bytes.with_capacity(8192u64),
+            eof_in: false,
+        })
+        if r.verbose {
+            std.sys.Stdio.eprintln("[relay] [${info.label}] connected client <-> ${r.device_ip}:${info.port}")
+        }
+    }
+}
+
+pub fn TcpRelay.handle_event(
+    mut r: TcpRelay,
+    mut poller: std.sys.Poller,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if ev.token.raw == 0u64 {
+        return
+    }
+    let fd = (ev.token.raw - 1u64).to_i32()
+
+    if r.listeners.contains(fd) {
+        accept_listener(mut r, mut poller, fd)
+        return
+    }
+
+    if !r.peers.contains(fd) {
+        return
+    }
+
+    if ev.error {
+        drop_pair(mut r, mut poller, fd)
+        return
+    }
+
+    if ev.writable {
+        if !flush_outbox(mut r, mut poller, fd) {
+            return
+        }
+    }
+
+    if ev.readable || ev.hangup {
+        let buf = std.bytes.Bytes.with_capacity(16384u64)
+        let f = std.os.from_raw(fd)
+        let n_res: i64 = try {
+            std.sys.Net.recv_upto(f, mut buf, 16384u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => -1i64,
+                _ => -2i64,
+            }
+        }
+        let _ = std.os.into_raw(move f)
+
+        if n_res == -1i64 {
+            return
+        }
+        if n_res < 0i64 {
+            drop_pair(mut r, mut poller, fd)
+            return
+        }
+        if n_res == 0i64 {
+            let .Some(me) = r.peers.remove(fd) else { return }
+            me.eof_in = true
+            let peer_fd = me.peer_fd
+            let peer_eof = match r.peers.lookup(peer_fd) {
+                .Some(p) => p.eof_in,
+                .None => true,
+            }
+            r.peers.insert(fd, move me)
+            shutdown_write_raw(peer_fd)
+            if peer_eof {
+                drop_pair(mut r, mut poller, fd)
+            }
+            return
+        }
+
+        let peer_fd = match r.peers.lookup(fd) {
+            .Some(p) => p.peer_fd,
+            .None => -1i32,
+        }
+        if peer_fd < 0i32 {
+            drop_pair(mut r, mut poller, fd)
+            return
+        }
+        let .Some(dst) = r.peers.remove(peer_fd) else {
+            drop_pair(mut r, mut poller, fd)
+            return
+        }
+        dst.outbox.push_bytes(buf.view_of())
+        r.peers.insert(peer_fd, move dst)
+        let _ = flush_outbox(mut r, mut poller, peer_fd)
+    }
+}
+
+pub fn TcpRelay.stop_all(mut r: TcpRelay) needs { std.sys.Net } {
+    let lkeys = r.listeners.keys_view()
+    let li: u64 = 0u64
+    while li < lkeys.len {
+        close_raw(lkeys[li])
+        li = li + 1u64
+    }
+    let pkeys = r.peers.keys_view()
+    let pi: u64 = 0u64
+    while pi < pkeys.len {
+        close_raw(pkeys[pi])
+        pi = pi + 1u64
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Extract dynamic tunnel TCP port from a `remotepairingd` log line containing
+/// "Got tunnel endpoint" (e.g., `... 192.0.2.42:51234` or `port=51234`).
+pub fn extract_tunnel_port(line: str) -> Option<u16> {
+    let low = t3_coredevice_relay.mdns.ascii_lower(line)
+    let marker_opt: Option<u64> = try {
+        .Some(low.find("got tunnel endpoint")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(marker) = marker_opt else { return .None }
+    let start = marker + 19u64
+    if start >= line.len() {
+        return .None
+    }
+
+    // Scan from the end backwards for `:<4-5 digits>` or `port[=:\s]<4-5 digits>`
+    let found: Option<u16> = .None
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 58u8 || b == 61u8 || b == 32u8 {
+            // Skip spaces after `:` or `=`
+            let j = i + 1u64
+            while j < line.len() && line.byte(j) == 32u8 {
+                j = j + 1u64
+            }
+            let dstart = j
+            while j < line.len() && is_digit(line.byte(j)) {
+                j = j + 1u64
+            }
+            let dlen = j - dstart
+            if dlen >= 4u64 && dlen <= 5u64 {
+                // Ensure preceding token is `:` or `port`
+                let valid_prefix = if b == 58u8 {
+                    true
+                } else {
+                    i >= 4u64 && low[(i - 4u64)..i] == "port"
+                }
+                if valid_prefix {
+                    let p_opt: Option<u64> = try {
+                        .Some(std.num.parse_u64(line[dstart..j])?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    if p_opt is .Some(p) {
+                        if p >= 1024u64 && p <= 65535u64 {
+                            found = .Some(p.to_u16())
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}

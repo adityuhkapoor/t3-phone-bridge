@@ -1,0 +1,68 @@
+namespace t3_phone_mcp.tests
+
+test "parse_endpoint_variants" {
+    let a = t3_phone_mcp.http.parse_endpoint("http://127.0.0.1:18100/", 8100u16)
+    assert(a.is_some())
+    if a is .Some(ep) {
+        assert(ep.host == "127.0.0.1")
+        assert(ep.port == 18100u16)
+    }
+
+    let b = t3_phone_mcp.http.parse_endpoint("localhost:8101", 8101u16)
+    assert(b.is_some())
+    if b is .Some(ep) {
+        assert(ep.host == "127.0.0.1")
+        assert(ep.port == 8101u16)
+    }
+
+    let c = t3_phone_mcp.http.parse_endpoint("", 8100u16)
+    assert(c.is_none())
+}
+
+test "compact_tools_schema_has_five_tools" {
+    let s = t3_phone_mcp.mcp.compact_tools_schema()
+    let parsed = try {
+        std.json.Value.parse(s)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    assert(parsed.is_array())
+    assert(parsed.len() == 5u64)
+}
+
+test "mcp_initialize_and_tools_list" {
+    provide { std.sys.Host } {
+        let client = t3_phone_mcp.bridge.BridgeClient.new()
+        let init_resp = t3_phone_mcp.mcp.handle_rpc_line(
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        )
+        assert(init_resp.is_some())
+        if init_resp is .Some(r) {
+            assert(r.contains("\"name\":\"t3-phone\""))
+            assert(r.contains("\"version\":\"5.0.0\""))
+        }
+
+        let list_resp = t3_phone_mcp.mcp.handle_rpc_line(
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        )
+        assert(list_resp.is_some())
+        if list_resp is .Some(r) {
+            assert(r.contains("phone_observe"))
+            assert(r.contains("phone_act"))
+            assert(r.contains("phone_batch"))
+            assert(r.contains("phone_status"))
+            assert(r.contains("phone_heal"))
+        }
+
+        let notif = t3_phone_mcp.mcp.handle_rpc_line(
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        )
+        assert(notif.is_none())
+
+        client.wda.close()
+        client.ctl.close()
+    }
+}

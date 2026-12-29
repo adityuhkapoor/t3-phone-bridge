@@ -1,0 +1,294 @@
+namespace t3_phone_mcp.mcp
+
+pub const SERVER_NAME: str = "t3-phone"
+pub const SERVER_VERSION: str = "5.0.0"
+
+pub const TOOLS_SCHEMA_JSON: str = r#"[
+  {
+    "name": "phone_observe",
+    "description": "Observe the live iPhone screen and/or accessibility elements in ONE call. Returns compact JSON metadata (pts, elements, ms) plus an inline JPEG image block (omitted when mode='elements' and elements are present).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["auto", "vision", "elements", "both"],
+          "description": "auto (default): elements + inline JPEG; vision: JPEG only; elements: accessibility tree only (0 vision tokens when available); both: force elements + JPEG."
+        },
+        "maxDim": {
+          "type": "integer",
+          "description": "Max image width/height in px (default 480)."
+        },
+        "quality": {
+          "type": "number",
+          "description": "JPEG quality 0.1..1.0 (default 0.55)."
+        }
+      }
+    }
+  },
+  {
+    "name": "phone_act",
+    "description": "Execute ONE iPhone UI action and return the post-action observation (elements + inline JPEG) in ONE tool call. Coordinates are in iOS points (from pts).",
+    "inputSchema": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["tap", "tap_ref", "tap_label", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "wait"]
+        },
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "ref": {"type": "string", "description": "Element ref from phone_observe (e.g. e3)"},
+        "label": {"type": "string", "description": "Element label/name substring for tap_label"},
+        "text": {"type": "string", "description": "Text to type for op='keys'"},
+        "fromX": {"type": "number"},
+        "fromY": {"type": "number"},
+        "toX": {"type": "number"},
+        "toY": {"type": "number"},
+        "duration": {"type": "number", "description": "Seconds for swipe/long_press"},
+        "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown)"},
+        "bundleId": {"type": "string", "description": "App bundle ID for launch/activate"},
+        "ms": {"type": "integer", "description": "Milliseconds for op='wait'"},
+        "observe": {
+          "type": "string",
+          "enum": ["auto", "vision", "elements", "both", "none"],
+          "description": "Post-action observation mode (default auto)"
+        },
+        "maxDim": {"type": "integer", "description": "Default 480"},
+        "quality": {"type": "number", "description": "Default 0.55"},
+        "settleMs": {"type": "integer", "description": "Wait before observing (default 250)"}
+      }
+    }
+  },
+  {
+    "name": "phone_batch",
+    "description": "Execute multiple iPhone UI steps in ONE round-trip (POST /wda/batch with automatic sequential fallback) and return a single inline post-batch observation.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, double_tap, long_press, swipe, keys, button, launch, activate, wait)."
+        },
+        "observe": {
+          "type": "string",
+          "enum": ["auto", "vision", "elements", "both", "none"],
+          "description": "Post-batch observation mode (default auto)"
+        },
+        "maxDim": {"type": "integer", "description": "Default 480"},
+        "quality": {"type": "number", "description": "Default 0.55"},
+        "settleMs": {"type": "integer", "description": "Wait before observing (default 250)"}
+      }
+    }
+  },
+  {
+    "name": "phone_status",
+    "description": "Return combined live status from the bridge control port (:8101/:18101) and WDA automation port (:8100/:18100).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "phone_heal",
+    "description": "Re-authorize / heal the iPhone automation session via POST /heal (pass interactive=true if Face ID / passcode prompt is needed).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "interactive": {
+          "type": "boolean",
+          "description": "Allow interactive Face ID/passcode auth prompt on phone (default false)"
+        }
+      }
+    }
+  }
+]"#
+
+pub fn compact_tools_schema() -> str {
+    try {
+        std.json.Value.parse(TOOLS_SCHEMA_JSON)?.encode()
+    } catch {
+        std.json.Bad { .. } => "[]"
+    }
+}
+
+priv fn encode_obs_content(obs: t3_phone_mcp.bridge.Observation) -> str {
+    let text_enc = std.json.encode(obs.text_json)
+    match obs.image_b64 {
+        .Some(b64) => {
+            let b64_enc = std.json.encode(b64)
+            let mime_enc = std.json.encode(obs.image_mime)
+            "[{\"type\":\"text\",\"text\":${text_enc}},{\"type\":\"image\",\"data\":${b64_enc},\"mimeType\":${mime_enc}}]"
+        }
+        .None => "[{\"type\":\"text\",\"text\":${text_enc}}]",
+    }
+}
+
+pub fn dispatch_tool_content(
+    mut client: t3_phone_mcp.bridge.BridgeClient,
+    name: str,
+    args: std.json.Value,
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match name {
+        "phone_observe" => {
+            let mode = t3_phone_mcp.bridge.jstr(args, "mode") ?? "auto"
+            let max_dim = t3_phone_mcp.bridge.ji64(args, "maxDim") ?? 480i64
+            let quality = t3_phone_mcp.bridge.jf64(args, "quality") ?? 0.55
+            let obs = t3_phone_mcp.bridge.observe(mut client, mode, max_dim, quality, "")
+            encode_obs_content(obs)
+        }
+        "phone_act" => {
+            let obs = t3_phone_mcp.bridge.act(mut client, args)
+            encode_obs_content(obs)
+        }
+        "phone_batch" => {
+            let obs = t3_phone_mcp.bridge.batch(mut client, args)
+            encode_obs_content(obs)
+        }
+        "phone_status" => {
+            let text = t3_phone_mcp.bridge.status(mut client)
+            "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]"
+        }
+        "phone_heal" => {
+            let interactive = t3_phone_mcp.bridge.jbool(args, "interactive") ?? false
+            let text = t3_phone_mcp.bridge.heal(mut client, interactive)
+            "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]"
+        }
+        _ => {
+            let err = "{\"ok\":false,\"error\":\"Unknown tool ${name}\"}"
+            "[{\"type\":\"text\",\"text\":${std.json.encode(err)}}]"
+        }
+    }
+}
+
+pub fn handle_rpc_line(
+    mut client: t3_phone_mcp.bridge.BridgeClient,
+    line: str,
+) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("Content-Length:") || trimmed.starts_with("Content-Type:") {
+        return .None
+    }
+    let msg = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => { return .None } }
+    if !msg.is_object() {
+        return .None
+    }
+
+    let .Some(method) = t3_phone_mcp.bridge.jstr(msg, "method") else { return .None }
+    let id_opt: Option<str> = match msg.get_view("id") {
+        .Some(iv) => .Some(iv.encode()),
+        .None => .None,
+    }
+    let id_json = id_opt ?? "null"
+
+    match method {
+        "initialize" => {
+            let proto = match msg.get_view("params") {
+                .Some(pv) => t3_phone_mcp.bridge.jstr(pv, "protocolVersion") ?? "2024-11-05",
+                .None => "2024-11-05",
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"${SERVER_NAME}\",\"version\":\"${SERVER_VERSION}\"}}}")
+        }
+        "notifications/initialized" | "notifications/cancelled" => .None,
+        "ping" => {
+            if id_opt.is_some() {
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{}}")
+            } else {
+                .None
+            }
+        }
+        "tools/list" => {
+            let schema = compact_tools_schema()
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"tools\":${schema}}}")
+        }
+        "tools/call" => {
+            let tool_name = match msg.get_view("params") {
+                .Some(pv) => t3_phone_mcp.bridge.jstr(pv, "name") ?? "",
+                .None => "",
+            }
+            let tool_args: std.json.Value = match msg.get_view("params") {
+                .Some(pv) => match pv.get_view("arguments") {
+                    .Some(av) => try { std.json.Value.parse(av.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                    .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                },
+                .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+            }
+            let content_json = dispatch_tool_content(mut client, tool_name, tool_args)
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"content\":${content_json}}}")
+        }
+        _ => {
+            if id_opt.is_some() {
+                let err_msg = std.json.encode("Method not found: ${method}")
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":-32601,\"message\":${err_msg}}}")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn write_line_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    try { std.sys.Stdio.write_out(buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn run_stdio_server(mut client: t3_phone_mcp.bridge.BridgeClient)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                if bytes_to_str_opt(pending) is .Some(tail) {
+                    if handle_rpc_line(mut client, tail) is .Some(resp) {
+                        let _ = write_line_stdout(resp)
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+
+        while true {
+            let nl_idx: Option<u64> = .None
+            let view = pending.view_of()
+            let i: u64 = 0u64
+            while i < view.len {
+                if view[i] == 10u8 {
+                    nl_idx = .Some(i)
+                    break
+                }
+                i = i + 1u64
+            }
+            let .Some(pos) = nl_idx else { break }
+            let line_bytes = std.bytes.Bytes.with_capacity(pos)
+            if pos > 0u64 {
+                line_bytes.push_bytes(view[0u64..pos])
+            }
+            pending.consume(pos + 1u64)
+
+            if bytes_to_str_opt(line_bytes) is .Some(line_str) {
+                if handle_rpc_line(mut client, line_str) is .Some(resp) {
+                    let _ = write_line_stdout(resp)
+                }
+            }
+        }
+    }
+}

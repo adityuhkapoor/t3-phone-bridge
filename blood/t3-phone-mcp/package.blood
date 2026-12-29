@@ -1,0 +1,5 @@
+Package {
+    name: "t3_phone_mcp"
+    version: "5.0.0"
+    entry: "t3_phone_mcp.main"
+}

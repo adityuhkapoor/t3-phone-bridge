@@ -1,0 +1,399 @@
+namespace t3_coredevice_relay.mdns
+
+pub const QTYPE_PTR: u16 = 12u16
+pub const QTYPE_TXT: u16 = 16u16
+pub const QTYPE_SRV: u16 = 33u16
+pub const REMOTEPAIRING_SERVICE: str = "_remotepairing._tcp.local"
+
+pub struct SrvRecord {
+    port: u16,
+    target: str,
+}
+
+pub struct ParsedRecords {
+    ptr_targets: Vec<str>,
+    srv_by_name: Map<str, SrvRecord>,
+    txt_by_name: Map<str, Vec<str>>,
+}
+
+pub struct DiscoveredService {
+    instance_name: str,
+    port: u16,
+    target_host: str,
+    txt_records: Vec<str>,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn encode_dns_name(name: str, mut out: std.bytes.Bytes) {
+    let trimmed = if name.ends_with(".") { name[0u64..(name.len() - 1u64)].clone() } else { name.clone() }
+    let labels = trimmed.split(".")
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let lbl = labels[i]
+        if !lbl.is_empty() {
+            let n = if lbl.len() > 63u64 { 63u64 } else { lbl.len() }
+            out.push_byte(n.to_u8())
+            let j: u64 = 0u64
+            while j < n {
+                out.push_byte(lbl.byte(j))
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    out.push_byte(0u8)
+}
+
+pub fn build_query(tx_id: u16, qname: str, qtype: u16) -> std.bytes.Bytes {
+    let pkt = std.bytes.Bytes.with_capacity(64u64 + qname.len())
+    pkt.push_u16_be(tx_id)
+    // Flags=0x0000, QDCOUNT=1, AN/NS/AR=0
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(1u16)
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0u16)
+    encode_dns_name(qname, mut pkt)
+    pkt.push_u16_be(qtype)
+    // QCLASS = IN (0x0001) | QU unicast-response bit (0x8000) -> 0x8001
+    pkt.push_u16_be(0x8001u16)
+    pkt
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > data.len {
+        return .None
+    }
+    let hi = data[off].to_u16() << 8u16
+    let lo = data[off + 1u64].to_u16()
+    .Some(hi | lo)
+}
+
+pub fn decode_dns_name(data: [u8], start_off: u64) -> Option<(str, u64)> {
+    let labels: Vec<str> = []
+    let off = start_off
+    let jumped = false
+    let return_off = start_off
+    let steps: u64 = 0u64
+
+    while off < data.len && steps < 128u64 {
+        steps = steps + 1u64
+        let len_b = data[off]
+        if len_b == 0u8 {
+            if !jumped {
+                return_off = off + 1u64
+            }
+            return .Some((std.text.join(labels, "."), return_off))
+        }
+        if (len_b & 0xC0u8) == 0xC0u8 {
+            if off + 1u64 >= data.len {
+                return .None
+            }
+            let ptr = (((len_b & 0x3Fu8).to_u64()) << 8u64) | data[off + 1u64].to_u64()
+            if !jumped {
+                return_off = off + 2u64
+                jumped = true
+            }
+            off = ptr
+        } else {
+            let label_len = len_b.to_u64()
+            off = off + 1u64
+            if off + label_len > data.len {
+                return .None
+            }
+            let lb = std.bytes.Bytes.with_capacity(label_len)
+            lb.push_bytes(data[off..(off + label_len)])
+            let lstr = try { lb.to_str()? } catch { std.Malformed { .. } => "" }
+            labels.push(lstr)
+            off = off + label_len
+        }
+    }
+    .None
+}
+
+pub fn ParsedRecords.empty() -> ParsedRecords {
+    ParsedRecords {
+        ptr_targets: [],
+        srv_by_name: Map.new(),
+        txt_by_name: Map.new(),
+    }
+}
+
+pub fn parse_response(data: [u8]) -> ParsedRecords {
+    let res = ParsedRecords.empty()
+    if data.len < 12u64 {
+        return res
+    }
+    let qd = (read_u16_be(data, 4u64) ?? 0u16).to_u64()
+    let an = (read_u16_be(data, 6u64) ?? 0u16).to_u64()
+    let ns = (read_u16_be(data, 8u64) ?? 0u16).to_u64()
+    let ar = (read_u16_be(data, 10u64) ?? 0u16).to_u64()
+
+    let off: u64 = 12u64
+    let qi: u64 = 0u64
+    while qi < qd {
+        let .Some((_name, next)) = decode_dns_name(data, off) else { return res }
+        off = next + 4u64
+        if off > data.len {
+            return res
+        }
+        qi = qi + 1u64
+    }
+
+    let total_rr = an + ns + ar
+    let ri: u64 = 0u64
+    while ri < total_rr {
+        let .Some((rr_name, after_name)) = decode_dns_name(data, off) else { break }
+        if after_name + 10u64 > data.len {
+            break
+        }
+        let rr_type = read_u16_be(data, after_name) ?? 0u16
+        let rd_len = (read_u16_be(data, after_name + 8u64) ?? 0u16).to_u64()
+        let rdata_start = after_name + 10u64
+        let rdata_end = rdata_start + rd_len
+        if rdata_end > data.len {
+            break
+        }
+
+        let key = ascii_lower(rr_name)
+        if rr_type == QTYPE_PTR {
+            if decode_dns_name(data, rdata_start) is .Some((target, _)) {
+                res.ptr_targets.push(target)
+            }
+        } else if rr_type == QTYPE_SRV {
+            if rd_len >= 6u64 {
+                if read_u16_be(data, rdata_start + 4u64) is .Some(port) {
+                    if decode_dns_name(data, rdata_start + 6u64) is .Some((target, _)) {
+                        res.srv_by_name.insert(key, SrvRecord { port: port, target: target })
+                    }
+                }
+            }
+        } else if rr_type == QTYPE_TXT {
+            let txts: Vec<str> = []
+            let pos = rdata_start
+            while pos < rdata_end {
+                let slen = data[pos].to_u64()
+                pos = pos + 1u64
+                if pos + slen > rdata_end {
+                    break
+                }
+                if slen > 0u64 {
+                    let tb = std.bytes.Bytes.with_capacity(slen)
+                    tb.push_bytes(data[pos..(pos + slen)])
+                    let tstr = try { tb.to_str()? } catch { std.Malformed { .. } => "" }
+                    if !tstr.is_empty() {
+                        txts.push(tstr)
+                    }
+                }
+                pos = pos + slen
+            }
+            if !txts.is_empty() {
+                res.txt_by_name.insert(key, move txts)
+            }
+        }
+
+        off = rdata_end
+        ri = ri + 1u64
+    }
+    res
+}
+
+priv fn merge_records(mut dst: ParsedRecords, src: ParsedRecords) {
+    let i: u64 = 0u64
+    while i < src.ptr_targets.len() {
+        dst.ptr_targets.push(src.ptr_targets[i].clone())
+        i = i + 1u64
+    }
+    let skeys = src.srv_by_name.keys_view()
+    let si: u64 = 0u64
+    while si < skeys.len {
+        let k = skeys[si]
+        if src.srv_by_name.lookup(k) is .Some(v) {
+            dst.srv_by_name.insert(k.clone(), v)
+        }
+        si = si + 1u64
+    }
+    let tkeys = src.txt_by_name.keys_view()
+    let ti: u64 = 0u64
+    while ti < tkeys.len {
+        let k = tkeys[ti]
+        if src.txt_by_name.lookup(k) is .Some(v) {
+            dst.txt_by_name.insert(k.clone(), v)
+        }
+        ti = ti + 1u64
+    }
+}
+
+priv fn wait_udp_readable(raw_fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !reg_ok {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return false
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn send_unicast_query(
+    device_ip: str,
+    qname: str,
+    qtype: u16,
+    timeout_ms: u64,
+) -> ParsedRecords needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let merged = ParsedRecords.empty()
+    let target_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(device_ip, 5353u16)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(target) = target_opt else { return merged }
+
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else { return merged }
+    let raw_fd = std.os.into_raw(move fd)
+
+    let tx_id = ((std.sys.Clock.now() & 0x7FFFu64) + 1u64).to_u16()
+    let query = build_query(tx_id, qname, qtype)
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let attempts: u64 = 0u64
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while std.sys.Clock.now() < deadline_ns {
+        if attempts < 3u64 {
+            attempts = attempts + 1u64
+            let f = std.os.from_raw(raw_fd)
+            let _ = try { std.sys.Net.send_to(f, target, query.view_of())?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
+            let _ = std.os.into_raw(move f)
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64
+        let wait_ms = if rem_ms > 600u64 { 600u64 } else if rem_ms < 50u64 { 50u64 } else { rem_ms }
+        if wait_udp_readable(raw_fd, wait_ms) {
+            rx.clear()
+            let f = std.os.from_raw(raw_fd)
+            let got = try {
+                let info = std.sys.Net.recv_from(f, mut rx, 4096u64)?
+                info.len
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            let _ = std.os.into_raw(move f)
+            if got > 12u64 {
+                merge_records(mut merged, parse_response(rx.view_of()))
+                if !merged.ptr_targets.is_empty() || merged.srv_by_name.len() > 0u64 || merged.txt_by_name.len() > 0u64 {
+                    // Drain any immediate follow-up datagram within 120ms
+                    if wait_udp_readable(raw_fd, 120u64) {
+                        rx.clear()
+                        let f2 = std.os.from_raw(raw_fd)
+                        let got2 = try {
+                            let info2 = std.sys.Net.recv_from(f2, mut rx, 4096u64)?
+                            info2.len
+                        } catch {
+                            std.sys.IoError { .. } => 0u64
+                        }
+                        let _ = std.os.into_raw(move f2)
+                        if got2 > 12u64 {
+                            merge_records(mut merged, parse_response(rx.view_of()))
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let close_f = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move close_f)
+    merged
+}
+
+pub fn discover_remotepairing(
+    device_ip: str,
+    timeout_sec: u64,
+) -> Option<DiscoveredService> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let t_ms = if timeout_sec < 1u64 { 1000u64 } else { timeout_sec * 1000u64 }
+    let records = send_unicast_query(device_ip, REMOTEPAIRING_SERVICE, QTYPE_PTR, t_ms)
+
+    let suffix = ".${REMOTEPAIRING_SERVICE}"
+    let found_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < records.ptr_targets.len() {
+        let cand = records.ptr_targets[i]
+        if ascii_lower(cand).ends_with(suffix) {
+            found_opt = .Some(cand.clone())
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(full_instance) = found_opt else { return .None }
+
+    let key = ascii_lower(full_instance)
+    let follow_ms = if t_ms > 2000u64 { 2000u64 } else { t_ms }
+    if !records.srv_by_name.contains(key) {
+        let srv_rec = send_unicast_query(device_ip, full_instance, QTYPE_SRV, follow_ms)
+        merge_records(mut records, srv_rec)
+    }
+    if !records.txt_by_name.contains(key) {
+        let txt_rec = send_unicast_query(device_ip, full_instance, QTYPE_TXT, follow_ms)
+        merge_records(mut records, txt_rec)
+    }
+
+    let inst_len = full_instance.len() - suffix.len()
+    let instance_name = full_instance[0u64..inst_len].clone()
+    let port: u16 = match records.srv_by_name.lookup(key) {
+        .Some(sr) => sr.port,
+        .None => 49152u16,
+    }
+    let target_host: str = match records.srv_by_name.lookup(key) {
+        .Some(sr) => sr.target,
+        .None => "remotepairing-relay.local",
+    }
+    let txts: Vec<str> = records.txt_by_name.lookup(key) ?? []
+
+    .Some(DiscoveredService {
+        instance_name: instance_name,
+        port: port,
+        target_host: target_host,
+        txt_records: txts,
+    })
+}

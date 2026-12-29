@@ -79,9 +79,9 @@ fn infer_action(path: &str) -> Option<&'static str> {
         return Some("launch");
     }
     path.rsplit('/').find_map(|segment| match segment {
-        "screenshot" => Some("screenshot"),
-        "source" => Some("source"),
-        "tap" | "actions" => Some("tap"),
+        "screenshot" | "screenshot.jpg" => Some("screenshot"),
+        "source" | "elements" | "screen" => Some("source"),
+        "tap" | "actions" | "batch" => Some("tap"),
         "drag" | "dragfromtoforduration" => Some("swipe"),
         "keys" => Some("type"),
         "homescreen" | "pressButton" => Some("home"),
@@ -276,8 +276,12 @@ mod tests {
     fn recognizes_wda_actions_and_skips_polling() {
         for (path, action) in [
             ("/screenshot", "screenshot"),
+            ("/screenshot.jpg", "screenshot"),
             ("/source", "source"),
+            ("/elements", "source"),
+            ("/wda/screen", "source"),
             ("/wda/tap/0", "tap"),
+            ("/wda/batch", "tap"),
             ("/actions", "tap"),
             ("/wda/drag", "swipe"),
             ("/wda/dragfromtoforduration", "swipe"),

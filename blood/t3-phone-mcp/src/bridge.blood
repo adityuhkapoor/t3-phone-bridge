@@ -1,0 +1,892 @@
+namespace t3_phone_mcp.bridge
+
+pub struct CachedElement {
+    ref_id: str,
+    label: str,
+    name: str,
+    cx: f64,
+    cy: f64,
+}
+
+pub struct Observation {
+    text_json: str,
+    image_b64: Option<str>,
+    image_mime: str,
+}
+
+pub struct BridgeClient {
+    wda: t3_phone_mcp.http.Conn,
+    ctl: t3_phone_mcp.http.Conn,
+    explicit_env: bool,
+    pts_w: i64,
+    pts_h: i64,
+    elements_json: str,
+    elements: Vec<CachedElement>,
+    has_batch_endpoint: bool,
+    seq: u64,
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_f64() {
+            .Some(f) => .Some(f),
+            .None => match fv.as_i64() {
+                .Some(n) => .Some(n.to_f64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+pub fn ji64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_i64() {
+            .Some(n) => .Some(n),
+            .None => match fv.as_f64() {
+                .Some(f) => .Some(f.to_i64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn fmt_q(q: f64) -> str {
+    let clamped = if q < 0.1 { 0.1 } else if q > 1.0 { 1.0 } else { q }
+    let pct = (clamped * 100.0 + 0.5).to_i64()
+    if pct >= 100i64 {
+        return "1.0"
+    }
+    let tens = pct / 10i64
+    let ones = pct % 10i64
+    "0.${tens}${ones}"
+}
+
+priv fn fmt_num(x: f64) -> str {
+    let scaled = (x * 100.0 + (if x >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    let neg = scaled < 0i64
+    let abs_v = if neg { -scaled } else { scaled }
+    let whole = abs_v / 100i64
+    let frac = abs_v % 100i64
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0i64 {
+        "${prefix}${whole}"
+    } else if frac < 10i64 {
+        "${prefix}${whole}.0${frac}"
+    } else {
+        "${prefix}${whole}.${frac}"
+    }
+}
+
+priv fn discover_endpoints() -> (t3_phone_mcp.http.Endpoint, t3_phone_mcp.http.Endpoint, bool)
+    needs { std.sys.Env, std.sys.Net }
+{
+    let env_wda: Option<t3_phone_mcp.http.Endpoint> = match std.sys.Env.var("T3_PHONE_WDA_URL") {
+        .Some(raw) => t3_phone_mcp.http.parse_endpoint(raw, 8100u16),
+        .None => .None,
+    }
+    let env_ctl: Option<t3_phone_mcp.http.Endpoint> = match std.sys.Env.var("T3_PHONE_CTL_URL") {
+        .Some(raw) => t3_phone_mcp.http.parse_endpoint(raw, 8101u16),
+        .None => .None,
+    }
+    if env_wda.is_some() || env_ctl.is_some() {
+        let wda = env_wda ?? t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: 8100u16 }
+        let ctl = env_ctl ?? t3_phone_mcp.http.Endpoint { host: wda.host.clone(), port: wda.port + 1u16 }
+        return (wda, ctl, true)
+    }
+
+    let local_wda = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: 8100u16 }
+    let local_ctl = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: 8101u16 }
+    if t3_phone_mcp.http.probe_tcp(local_wda, 120i64) || t3_phone_mcp.http.probe_tcp(local_ctl, 120i64) {
+        return (local_wda, local_ctl, false)
+    }
+
+    let tunnel_wda = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: 18100u16 }
+    let tunnel_ctl = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: 18101u16 }
+    if t3_phone_mcp.http.probe_tcp(tunnel_wda, 150i64) || t3_phone_mcp.http.probe_tcp(tunnel_ctl, 150i64) {
+        return (tunnel_wda, tunnel_ctl, false)
+    }
+
+    (local_wda, local_ctl, false)
+}
+
+pub fn BridgeClient.new() -> BridgeClient needs { std.sys.Env, std.sys.Net } {
+    let (wda_ep, ctl_ep, explicit) = discover_endpoints()
+    BridgeClient {
+        wda: t3_phone_mcp.http.Conn.new(wda_ep),
+        ctl: t3_phone_mcp.http.Conn.new(ctl_ep),
+        explicit_env: explicit,
+        pts_w: 0i64,
+        pts_h: 0i64,
+        elements_json: "[]",
+        elements: [],
+        has_batch_endpoint: true,
+        seq: 0u64,
+    }
+}
+
+priv fn reprobe_if_auto(mut b: BridgeClient) needs { std.sys.Env, std.sys.Net } {
+    if b.explicit_env {
+        return
+    }
+    let (wda_ep, ctl_ep, _) = discover_endpoints()
+    if wda_ep.port != b.wda.ep.port || wda_ep.host != b.wda.ep.host {
+        b.wda.close()
+        b.wda = t3_phone_mcp.http.Conn.new(wda_ep)
+    }
+    if ctl_ep.port != b.ctl.ep.port || ctl_ep.host != b.ctl.ep.host {
+        b.ctl.close()
+        b.ctl = t3_phone_mcp.http.Conn.new(ctl_ep)
+    }
+}
+
+priv fn wda_req(
+    mut b: BridgeClient,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Option<t3_phone_mcp.http.HttpResponse>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.wda.request(method, path, body, timeout_ms) is .Some(resp) {
+        return .Some(resp)
+    }
+    reprobe_if_auto(mut b)
+    b.wda.request(method, path, body, timeout_ms)
+}
+
+priv fn ctl_req(
+    mut b: BridgeClient,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Option<t3_phone_mcp.http.HttpResponse>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.ctl.request(method, path, body, timeout_ms) is .Some(resp) {
+        return .Some(resp)
+    }
+    reprobe_if_auto(mut b)
+    b.ctl.request(method, path, body, timeout_ms)
+}
+
+priv fn update_pts_from_wda_status(mut b: BridgeClient, val: std.json.Value) {
+    let root = match val.get_view("value") {
+        .Some(v) if v.is_object() => try { std.json.Value.parse(v.encode())? } catch { std.json.Bad { .. } => val },
+        _ => val,
+    }
+    match root.get_view("windowSize") {
+        .Some(ws) => {
+            if ji64(ws, "width") is .Some(w) {
+                if ji64(ws, "height") is .Some(h) {
+                    if w > 0i64 && h > 0i64 {
+                        b.pts_w = w
+                        b.pts_h = h
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn ensure_pts(mut b: BridgeClient)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.pts_w > 0i64 && b.pts_h > 0i64 {
+        return
+    }
+    if wda_req(mut b, "GET", "/status", "", 3000u64) is .Some(resp) {
+        if resp.status == 200u16 {
+            let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?) } catch { std.json.Bad { .. } => Option.None }
+            if parsed_opt is .Some(val) {
+                update_pts_from_wda_status(mut b, val)
+            }
+        }
+    }
+}
+
+priv fn parse_elements_cache(mut b: BridgeClient, val: std.json.Value) -> bool {
+    let arr_opt: Option<std.json.Value> = if val.is_array() {
+        .Some(val.clone())
+    } else if val.is_object() {
+        match val.get_view("elements") {
+            .Some(ev) if ev.is_array() => try { .Some(std.json.Value.parse(ev.encode())?) } catch { std.json.Bad { .. } => .None },
+            _ => match val.get_view("value") {
+                .Some(vv) if vv.is_array() => try { .Some(std.json.Value.parse(vv.encode())?) } catch { std.json.Bad { .. } => .None },
+                .Some(vv) if vv.is_object() => match vv.get_view("elements") {
+                    .Some(ev2) if ev2.is_array() => try { .Some(std.json.Value.parse(ev2.encode())?) } catch { std.json.Bad { .. } => .None },
+                    _ => .None,
+                },
+                _ => .None,
+            },
+        }
+    } else {
+        .None
+    }
+
+    let .Some(arr) = arr_opt else {
+        return false
+    }
+
+    let next_elems: Vec<CachedElement> = []
+    let n = arr.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arr.at_view(i) is .Some(item) {
+            let ref_id = jstr(item, "ref") ?? jstr(item, "id") ?? "e${i + 1u64}"
+            let label = jstr(item, "label") ?? jstr(item, "title") ?? jstr(item, "text") ?? ""
+            let name = jstr(item, "name") ?? ""
+            let cx: f64 = match jf64(item, "cx") {
+                .Some(v) => v,
+                .None => match jf64(item, "x") {
+                    .Some(x) => {
+                        let w = jf64(item, "w") ?? jf64(item, "width") ?? 0.0
+                        x + w * 0.5
+                    }
+                    .None => match item.get_view("frame") {
+                        .Some(fr) if fr.is_array() && fr.len() >= 4u64 => {
+                            let x0 = match fr.at_view(0u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                            let w0 = match fr.at_view(2u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                            x0 + w0 * 0.5
+                        }
+                        .Some(fr) if fr.is_object() => {
+                            let x0 = jf64(fr, "x") ?? 0.0
+                            let w0 = jf64(fr, "width") ?? jf64(fr, "w") ?? 0.0
+                            x0 + w0 * 0.5
+                        }
+                        _ => 0.0,
+                    },
+                },
+            }
+            let cy: f64 = match jf64(item, "cy") {
+                .Some(v) => v,
+                .None => match jf64(item, "y") {
+                    .Some(y) => {
+                        let h = jf64(item, "h") ?? jf64(item, "height") ?? 0.0
+                        y + h * 0.5
+                    }
+                    .None => match item.get_view("frame") {
+                        .Some(fr) if fr.is_array() && fr.len() >= 4u64 => {
+                            let y0 = match fr.at_view(1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                            let h0 = match fr.at_view(3u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                            y0 + h0 * 0.5
+                        }
+                        .Some(fr) if fr.is_object() => {
+                            let y0 = jf64(fr, "y") ?? 0.0
+                            let h0 = jf64(fr, "height") ?? jf64(fr, "h") ?? 0.0
+                            y0 + h0 * 0.5
+                        }
+                        _ => 0.0,
+                    },
+                },
+            }
+            next_elems.push(CachedElement {
+                ref_id: ref_id,
+                label: label,
+                name: name,
+                cx: cx,
+                cy: cy,
+            })
+        }
+        i = i + 1u64
+    }
+
+    b.elements = next_elems
+    b.elements_json = arr.encode()
+    true
+}
+
+priv fn fetch_elements(mut b: BridgeClient) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if wda_req(mut b, "GET", "/elements", "", 3000u64) is .Some(resp) {
+        if resp.status == 200u16 {
+            let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?) } catch { std.json.Bad { .. } => Option.None }
+            if parsed_opt is .Some(val) {
+                if val.is_object() {
+                    if val.get_view("pts") is .Some(pv) {
+                        if pv.is_array() && pv.len() >= 2u64 {
+                            let w = match pv.at_view(0u64) { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+                            let h = match pv.at_view(1u64) { .Some(y) => y.as_i64() ?? 0i64, .None => 0i64 }
+                            if w > 0i64 && h > 0i64 {
+                                b.pts_w = w
+                                b.pts_h = h
+                            }
+                        }
+                    }
+                }
+                return parse_elements_cache(mut b, val)
+            }
+        }
+    }
+    false
+}
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8
+}
+
+priv fn transcode_png_to_jpeg(
+    mut b: BridgeClient,
+    png_bytes: [u8],
+    max_dim: i64,
+    quality: f64,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    b.seq = b.seq + 1u64
+    let pid = std.sys.Process.pid()
+    let tmp = std.sys.temp_dir()
+    let in_path = "${tmp}/t3-phone-mcp-${pid}-${b.seq}.png"
+    let out_path = "${tmp}/t3-phone-mcp-${pid}-${b.seq}.jpg"
+
+    let png_vec: Vec<u8> = Vec.with_capacity(png_bytes.len)
+    let i: u64 = 0u64
+    while i < png_bytes.len {
+        png_vec.push(png_bytes[i])
+        i = i + 1u64
+    }
+
+    let wrote = try {
+        std.sys.Fs.write(in_path, png_vec)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return .None
+    }
+
+    let q_clamped = if quality < 0.1 { 0.1 } else if quality > 1.0 { 1.0 } else { quality }
+    let qscale_i = (2.0 + (1.0 - q_clamped) * 18.0 + 0.5).to_i64()
+    let qscale = if qscale_i < 2i64 { 2i64 } else if qscale_i > 25i64 { 25i64 } else { qscale_i }
+    let md = if max_dim < 120i64 { 120i64 } else if max_dim > 2048i64 { 2048i64 } else { max_dim }
+
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, in_path)
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, "scale='min(${md},iw)':'min(${md},ih)':force_original_aspect_ratio=decrease")
+    std.sys.arg(mut cmd, "-q:v")
+    std.sys.arg(mut cmd, "${qscale}")
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, out_path)
+    std.sys.timeout(mut cmd, 8_000_000_000u64)
+
+    let ok = try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let jpg_opt: Option<Vec<u8>> = if ok {
+        try { .Some(std.sys.Fs.read(out_path)?) } catch { std.sys.IoError { .. } => .None }
+    } else {
+        .None
+    }
+
+    let _ = try { std.sys.Fs.remove(in_path)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    let _ = try { std.sys.Fs.remove(out_path)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+
+    match jpg_opt {
+        .Some(v) => if is_jpeg(v.view_of()) { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn fetch_image(
+    mut b: BridgeClient,
+    max_dim: i64,
+    quality: f64,
+) -> Option<(str, str, str)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // 1. Check ReplayKit :ctl/frame.jpg if fresh (<= 2500ms old)
+    if ctl_req(mut b, "GET", "/frame.jpg", "", 1000u64) is .Some(fr) {
+        if fr.status == 200u16 && is_jpeg(fr.body.view_of()) {
+            let now_ms = std.time.wall_ns() / 1_000_000i64
+            let age_ms = if fr.frame_ts_ms > 0i64 { now_ms - fr.frame_ts_ms } else { 999999i64 }
+            if age_ms >= -5000i64 && age_ms <= 2500i64 {
+                let b64 = std.enc.base64_str(fr.body.view_of(), std.enc.Base64.Standard)
+                return .Some((b64, "image/jpeg", "replaykit"))
+            }
+        }
+    }
+
+    // 2. Try v5 fast JPEG endpoint: GET /screenshot.jpg?maxDim=<maxDim>&q=<quality>
+    let q_str = fmt_q(quality)
+    let jpg_path = "/screenshot.jpg?maxDim=${max_dim}&q=${q_str}"
+    if wda_req(mut b, "GET", jpg_path, "", 8000u64) is .Some(sr) {
+        if sr.status == 200u16 && is_jpeg(sr.body.view_of()) {
+            let b64 = std.enc.base64_str(sr.body.view_of(), std.enc.Base64.Standard)
+            return .Some((b64, "image/jpeg", "screenshot.jpg"))
+        }
+    }
+
+    // 3. Fallback for v4.1 iOS: GET /screenshot -> base64 PNG -> downscale via ffmpeg-blood
+    if wda_req(mut b, "GET", "/screenshot", "", 10000u64) is .Some(pr) {
+        if pr.status == 200u16 {
+            let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse_bytes(pr.body.view_of())?) } catch { std.json.Bad { .. } => Option.None }
+            if parsed_opt is .Some(val) {
+                if jstr(val, "value") is .Some(png_b64) {
+                    if !png_b64.is_empty() {
+                        let png_vec_opt: Option<Vec<u8>> = try {
+                            Option.Some(std.enc.base64_decode_vec(png_b64, std.enc.Base64.Standard)?)
+                        } catch {
+                            std.Malformed { .. } => Option.None
+                        }
+                        if png_vec_opt is .Some(png_vec) {
+                            if transcode_png_to_jpeg(mut b, png_vec.view_of(), max_dim, quality) is .Some(jpg_vec) {
+                                let jb64 = std.enc.base64_str(jpg_vec.view_of(), std.enc.Base64.Standard)
+                                return .Some((jb64, "image/jpeg", "screenshot+ffmpeg"))
+                            }
+                        }
+                        return .Some((png_b64, "image/png", "screenshot.png"))
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+pub fn observe(
+    mut b: BridgeClient,
+    mode: str,
+    max_dim: i64,
+    quality: f64,
+    extra_prefix_kv: str,
+) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t0 = std.time.Timer.start()
+    ensure_pts(mut b)
+
+    let want_elements = mode == "elements" || mode == "auto" || mode == "both"
+    let got_elements = if want_elements { fetch_elements(mut b) } else { false }
+    let elems_json = if got_elements { b.elements_json.clone() } else { "[]" }
+    let elems_nonempty = got_elements && !b.elements.is_empty()
+
+    let want_image = if mode == "elements" && elems_nonempty {
+        false
+    } else {
+        mode == "vision" || mode == "auto" || mode == "both" || mode == "elements"
+    }
+
+    let img_b64: Option<str> = .None
+    let img_mime = "image/jpeg"
+    let img_src = "none"
+
+    if want_image {
+        if fetch_image(mut b, max_dim, quality) is .Some((b64, mime, src)) {
+            img_b64 = .Some(b64)
+            img_mime = mime
+            img_src = src
+        }
+    }
+
+    let ms = t0.elapsed_ms()
+    let prefix = if extra_prefix_kv.is_empty() { "" } else { "${extra_prefix_kv}," }
+    let text = "{${prefix}\"pts\":[${b.pts_w},${b.pts_h}],\"elements\":${elems_json},\"img\":\"${img_src}\",\"ms\":${ms}}"
+    Observation {
+        text_json: text,
+        image_b64: img_b64,
+        image_mime: img_mime,
+    }
+}
+
+priv fn resolve_ref(mut b: BridgeClient, ref_id: str) -> Option<(f64, f64)>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.elements.is_empty() {
+        let _ = fetch_elements(mut b)
+    }
+    let i: u64 = 0u64
+    while i < b.elements.len() {
+        let el = b.elements[i]
+        if el.ref_id == ref_id {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn resolve_label(mut b: BridgeClient, needle: str) -> Option<(f64, f64)>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.elements.is_empty() {
+        let _ = fetch_elements(mut b)
+    }
+    let low = t3_phone_mcp.http.ascii_lower(needle)
+    // Exact match first
+    let i: u64 = 0u64
+    while i < b.elements.len() {
+        let el = b.elements[i]
+        if t3_phone_mcp.http.ascii_lower(el.label) == low || t3_phone_mcp.http.ascii_lower(el.name) == low {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    // Substring fallback
+    let j: u64 = 0u64
+    while j < b.elements.len() {
+        let el = b.elements[j]
+        if t3_phone_mcp.http.ascii_lower(el.label).contains(low) || t3_phone_mcp.http.ascii_lower(el.name).contains(low) {
+            return .Some((el.cx, el.cy))
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+priv fn exec_single_wda_op(
+    mut b: BridgeClient,
+    args: std.json.Value,
+) -> (bool, str)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let .Some(op) = jstr(args, "op") else {
+        return (false, "missing op")
+    }
+
+    if op == "wait" {
+        let ms_raw = ji64(args, "ms") ?? 250i64
+        let ms = if ms_raw < 0i64 { 0i64 } else if ms_raw > 30000i64 { 30000i64 } else { ms_raw }
+        if ms > 0i64 {
+            std.time.sleep(std.time.millis(ms))
+        }
+        return (true, "ok")
+    }
+
+    if op == "tap" || op == "tap_ref" || op == "tap_label" || op == "double_tap" || op == "long_press" {
+        let coords: Option<(f64, f64)> = if op == "tap_ref" {
+            let .Some(r) = jstr(args, "ref") else { return (false, "missing ref") }
+            resolve_ref(mut b, r)
+        } else if op == "tap_label" {
+            let .Some(lbl) = jstr(args, "label") else { return (false, "missing label") }
+            resolve_label(mut b, lbl)
+        } else {
+            let .Some(x) = jf64(args, "x") else { return (false, "missing x") }
+            let .Some(y) = jf64(args, "y") else { return (false, "missing y") }
+            .Some((x, y))
+        }
+        let .Some((x, y)) = coords else {
+            return (false, "element not found for ${op}")
+        }
+
+        if op == "double_tap" {
+            if b.has_batch_endpoint {
+                let batch_body = "{\"steps\":[{\"op\":\"tap\",\"x\":${fmt_num(x)},\"y\":${fmt_num(y)}},{\"op\":\"wait\",\"ms\":60},{\"op\":\"tap\",\"x\":${fmt_num(x)},\"y\":${fmt_num(y)}}]}"
+                if wda_req(mut b, "POST", "/wda/batch", batch_body, 10000u64) is .Some(br) {
+                    if br.status >= 200u16 && br.status < 300u16 {
+                        return (true, "ok")
+                    }
+                    if br.status == 404u16 {
+                        b.has_batch_endpoint = false
+                    }
+                }
+            }
+            let payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)}}"
+            let r1 = wda_req(mut b, "POST", "/wda/tap/0", payload, 8000u64)
+            std.time.sleep(std.time.millis(60i64))
+            let r2 = wda_req(mut b, "POST", "/wda/tap/0", payload, 8000u64)
+            match (r1, r2) {
+                (.Some(a), .Some(c)) if a.status < 400u16 && c.status < 400u16 => { return (true, "ok") }
+                _ => { return (false, "double_tap failed") }
+            }
+        }
+
+        let dur = if op == "long_press" {
+            jf64(args, "duration") ?? 0.8
+        } else {
+            jf64(args, "duration") ?? 0.05
+        }
+        let payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)},\"duration\":${fmt_num(dur)}}"
+        match wda_req(mut b, "POST", "/wda/tap/0", payload, 8000u64) {
+            .Some(r) if r.status < 400u16 => (true, "ok"),
+            .Some(r) => (false, "http ${r.status}"),
+            .None => (false, "wda unreachable"),
+        }
+    } else if op == "swipe" {
+        let .Some(fx) = jf64(args, "fromX") else { return (false, "missing fromX") }
+        let .Some(fy) = jf64(args, "fromY") else { return (false, "missing fromY") }
+        let .Some(tx) = jf64(args, "toX") else { return (false, "missing toX") }
+        let .Some(ty) = jf64(args, "toY") else { return (false, "missing toY") }
+        let dur = jf64(args, "duration") ?? 0.3
+        let payload = "{\"fromX\":${fmt_num(fx)},\"fromY\":${fmt_num(fy)},\"toX\":${fmt_num(tx)},\"toY\":${fmt_num(ty)},\"duration\":${fmt_num(dur)}}"
+        match wda_req(mut b, "POST", "/wda/dragfromtoforduration", payload, 10000u64) {
+            .Some(r) if r.status < 400u16 => (true, "ok"),
+            .Some(r) => (false, "http ${r.status}"),
+            .None => (false, "wda unreachable"),
+        }
+    } else if op == "keys" {
+        let .Some(text) = jstr(args, "text") else { return (false, "missing text") }
+        let payload = "{\"value\":[${std.json.encode(text)}]}"
+        match wda_req(mut b, "POST", "/wda/keys", payload, 12000u64) {
+            .Some(r) if r.status < 400u16 => (true, "ok"),
+            .Some(r) => (false, "http ${r.status}"),
+            .None => (false, "wda unreachable"),
+        }
+    } else if op == "button" {
+        let btn = jstr(args, "button") ?? "home"
+        if btn == "home" {
+            match wda_req(mut b, "POST", "/wda/homescreen", "{}", 8000u64) {
+                .Some(r) if r.status < 400u16 => (true, "ok"),
+                .Some(r) => (false, "http ${r.status}"),
+                .None => (false, "wda unreachable"),
+            }
+        } else {
+            let payload = "{\"name\":${std.json.encode(btn)}}"
+            match wda_req(mut b, "POST", "/wda/pressButton", payload, 8000u64) {
+                .Some(r) if r.status < 400u16 => (true, "ok"),
+                .Some(r) => (false, "http ${r.status}"),
+                .None => (false, "wda unreachable"),
+            }
+        }
+    } else if op == "launch" || op == "activate" {
+        let .Some(bid) = jstr(args, "bundleId") else { return (false, "missing bundleId") }
+        let path = if op == "launch" { "/wda/apps/launch" } else { "/wda/apps/activate" }
+        let payload = "{\"bundleId\":${std.json.encode(bid)}}"
+        match wda_req(mut b, "POST", path, payload, 12000u64) {
+            .Some(r) if r.status < 400u16 => (true, "ok"),
+            .Some(r) => (false, "http ${r.status}"),
+            .None => (false, "wda unreachable"),
+        }
+    } else {
+        (false, "unknown op: ${op}")
+    }
+}
+
+pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t0 = std.time.Timer.start()
+    let (ok, err_msg) = exec_single_wda_op(mut b, args)
+    let obs_mode = jstr(args, "observe") ?? "auto"
+    let max_dim = ji64(args, "maxDim") ?? 480i64
+    let quality = jf64(args, "quality") ?? 0.55
+    let op = jstr(args, "op") ?? ""
+    let default_settle = if op == "wait" { 0i64 } else { 250i64 }
+    let settle_raw = ji64(args, "settleMs") ?? default_settle
+    let settle_ms = if settle_raw < 0i64 { 0i64 } else if settle_raw > 10000i64 { 10000i64 } else { settle_raw }
+
+    if !ok {
+        let ms = t0.elapsed_ms()
+        return Observation {
+            text_json: "{\"ok\":false,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }
+    }
+
+    if obs_mode == "none" {
+        let ms = t0.elapsed_ms()
+        return Observation {
+            text_json: "{\"ok\":true,\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }
+    }
+
+    if settle_ms > 0i64 {
+        std.time.sleep(std.time.millis(settle_ms))
+    }
+    observe(mut b, obs_mode, max_dim, quality, "\"ok\":true")
+}
+
+priv fn resolve_batch_step_json(mut b: BridgeClient, step: std.json.Value) -> Option<str>
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let op = jstr(step, "op") ?? ""
+    if op == "tap_ref" {
+        let .Some(r) = jstr(step, "ref") else { return .None }
+        let .Some((x, y)) = resolve_ref(mut b, r) else { return .None }
+        return .Some("{\"op\":\"tap\",\"x\":${fmt_num(x)},\"y\":${fmt_num(y)}}")
+    }
+    if op == "tap_label" {
+        let .Some(lbl) = jstr(step, "label") else { return .None }
+        let .Some((x, y)) = resolve_label(mut b, lbl) else { return .None }
+        return .Some("{\"op\":\"tap\",\"x\":${fmt_num(x)},\"y\":${fmt_num(y)}}")
+    }
+    .Some(step.encode())
+}
+
+pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t0 = std.time.Timer.start()
+    let obs_mode = jstr(args, "observe") ?? "auto"
+    let max_dim = ji64(args, "maxDim") ?? 480i64
+    let quality = jf64(args, "quality") ?? 0.55
+    let settle_raw = ji64(args, "settleMs") ?? 250i64
+    let settle_ms = if settle_raw < 0i64 { 0i64 } else if settle_raw > 10000i64 { 10000i64 } else { settle_raw }
+
+    let steps_arr_opt: Option<std.json.Value> = match args.get_view("steps") {
+        .Some(sv) if sv.is_array() => try { .Some(std.json.Value.parse(sv.encode())?) } catch { std.json.Bad { .. } => .None },
+        _ => .None,
+    }
+    let .Some(steps_arr) = steps_arr_opt else {
+        return Observation {
+            text_json: "{\"ok\":false,\"error\":\"missing steps array\"}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }
+    }
+
+    let n = steps_arr.len()
+    let executed: u64 = 0u64
+    let used_batch_http = false
+
+    // 1. Try single round-trip POST /wda/batch on v5 iOS
+    if b.has_batch_endpoint && n > 0u64 {
+        let payload = std.bytes.Bytes.with_capacity(256u64)
+        payload.push_str("{\"steps\":[")
+        let all_resolved = true
+        let i: u64 = 0u64
+        while i < n {
+            if i > 0u64 {
+                payload.push_byte(44u8)
+            }
+            if steps_arr.at_view(i) is .Some(st) {
+                let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                if resolve_batch_step_json(mut b, st_owned) is .Some(sjson) {
+                    payload.push_str(sjson)
+                } else {
+                    all_resolved = false
+                    break
+                }
+            }
+            i = i + 1u64
+        }
+        payload.push_str("]}")
+        if all_resolved {
+            let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "" }
+            if !body_str.is_empty() {
+                if wda_req(mut b, "POST", "/wda/batch", body_str, 30000u64) is .Some(resp) {
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        used_batch_http = true
+                        executed = n
+                    } else if resp.status == 404u16 {
+                        b.has_batch_endpoint = false
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sequential fallback over keep-alive TCP socket
+    if !used_batch_http {
+        let i: u64 = 0u64
+        while i < n {
+            if steps_arr.at_view(i) is .Some(st) {
+                let st_owned = try { std.json.Value.parse(st.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                let (ok, err_msg) = exec_single_wda_op(mut b, st_owned)
+                if !ok {
+                    let ms = t0.elapsed_ms()
+                    return Observation {
+                        text_json: "{\"ok\":false,\"step\":${i},\"executed\":${executed},\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    }
+                }
+                executed = executed + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+
+    if obs_mode == "none" {
+        let ms = t0.elapsed_ms()
+        return Observation {
+            text_json: "{\"ok\":true,\"executed\":${executed},\"nativeBatch\":${used_batch_http},\"ms\":${ms}}",
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }
+    }
+
+    if settle_ms > 0i64 {
+        std.time.sleep(std.time.millis(settle_ms))
+    }
+    observe(mut b, obs_mode, max_dim, quality, "\"ok\":true,\"executed\":${executed},\"nativeBatch\":${used_batch_http}")
+}
+
+pub fn status(mut b: BridgeClient) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t0 = std.time.Timer.start()
+    let ctl_json = match ctl_req(mut b, "GET", "/status", "", 3000u64) {
+        .Some(r) if r.status == 200u16 => try {
+            std.json.Value.parse_bytes(r.body.view_of())?.encode()
+        } catch {
+            std.json.Bad { .. } => "null"
+        },
+        .Some(r) => "{\"httpStatus\":${r.status}}",
+        .None => "{\"error\":\"unreachable\"}",
+    }
+
+    let wda_json = match wda_req(mut b, "GET", "/status", "", 3000u64) {
+        .Some(r) if r.status == 200u16 => try {
+            let v = std.json.Value.parse_bytes(r.body.view_of())?
+            update_pts_from_wda_status(mut b, v)
+            v.encode()
+        } catch {
+            std.json.Bad { .. } => "null"
+        },
+        .Some(r) => "{\"httpStatus\":${r.status}}",
+        .None => "{\"error\":\"unreachable\"}",
+    }
+
+    let ms = t0.elapsed_ms()
+    let wda_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.wda.ep))
+    let ctl_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.ctl.ep))
+    "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}},\"ms\":${ms}}"
+}
+
+pub fn heal(mut b: BridgeClient, interactive: bool) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t0 = std.time.Timer.start()
+    let path = if interactive { "/heal?interactive=1" } else { "/heal" }
+    let timeout_ms: u64 = if interactive { 70000u64 } else { 20000u64 }
+    match ctl_req(mut b, "POST", path, "{}", timeout_ms) {
+        .Some(r) => {
+            let body_json = try {
+                std.json.Value.parse_bytes(r.body.view_of())?.encode()
+            } catch {
+                std.json.Bad { .. } => std.json.encode(try { r.body.to_str()? } catch { std.Malformed { .. } => "" })
+            }
+            let ms = t0.elapsed_ms()
+            "{\"httpStatus\":${r.status},\"heal\":${body_json},\"ms\":${ms}}"
+        }
+        .None => {
+            let ms = t0.elapsed_ms()
+            "{\"ok\":false,\"error\":\"ctl unreachable\",\"ms\":${ms}}"
+        }
+    }
+}
