@@ -689,6 +689,8 @@ test "redirect sanitizer and origin derivation" {
 test "infer_action recognizes wda actions and skips polling" {
     assert t3_bridge_gateway.routes_wda.infer_action("/screenshot") == .Some("screenshot")
     assert t3_bridge_gateway.routes_wda.infer_action("/screenshot.jpg") == .Some("screenshot")
+    assert t3_bridge_gateway.routes_wda.infer_action("/observe") == .Some("screenshot")
+    assert t3_bridge_gateway.routes_wda.infer_action("/observe/") == .Some("screenshot")
     assert t3_bridge_gateway.routes_wda.infer_action("/source") == .Some("source")
     assert t3_bridge_gateway.routes_wda.infer_action("/elements") == .Some("source")
     assert t3_bridge_gateway.routes_wda.infer_action("/wda/screen") == .Some("source")

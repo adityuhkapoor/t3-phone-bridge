@@ -75,8 +75,10 @@ private enum WDAResponse {
 
 /// `observe` in `/wda/batch`: {"mode":..., "maxDim":..., "quality":...} or just the mode.
 private struct BatchObserve {
+    var mode = "none"
     var wantsJPEG = false
     var wantsElements = false
+    var fallbackJPEGIfEmpty = false
     var maxDim = 480
     var quality = 0.55
 
@@ -84,9 +86,22 @@ private struct BatchObserve {
 
     init(_ raw: Any?) {
         let options = raw as? [String: Any]
-        let mode = ((options?["mode"] as? String) ?? (raw as? String) ?? "none").lowercased()
-        wantsJPEG = ["jpeg", "jpg", "both"].contains(mode)
-        wantsElements = ["elements", "both"].contains(mode)
+        mode = ((options?["mode"] as? String) ?? (raw as? String) ?? "none").lowercased()
+        switch mode {
+        case "auto", "both":
+            wantsJPEG = true
+            wantsElements = true
+        case "vision", "jpeg", "jpg":
+            wantsJPEG = true
+            wantsElements = false
+        case "elements":
+            wantsElements = true
+            wantsJPEG = false
+            fallbackJPEGIfEmpty = true
+        default:
+            wantsJPEG = false
+            wantsElements = false
+        }
         if let value = (options?["maxDim"] as? NSNumber)?.intValue { maxDim = value }
         if let value = ((options?["quality"] as? NSNumber) ?? (options?["q"] as? NSNumber))?.doubleValue { quality = value }
     }
@@ -325,7 +340,7 @@ final class InProcessWDAServer {
         .json(423, ["error": hold.code, "message": hold.message])
     }
 
-    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source"]
+    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source", "/observe"]
 
     /// Requests that move something on screen or reveal what is on it. `/wda/batch` and
     /// `/wda/screen` decide for themselves.
@@ -341,6 +356,14 @@ final class InProcessWDAServer {
 
     private static func batchOp(_ step: [String: Any]) -> String {
         ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
+    }
+
+    private static func intOption(_ raw: Any?) -> Int? {
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        return num.intValue
     }
 
     private func decodeJSON(_ data: Data) -> [String: Any] {
@@ -441,22 +464,34 @@ final class InProcessWDAServer {
         step: [String: Any],
         op: String
     ) async throws -> (x: Double, y: Double, matchedRef: String?, matchedLabel: String?) {
-        if let ref = step["ref"] as? String, !ref.isEmpty {
+        let refCandidate = (step["ref"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (step["r"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if let ref = refCandidate {
             if let hit = lookupRef(ref) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
-            _ = try? await fetchAndCacheElements()
+            do {
+                _ = try await fetchAndCacheElements()
+            } catch let hold as AgentHold {
+                throw hold
+            } catch {}
             try gate.check()
             if let hit = lookupRef(ref) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
             throw InProcessWDAError(message: "\(op): ref '\(ref)' not found")
         }
-        if let label = step["label"] as? String, !label.isEmpty {
+        let labelCandidate = (step["label"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (step["l"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if let label = labelCandidate {
             if let hit = lookupLabel(label) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
-            _ = try? await fetchAndCacheElements()
+            do {
+                _ = try await fetchAndCacheElements()
+            } catch let hold as AgentHold {
+                throw hold
+            } catch {}
             try gate.check()
             if let hit = lookupLabel(label) {
                 return (hit.x, hit.y, hit.ref, hit.label)
@@ -479,9 +514,11 @@ final class InProcessWDAServer {
         }
         var prevSample: Data?
         while Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0) < clampedMax {
+            if gate.snapshot.hold != nil { break }
             guard let sample = try? await driver.screenshotJPEG(maxDim: 120, quality: 0.30) else {
                 break
             }
+            if gate.snapshot.hold != nil { break }
             if let prev = prevSample {
                 if Self.framesRoughlyEqual(prev, sample) {
                     return
@@ -635,6 +672,93 @@ final class InProcessWDAServer {
                 let b64 = try await driver.screenshotBase64PNG()
                 return ok(b64, sessionId: sid)
 
+            case ("GET", "/observe"):
+                let obsStart = CFAbsoluteTimeGetCurrent()
+                try await driver.ensureSession()
+                let mode = (qParams["mode"] ?? "both").lowercased()
+                let wantsJPEG: Bool
+                let wantsElements: Bool
+                let fallbackJPEGIfEmpty: Bool
+                switch mode {
+                case "vision", "jpeg", "jpg":
+                    wantsJPEG = true
+                    wantsElements = false
+                    fallbackJPEGIfEmpty = false
+                case "elements":
+                    wantsJPEG = false
+                    wantsElements = true
+                    fallbackJPEGIfEmpty = true
+                case "auto", "both":
+                    wantsJPEG = true
+                    wantsElements = true
+                    fallbackJPEGIfEmpty = false
+                default:
+                    wantsJPEG = true
+                    wantsElements = true
+                    fallbackJPEGIfEmpty = false
+                }
+                let maxDim = Int(qParams["maxdim"] ?? "") ?? 480
+                let quality = Double(qParams["q"] ?? qParams["quality"] ?? "") ?? 0.55
+                let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
+                let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
+                let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
+                let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
+
+                var elements: [[String: Any]] = []
+                var timedOut = false
+                var jpegData: Data?
+
+                do {
+                    if wantsJPEG && wantsElements {
+                        async let elemTask = fetchAndCacheElements(
+                            maxDepth: maxDepth,
+                            maxChildren: maxChildren,
+                            maxNodes: maxNodes,
+                            timeout: timeout
+                        )
+                        async let jpegTask = driver.screenshotJPEG(maxDim: maxDim, quality: quality)
+                        let elemPayload = try await elemTask
+                        jpegData = try await jpegTask
+                        elements = (elemPayload["elements"] as? [[String: Any]]) ?? []
+                        timedOut = (elemPayload["timedOut"] as? Bool) ?? false
+                    } else if wantsJPEG {
+                        jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
+                    } else if wantsElements {
+                        let elemPayload = try await fetchAndCacheElements(
+                            maxDepth: maxDepth,
+                            maxChildren: maxChildren,
+                            maxNodes: maxNodes,
+                            timeout: timeout
+                        )
+                        elements = (elemPayload["elements"] as? [[String: Any]]) ?? []
+                        timedOut = (elemPayload["timedOut"] as? Bool) ?? false
+                        if fallbackJPEGIfEmpty && elements.isEmpty && gate.snapshot.hold == nil {
+                            jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
+                        }
+                    }
+                } catch {
+                    if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                        return held(hold)
+                    }
+                    throw error
+                }
+
+                if let hold = gate.snapshot.hold {
+                    return held(hold)
+                }
+
+                let size = driver.windowSizePoints()
+                var payload: [String: Any] = [
+                    "pts": [Int(size.width.rounded()), Int(size.height.rounded())],
+                    "elements": elements,
+                    "timedOut": timedOut,
+                    "elapsedMs": Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000.0).rounded())
+                ]
+                if let jpegData {
+                    payload["jpeg_b64"] = jpegData.base64EncodedString()
+                }
+                return .json(200, payload)
+
             case ("GET", "/elements"), ("GET", "/wda/screen"):
                 let gateState = gate.snapshot
                 if let hold = gateState.hold {
@@ -690,7 +814,7 @@ final class InProcessWDAServer {
 
             case ("POST", "/wda/tap/0"), ("POST", "/wda/tap"):
                 try await driver.ensureSession()
-                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.02
                 let pt = try await resolveCoordinates(step: json, op: "tap")
                 try await driver.tap(x: pt.x, y: pt.y, duration: dur)
                 return ok(NSNull(), sessionId: sid)
@@ -905,13 +1029,13 @@ final class InProcessWDAServer {
             do {
                 switch op {
                 case "tap":
-                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.02
                     let pt = try await resolveCoordinates(step: step, op: op)
                     try await driver.tap(x: pt.x, y: pt.y, duration: dur)
                     stepEntry["ok"] = true
 
                 case "tap_ref":
-                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.02
                     guard let ref = (step["ref"] as? String) ?? (step["r"] as? String), !ref.isEmpty else {
                         throw InProcessWDAError(message: "tap_ref: missing ref")
                     }
@@ -924,7 +1048,7 @@ final class InProcessWDAServer {
                     stepEntry["c"] = [Int(pt.x.rounded()), Int(pt.y.rounded())]
 
                 case "tap_label":
-                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.025
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.02
                     guard let label = (step["label"] as? String) ?? (step["l"] as? String), !label.isEmpty else {
                         throw InProcessWDAError(message: "tap_label: missing label")
                     }
@@ -932,6 +1056,35 @@ final class InProcessWDAServer {
                     resolved["label"] = label
                     let pt = try await resolveCoordinates(step: resolved, op: op)
                     try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    stepEntry["ok"] = true
+                    if let ref = pt.matchedRef { stepEntry["ref"] = ref }
+                    if let lbl = pt.matchedLabel { stepEntry["label"] = lbl }
+                    stepEntry["c"] = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+
+                case "tap_and_type":
+                    let pt = try await resolveCoordinates(step: step, op: op)
+                    let text: String
+                    if let arr = step["value"] as? [String] {
+                        text = arr.joined()
+                    } else if let s = step["text"] as? String {
+                        text = s
+                    } else if let arr = step["text"] as? [String] {
+                        text = arr.joined()
+                    } else if let s = step["value"] as? String {
+                        text = s
+                    } else {
+                        throw InProcessWDAError(message: "tap_and_type: missing text/value")
+                    }
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    let delayMs = max(0, min((step["delayMs"] as? NSNumber)?.intValue ?? 80, 2000))
+                    if delayMs > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+                    }
+                    try gate.check()
+                    let submit = (step["submit"] as? Bool) ?? false
+                    let finalText = (submit && !text.hasSuffix("\n")) ? (text + "\n") : text
+                    let freq = (step["frequency"] as? NSNumber)?.intValue ?? 120
+                    try await driver.typeText(finalText, frequency: freq)
                     stepEntry["ok"] = true
                     if let ref = pt.matchedRef { stepEntry["ref"] = ref }
                     if let lbl = pt.matchedLabel { stepEntry["label"] = lbl }
@@ -970,12 +1123,14 @@ final class InProcessWDAServer {
                     } else {
                         throw InProcessWDAError(message: "keys: missing text/value")
                     }
+                    let submit = (step["submit"] as? Bool) ?? false
+                    let finalText = (submit && !text.hasSuffix("\n")) ? (text + "\n") : text
                     let freq = (step["frequency"] as? NSNumber)?.intValue ?? 120
-                    try await driver.typeText(text, frequency: freq)
+                    try await driver.typeText(finalText, frequency: freq)
                     stepEntry["ok"] = true
 
                 case "button":
-                    let name = (step["name"] as? String) ?? "home"
+                    let name = (step["button"] as? String) ?? (step["name"] as? String) ?? "home"
                     try await driver.pressButton(name: name)
                     stepEntry["ok"] = true
 
@@ -1028,6 +1183,28 @@ final class InProcessWDAServer {
             }
         }
 
+        if allOK && observe.wantsScreen {
+            if let settleMs = Self.intOption(json["settleMs"]), settleMs > 0 {
+                let ms = min(settleMs, 10_000)
+                try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+                if let hold = gate.snapshot.hold {
+                    return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                }
+            } else if let wsDict = json["waitSettled"] as? [String: Any] {
+                let minMs = Self.intOption(wsDict["minMs"]) ?? 80
+                let maxMs = Self.intOption(wsDict["maxMs"]) ?? 600
+                await waitSettled(minMs: minMs, maxMs: maxMs)
+                if let hold = gate.snapshot.hold {
+                    return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                }
+            } else if (json["waitSettled"] as? Bool) == true {
+                await waitSettled(minMs: 80, maxMs: 600)
+                if let hold = gate.snapshot.hold {
+                    return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                }
+            }
+        }
+
         let size = driver.windowSizePoints()
         var response: [String: Any] = [
             "ok": allOK,
@@ -1035,18 +1212,64 @@ final class InProcessWDAServer {
             "pts": [Int(size.width.rounded()), Int(size.height.rounded())]
         ]
 
-        if observe.wantsJPEG {
-            if let jpegData = try? await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality) {
+        if observe.wantsJPEG && observe.wantsElements {
+            async let jpegTask = driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality)
+            async let elemTask = fetchAndCacheElements()
+            do {
+                let jpegData = try await jpegTask
                 response["jpeg_b64"] = jpegData.base64EncodedString()
+            } catch {
+                if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                    return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                }
             }
-        }
-        if observe.wantsElements {
-            if let elemPayload = try? await fetchAndCacheElements() {
+            do {
+                let elemPayload = try await elemTask
                 response["elements"] = elemPayload["elements"] ?? []
                 response["timedOut"] = elemPayload["timedOut"] ?? false
-            } else {
+            } catch {
+                if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                    return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                }
                 response["elements"] = []
                 response["timedOut"] = true
+            }
+        } else {
+            if observe.wantsJPEG {
+                do {
+                    let jpegData = try await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality)
+                    response["jpeg_b64"] = jpegData.base64EncodedString()
+                } catch {
+                    if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                        return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                    }
+                }
+            }
+            if observe.wantsElements {
+                let elems: [[String: Any]]
+                do {
+                    let elemPayload = try await fetchAndCacheElements()
+                    elems = (elemPayload["elements"] as? [[String: Any]]) ?? []
+                    response["elements"] = elems
+                    response["timedOut"] = elemPayload["timedOut"] ?? false
+                } catch {
+                    if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                        return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                    }
+                    elems = []
+                    response["elements"] = []
+                    response["timedOut"] = true
+                }
+                if observe.fallbackJPEGIfEmpty && elems.isEmpty && gate.snapshot.hold == nil {
+                    do {
+                        let jpegData = try await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality)
+                        response["jpeg_b64"] = jpegData.base64EncodedString()
+                    } catch {
+                        if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
+                            return .json(423, ["error": hold.code, "message": hold.message, "results": results])
+                        }
+                    }
+                }
             }
         }
 
