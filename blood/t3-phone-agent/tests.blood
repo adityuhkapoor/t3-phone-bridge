@@ -532,6 +532,9 @@ test "continuity_classifies_call_windows_and_ignores_idle_keypad" {
     assert(view.state == "in_call" && view.open == 2u64 && view.end == 1u64)
     let scenarios = [
         ("Calling…","ringing"), ("Ringing","ringing"), ("00:01","in_call"), ("59:59","in_call"),
+        ("0:19","in_call"), ("9:59","in_call"), ("Phone, 00:19, active","in_call"),
+        ("0:00","ringing"), ("0:60","ringing"), ("x:19","ringing"), ("12:34:56","ringing"),
+        ("Phone, 0:40 remaining","ringing"), ("Phone, 0:4","ringing"), ("Phone, 0:ab","ringing"),
         ("60:00","ringing"), ("00:60","ringing"), ("00:00","ringing"), ("Call Ended","ended")
     ]
     let i = 0u64
@@ -546,6 +549,102 @@ test "continuity_classifies_call_windows_and_ignores_idle_keypad" {
         {"idx":3,"pid":2,"window":2,"role":"AXButton","title":"0","enabled":true},
         {"idx":4,"pid":2,"window":2,"role":"AXButton","title":"1","enabled":true}]"#
     assert(t3_phone_agent.continuity.classify(split,"").state == "in_call")
+}
+
+// Native snapshots flatten each window in DFS order. Keep the directional
+// marks around the synthetic number escaped in the JSON source.
+priv fn facetime_banner(content: str) -> str {
+    let prefix = r#"[{"idx":1,"role":"AXWindow","subrole":"AXSystemDialog","title":"Notification Center"},
+        {"idx":2,"role":"AXGroup","subrole":"AXHostingView"},
+        {"idx":3,"role":"AXGroup"},
+        {"idx":4,"role":"AXScrollArea"},
+        {"idx":5,"role":"AXGroup","subrole":"AXNotificationCenterBanner","desc":"FACETIME_NOTIFICATION","id":"FACETIME_NOTIFICATION"},
+        {"idx":6,"role":"AXGroup","subrole":"iOSContentGroup"},
+        {"idx":7,"role":"AXGroup"},"#
+    "${prefix}${content}]"
+}
+
+test "continuity_facetime_connected_banner_and_embedded_timer" {
+    let raw = facetime_banner(r#"{"idx":8,"role":"AXGenericElement","desc":"Phone","id":"AvatarView"},
+        {"idx":9,"role":"AXGenericElement","desc":"\u202a(800) 555-0100\u202c, P, using your iPhone - , 0:19"},
+        {"idx":10,"role":"AXButton","desc":"Keypad","enabled":true},
+        {"idx":11,"role":"AXButton","desc":"FaceTime Video","enabled":true},
+        {"idx":12,"role":"AXButton","desc":"Mute","enabled":true},
+        {"idx":13,"role":"AXButton","desc":"More","enabled":true},
+        {"idx":14,"role":"AXButton","desc":"End","enabled":true}"#)
+    let v = t3_phone_agent.continuity.classify(raw,"8005550100")
+    assert(v.state == "in_call" && v.open == 10u64 && v.end == 14u64)
+    let timer_only = raw.replace("Keypad","").replace("Mute","")
+    assert(t3_phone_agent.continuity.classify(timer_only,"").active())
+    assert(!t3_phone_agent.continuity.classify(timer_only.replace("0:19","0:00"),"").active())
+}
+
+test "continuity_facetime_expanded_keypad_maps_all_twelve_buttons" {
+    let raw = facetime_banner(r##"{"idx":8,"role":"AXButton","desc":"Back","enabled":true},
+        {"idx":9,"role":"AXGenericElement","desc":"\u202a(800) 555-0100\u202c, 0:40"},
+        {"idx":10,"role":"AXButton","desc":"End","enabled":true},
+        {"idx":11,"role":"AXStaticText","desc":" "},
+        {"idx":12,"role":"AXGroup","desc":"Keypad"},
+        {"idx":13,"role":"AXButton","desc":"1,  ","enabled":true},
+        {"idx":14,"role":"AXButton","desc":"2, ABC","enabled":true},
+        {"idx":15,"role":"AXButton","desc":"3, DEF","enabled":true},
+        {"idx":16,"role":"AXButton","desc":"4, GHI","enabled":true},
+        {"idx":17,"role":"AXButton","desc":"5, JKL","enabled":true},
+        {"idx":18,"role":"AXButton","desc":"6, MNO","enabled":true},
+        {"idx":19,"role":"AXButton","desc":"7, PQRS","enabled":true},
+        {"idx":20,"role":"AXButton","desc":"8, TUV","enabled":true},
+        {"idx":21,"role":"AXButton","desc":"9, WXYZ","enabled":true},
+        {"idx":22,"role":"AXButton","desc":"*","enabled":true},
+        {"idx":23,"role":"AXButton","desc":"0, +","enabled":true},
+        {"idx":24,"role":"AXButton","desc":"#","enabled":true}"##)
+    let digits = "123456789*0#"
+    let comma = raw.replace("2, ABC","2,").replace("0, +","0,").replace("*","*,").replace("#","#,")
+    let fixtures = [raw,comma]
+    let n = 0u64
+    while n < fixtures.len() {
+        let v = t3_phone_agent.continuity.classify(fixtures[n],"")
+        assert(v.state == "keypad_open" && v.end == 10u64 && v.open == 0u64)
+        let i = 0u64
+        while i < digits.len() {
+            assert(v.digit(digits.byte(i)) == i+13u64)
+            i = i+1u64
+        }
+        n = n+1u64
+    }
+}
+
+test "continuity_facetime_configuration_error_never_confirms_call" {
+    let message = "iPhone Calls Not Available, Your iPhone is not configured to allow calls using this Mac."
+    let raw = facetime_banner(r#"{"idx":8,"role":"AXGenericElement","desc":"Phone","id":"AvatarView"},
+        {"idx":9,"role":"AXGenericElement","desc":"iPhone Calls Not Available, Your iPhone is not configured to allow calls using this Mac."},
+        {"idx":10,"role":"AXButton","desc":"Call","enabled":true},
+        {"idx":11,"role":"AXButton","desc":"Cancel","enabled":true}"#)
+    let fixtures = [raw,raw.replace(message,"IPHONE CALLS NOT AVAILABLE").replace("desc","title"),
+        raw.replace(message,"Your iPhone is not configured to allow calls.").replace("\"desc\":\"Your","\"value\":\"Your"),
+        r#"[{"idx":1,"window":1,"role":"AXButton","desc":"Call","enabled":true},
+            {"idx":2,"window":2,"role":"AXGenericElement","value":"iPhone Calls Not Available"}]"#]
+    let i = 0u64
+    while i < fixtures.len() {
+        let v = t3_phone_agent.continuity.classify(fixtures[i],"8005550100")
+        assert(v.state == "continuity_not_configured" && v.confirm == 0u64)
+        i = i+1u64
+    }
+}
+
+test "continuity_requires_three_consecutive_misses_but_stops_on_end_or_lock" {
+    let misses = 0u64
+    let miss = t3_phone_agent.continuity.classify("[]","").call_status()
+    assert(miss == "no_active_call")
+    assert(t3_phone_agent.live.continuity_check(mut misses,miss).is_empty() && misses == 1u64)
+    assert(t3_phone_agent.live.continuity_check(mut misses,miss).is_empty() && misses == 2u64)
+    assert(t3_phone_agent.live.continuity_check(mut misses,"").is_empty() && misses == 0u64)
+    assert(t3_phone_agent.live.continuity_check(mut misses,miss).is_empty())
+    assert(t3_phone_agent.live.continuity_check(mut misses,miss).is_empty())
+    assert(t3_phone_agent.live.continuity_check(mut misses,miss) == "no_active_call")
+    let ended = t3_phone_agent.continuity.classify(r#"[{"idx":1,"desc":"Call Ended"}]"#,"")
+    assert(t3_phone_agent.live.continuity_check(mut misses,ended.call_status()) == "ended")
+    let locked = t3_phone_agent.continuity.classify(r#"[{"idx":1,"title":"Device Locked"}]"#,"")
+    assert(t3_phone_agent.live.continuity_check(mut misses,locked.call_status()) == "device_locked")
 }
 
 test "continuity_only_accepts_exact_enabled_keypad_buttons" {

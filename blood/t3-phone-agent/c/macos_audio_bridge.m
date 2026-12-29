@@ -410,7 +410,7 @@ static int64_t snapshotTime;
 
 static NSArray *attributes(AXUIElementRef node, NSArray *keys) {
     CFArrayRef result = NULL;
-    AXUIElementSetMessagingTimeout(node, 0.1f);
+    AXUIElementSetMessagingTimeout(node, 0.5f);
     AXError err = AXUIElementCopyMultipleAttributeValues(node, (__bridge CFArrayRef)keys, 0, &result);
     NSArray *values = CFBridgingRelease(result);
     return err == kAXErrorSuccess && values.count == keys.count ? values : nil;
@@ -433,15 +433,30 @@ static BOOL enabledButton(NSArray *fields) {
     return [fields[4] isEqual:@YES] && [@[@"AXButton", @"AXCheckBox", @"AXRadioButton"] containsObject:fields[0]];
 }
 
+static BOOL desktopWidget(NSString *bundle, NSArray *fields) {
+    NSString *identifier = axText(fields[3]);
+    if ([identifier isEqual:@"widgets-overlay-view"] || [identifier hasPrefix:@"widget-local:"]) return YES;
+    if (![bundle isEqual:@"com.apple.notificationcenterui"] || ![fields[0] isEqual:@"AXWindow"] ||
+        [axText(fields[1]) isEqual:@"Notification Center"] || ![fields[6] isKindOfClass:NSArray.class]) return NO;
+    // Some desktop windows have no identifier of their own. Probe only
+    // immediate children, never their (potentially large) widget contents.
+    for (id child in fields[6]) {
+        if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) continue;
+        NSArray *info = attributes((__bridge AXUIElementRef)child, @[NSAccessibilityIdentifierAttribute]);
+        if ([axText(info[0]) hasPrefix:@"widget-local:"]) return YES;
+    }
+    return NO;
+}
+
 static void walkAX(AXUIElementRef node, pid_t pid, NSString *bundle, NSUInteger window,
                    NSUInteger depth, BOOL sceneChild, NSMutableArray *rows, NSMutableSet *seen, NSArray *keys) {
-    if (depth > 12 || !node || CFGetTypeID(node) != AXUIElementGetTypeID()) return;
-    if ([seen containsObject:(__bridge id)node]) return;
-    unsigned index = atomic_fetch_add(&visited, 1);
-    if (index >= AXBudget) return;
+    if (depth > 16 || !node || CFGetTypeID(node) != AXUIElementGetTypeID()) return;
+    if (atomic_load(&visited) >= AXBudget || [seen containsObject:(__bridge id)node]) return;
     [seen addObject:(__bridge id)node];
     NSArray *v = attributes(node, keys);
-    if (!v) return;
+    if (!v || desktopWidget(bundle, v)) return;
+    unsigned index = atomic_fetch_add(&visited, 1);
+    if (index >= AXBudget) return;
     NSString *role = axText(v[0]);
     NSNumber *idx = @(buttonBase + index);
     if (enabledButton(v)) {
@@ -489,21 +504,31 @@ uint64_t t3pa_sys_continuity_elements(void) {
                 if (pid <= 0 || app.terminated || ![bundles containsObject:bundle]) return;
                 AXUIElementRef root = AXUIElementCreateApplication(pid);
                 if (!root) return;
-                NSArray *groups = attributes(root, @[(__bridge NSString *)kAXWindowsAttribute,
-                    (__bridge NSString *)kAXExtrasMenuBarAttribute, (__bridge NSString *)kAXChildrenAttribute,
-                    (__bridge NSString *)kAXMenuBarAttribute]);
-                CFRelease(root);
-                if (!groups) return;
-                // Some notification banners are direct application children.
-                // Skip only the ordinary menu bar, retaining menu extras.
-                NSMutableSet *seen = [NSMutableSet setWithObject:groups[3]];
+                NSMutableSet *seen = [NSMutableSet set];
                 NSMutableArray *local = [NSMutableArray array];
                 NSUInteger window = 0;
-                for (NSUInteger i = 0; i < 3; i++) {
-                    id group = groups[i];
-                    for (id item in [group isKindOfClass:NSArray.class] ? group : @[group]) {
+                // A busy Notification Center can time out on menu attributes
+                // even when its windows and call controls are available.
+                NSArray *windows = attributes(root, @[(__bridge NSString *)kAXWindowsAttribute]);
+                if ([windows[0] isKindOfClass:NSArray.class]) {
+                    for (id item in windows[0]) {
                         if (atomic_load(&visited) >= AXBudget) break;
                         walkAX((__bridge AXUIElementRef)item, pid, bundle, ++window, 0, NO, local, seen, keys);
+                    }
+                }
+                // Some banners are direct application children. Ignore the
+                // ordinary menu bar but retain menu extras when available.
+                NSArray *groups = attributes(root, @[(__bridge NSString *)kAXExtrasMenuBarAttribute,
+                    (__bridge NSString *)kAXChildrenAttribute, (__bridge NSString *)kAXMenuBarAttribute]);
+                CFRelease(root);
+                if (groups) {
+                    [seen addObject:groups[2]];
+                    for (NSUInteger i = 0; i < 2; i++) {
+                        id group = groups[i];
+                        for (id item in [group isKindOfClass:NSArray.class] ? group : @[group]) {
+                            if (atomic_load(&visited) >= AXBudget) break;
+                            walkAX((__bridge AXUIElementRef)item, pid, bundle, ++window, 0, NO, local, seen, keys);
+                        }
                     }
                 }
                 @synchronized (rows) { [rows addObjectsFromArray:local]; }

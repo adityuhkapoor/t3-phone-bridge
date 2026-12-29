@@ -20,30 +20,52 @@ pub fn View.active(v: View) -> bool {
     v.state == "in_call" || v.state == "keypad_open"
 }
 
+pub fn View.call_status(v: View) -> str {
+    if v.active() { return "" }
+    match v.state {
+        "ended" | "device_locked" | "continuity_not_configured" => v.state.clone(),
+        _ => "no_active_call",
+    }
+}
+
 priv fn button(role: str) -> bool {
     role == "AXButton" || role == "AXCheckBox" || role == "AXRadioButton"
 }
 
-priv fn timer(s: str) -> bool {
-    s.len() == 5u64 && s.byte(2u64) == 58u8 && s != "00:00" &&
-        s.byte(0u64) <= 53u8 && s.byte(3u64) <= 53u8 && t3_phone_agent.vault.digits_only(s).len() == 4u64
+// The banner combines the caller, route and elapsed time in one AXDescription.
+// Accept only entire, nonzero M:SS or MM:SS fields.
+priv fn timer(label: str) -> bool {
+    if !label.contains(":") { return false }
+    let fields = label.split(",")
+    let i = 0u64
+    while i < fields.len() {
+        let s = fields[i].trim()
+        let n = s.len()
+        if (n == 4u64 || n == 5u64) && s.byte(n-3u64) == 58u8 &&
+            (n == 4u64 || s.byte(0u64) <= 53u8) && s.byte(n-2u64) <= 53u8 &&
+            s != "0:00" && s != "00:00" && t3_phone_agent.vault.digits_only(s).len() == n-1u64 {
+            return true
+        }
+        i = i+1u64
+    }
+    false
 }
 
 // Only real keypad captions. AXValue on a checkbox can be "1" for On.
 priv fn key(label: str) -> u64 {
     match label {
-        "0" | "0, +" | "0 +" => 0u64,
-        "1" => 1u64,
-        "2" | "2, abc" | "2 abc" => 2u64,
-        "3" | "3, def" | "3 def" => 3u64,
-        "4" | "4, ghi" | "4 ghi" => 4u64,
-        "5" | "5, jkl" | "5 jkl" => 5u64,
-        "6" | "6, mno" | "6 mno" => 6u64,
-        "7" | "7, pqrs" | "7 pqrs" => 7u64,
-        "8" | "8, tuv" | "8 tuv" => 8u64,
-        "9" | "9, wxyz" | "9 wxyz" => 9u64,
-        "*" | "star" | "asterisk" | "*, star" => 10u64,
-        "#" | "pound" | "hash" | "number sign" | "#, pound" => 11u64,
+        "0" | "0," | "0, +" | "0 +" => 0u64,
+        "1" | "1," => 1u64,
+        "2" | "2," | "2, abc" | "2 abc" => 2u64,
+        "3" | "3," | "3, def" | "3 def" => 3u64,
+        "4" | "4," | "4, ghi" | "4 ghi" => 4u64,
+        "5" | "5," | "5, jkl" | "5 jkl" => 5u64,
+        "6" | "6," | "6, mno" | "6 mno" => 6u64,
+        "7" | "7," | "7, pqrs" | "7 pqrs" => 7u64,
+        "8" | "8," | "8, tuv" | "8 tuv" => 8u64,
+        "9" | "9," | "9, wxyz" | "9 wxyz" => 9u64,
+        "*" | "*," | "star" | "asterisk" | "*, star" => 10u64,
+        "#" | "#," | "pound" | "hash" | "number sign" | "#, pound" => 11u64,
         _ => 12u64,
     }
 }
@@ -72,8 +94,7 @@ priv fn number_label(label: str, dial: str) -> bool {
 
 priv fn inspect(mut v: View, row: std.json.Value, dial: str) {
     let idx = t3_phone_agent.json.integer(row,"idx",0i64)
-    if idx <= 0i64 { return }
-    let handle = idx.to_u64()
+    let handle = if idx > 0i64 { idx.to_u64() } else { 0u64 }
     let role = t3_phone_agent.json.string(row,"role")
     let control = button(role) && t3_phone_agent.json.flag(row,"enabled",false)
     let labels = ["title","desc","id","value"]
@@ -83,9 +104,21 @@ priv fn inspect(mut v: View, row: std.json.Value, dial: str) {
     let mismatch = false
     let i = 0u64
     while i < labels.len() {
-        let s = t3_phone_agent.http.ascii_lower(t3_phone_agent.json.string(row,labels[i]).trim().clone())
+        let field = labels[i]
+        let s = t3_phone_agent.http.ascii_lower(t3_phone_agent.json.string(row,field).trim().clone())
         i = i+1u64
         if s.is_empty() { continue }
+        if field != "id" {
+            if s.contains("iphone calls not available") || s.contains("not configured to allow calls") {
+                v.state = "continuity_not_configured"
+                return
+            }
+            if s == "device locked" || s == "device_locked" {
+                v.state = "device_locked"
+                return
+            }
+        }
+        if handle == 0u64 { continue }
         match s {
             "call ended" | "call failed" | "disconnected" | "ended" => { v.ended = true }
             "calling" | "calling…" | "calling..." | "ringing" | "ringing…" | "ringing..." | "incoming call" => { v.ringing = true }
@@ -97,7 +130,7 @@ priv fn inspect(mut v: View, row: std.json.Value, dial: str) {
             let digits = t3_phone_agent.vault.digits_only(s)
             if t3_phone_agent.ivr.valid_dial(digits) && digits != dial { v.wrong_number = true }
         }
-        if !control || i == 4u64 { continue }
+        if !control || field == "value" { continue }
         match s {
             "end" | "end call" | "hang up" | "leave" => {
                 if v.end != 0u64 && v.end != handle { v.ambiguous = true }
@@ -160,6 +193,10 @@ pub fn classify(raw: str, dial: str) -> View {
             let .Some(row) = rows.at_view(i) else { return bad }
             if t3_phone_agent.json.integer(row,"window",0i64) != window || t3_phone_agent.json.integer(row,"pid",0i64) != pid { break }
             inspect(mut view,row,dial)
+            // The error banner itself has a Call button. Discard all handles.
+            if view.state == "continuity_not_configured" || view.state == "device_locked" {
+                return View { state: view.state }
+            }
             i = i+1u64
         }
         finish(mut view)
@@ -183,9 +220,22 @@ priv fn press(idx: u64) -> bool needs { t3_phone_agent.macos.AudioSys } {
     idx != 0u64 && t3_phone_agent.macos.AudioSys.continuity_press(idx) != 0i32
 }
 
-pub fn hangup() -> str needs { t3_phone_agent.macos.AudioSys } {
+// Retry observations only. A failed AXPress can have reached its target.
+pub fn control_snapshot(hanging_up: bool) -> View needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
     let v = snapshot("")
-    if !v.active() && v.state != "ringing" { return "no_active_call" }
+    let retries = 0u64
+    while retries < 3u64 && v.call_status() == "no_active_call" {
+        if hanging_up && v.state == "ringing" { break }
+        std.time.sleep(std.time.millis(100i64))
+        v = snapshot("")
+        retries = retries+1u64
+    }
+    v
+}
+
+pub fn hangup() -> str needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
+    let v = control_snapshot(true)
+    if !v.active() && v.state != "ringing" { return v.call_status() }
     if press(v.end) { "" } else { "hangup_failed" }
 }
 
@@ -194,6 +244,7 @@ pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snaps
 {
     if !t3_phone_agent.ivr.valid_dial(digits) { return "missing_dial" }
     let before = snapshot("").state
+    if before == "continuity_not_configured" || before == "device_locked" { return before }
     if before == "unavailable" { return "continuity_unavailable" }
     if before != "idle" && before != "ended" { return "already_in_call" }
     if (lock.with { mut s => s.hangup }) { return "cancelled" }
@@ -202,6 +253,7 @@ pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snaps
     let confirmed = false
     while clock.elapsed_ms() < 30000u64 {
         let v = snapshot(digits)
+        if v.state == "continuity_not_configured" || v.state == "device_locked" { return v.state }
         if (lock.with { mut s => s.hangup }) {
             if v.end != 0u64 && (v.active() || v.state == "ringing") {
                 return if press(v.end) { "hung_up" } else { "hangup_failed" }
@@ -220,30 +272,54 @@ pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snaps
     "dial_timeout"
 }
 
-pub fn dial_dtmf(digits: str) -> str needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
+priv fn keypad_status(v: View, digits: str, i: u64) -> str {
+    if !v.active() { return v.call_status() }
+    if v.state != "keypad_open" { return "keypad_closed" }
+    // Check the entire remaining sequence before sending any prefix.
+    let j = i
+    while j < digits.len() {
+        if v.digit(digits.byte(j)) == 0u64 { return "missing_key" }
+        j = j+1u64
+    }
+    ""
+}
+
+pub fn dial_dtmf(digits: str, mut sent: u64) -> str needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
     if !t3_phone_agent.ivr.valid_keys(digits) { return "invalid_keys" }
-    let i = 0u64
-    let opened = false
+    let opening_until = 0u64
+    let retries = 0u64
+    let next_press = 0u64
     let clock = std.time.Timer.start()
-    while i < digits.len() {
+    while sent < digits.len() {
         let v = snapshot("")
-        if !v.active() { return "no_active_call" }
-        if v.state != "keypad_open" {
-            if i != 0u64 || clock.elapsed_ms() >= 2000u64 { return "keypad_closed" }
-            if !opened && !press(v.open) { return "keypad_failed" }
-            opened = true
-            std.time.sleep(std.time.millis(80i64))
+        let issue = keypad_status(v,digits,sent)
+        if issue == "keypad_closed" && sent == 0u64 {
+            if opening_until == 0u64 && v.open != 0u64 {
+                if !press(v.open) { return "keypad_failed" }
+                opening_until = clock.elapsed_ms()+2000u64
+                retries = 0u64
+            }
+            if clock.elapsed_ms() < opening_until {
+                std.time.sleep(std.time.millis(80i64))
+                continue
+            }
+        }
+        if !issue.is_empty() {
+            if retries >= 3u64 || (issue != "no_active_call" && issue != "keypad_closed" && issue != "missing_key") {
+                return issue
+            }
+            retries = retries+1u64
+            std.time.sleep(std.time.millis(100i64))
             continue
         }
-        // Check the entire remaining sequence before sending any prefix.
-        let j = i
-        while j < digits.len() {
-            if v.digit(digits.byte(j)) == 0u64 { return "missing_key" }
-            j = j+1u64
-        }
-        if !press(v.digit(digits.byte(i))) { return "key_failed" }
-        i = i+1u64
-        if i < digits.len() { std.time.sleep(std.time.millis(240i64)) }
+        // Cache only the deadline. Fresh AX lookups and redraw retries count
+        // toward the gap, and native press revalidates the button identity.
+        let now = clock.elapsed_ms()
+        if now < next_press { std.time.sleep(std.time.millis((next_press-now).to_i64())) }
+        if !press(v.digit(digits.byte(sent))) { return "key_failed" }
+        next_press = clock.elapsed_ms()+240u64
+        retries = 0u64
+        sent = sent+1u64
     }
     ""
 }
