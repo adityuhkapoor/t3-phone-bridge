@@ -45,7 +45,7 @@ pub fn fnv1a_64(s: str) -> u64 {
 
 pub fn is_ui_mutating_op(op: str) -> bool {
     match op {
-        "tap" | "tap_ref" | "tap_label" | "double_tap" | "long_press" | "swipe" | "keys" | "tap_and_type" | "button" | "launch" | "activate" | "open_url" | "scroll_to" => true,
+        "tap" | "tap_ref" | "tap_label" | "double_tap" | "long_press" | "swipe" | "keys" | "tap_and_type" | "button" | "lock" | "launch" | "activate" | "open_url" | "scroll_to" => true,
         _ => false,
     }
 }
@@ -290,6 +290,126 @@ pub fn is_locked_observation(obs: Observation) -> bool {
     obs.image_b64.is_none() && obs.text_json.starts_with("{\"ok\":false,\"httpStatus\":423,")
 }
 
+pub fn is_unauthorized_wda_observation(obs: Observation) -> bool {
+    if is_locked_observation(obs) || obs.image_b64.is_some() {
+        return false
+    }
+    if obs.text_json.starts_with("{\"ok\":true") {
+        return false
+    }
+    if !obs.text_json.starts_with("{\"ok\":false,") {
+        return false
+    }
+    if obs.text_json.contains("\"httpStatus\":423") {
+        return false
+    }
+    let low = t3_phone_mcp.http.ascii_lower(obs.text_json)
+    low.contains("not authorized")
+        || low.contains("automation mode")
+        || low.contains("enableautomationmode")
+        || low.contains("\"wdaauthorized\":false")
+        || low.contains("xctdaemon")
+}
+
+priv fn has_wda_authorized_false(val: std.json.Value) -> bool {
+    if jbool(val, "wdaAuthorized") is .Some(false) {
+        return true
+    }
+    if val.get_view("value") is .Some(vv) {
+        if vv.is_object() {
+            if jbool(vv, "wdaAuthorized") is .Some(false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn format_http_error_parts(resp: t3_phone_mcp.http.HttpResponse) -> (str, bool) {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let (detail, unauth): (str, bool) = match parsed_opt {
+        .Some(v) => {
+            let ua = has_wda_authorized_false(v)
+            let e = jstr(v, "error") ?? ""
+            let m = jstr(v, "message") ?? ""
+            let d = if !m.is_empty() && !e.is_empty() && m != e {
+                "${e}: ${m}"
+            } else if !m.is_empty() {
+                m
+            } else if !e.is_empty() {
+                e
+            } else if v.get_view("value") is .Some(vv) {
+                let ve = jstr(vv, "error") ?? ""
+                let vm = jstr(vv, "message") ?? ""
+                if !vm.is_empty() {
+                    vm
+                } else if !ve.is_empty() {
+                    ve
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            (d, ua)
+        }
+        .None => {
+            let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+            (raw.trim().clone(), false)
+        }
+    }
+    let msg = if detail.is_empty() {
+        "http ${resp.status}"
+    } else if detail.len() > 240u64 {
+        "http ${resp.status}: ${detail[0u64..240u64]}"
+    } else {
+        "http ${resp.status}: ${detail}"
+    }
+    (msg, unauth)
+}
+
+priv fn format_http_error_msg(resp: t3_phone_mcp.http.HttpResponse) -> str {
+    let (msg, unauth) = format_http_error_parts(resp)
+    if unauth {
+        "${msg} (\"wdaAuthorized\":false)"
+    } else {
+        msg
+    }
+}
+
+priv fn format_http_error_json(resp: t3_phone_mcp.http.HttpResponse, ms: u64) -> str {
+    let (msg, unauth) = format_http_error_parts(resp)
+    let unauth_kv = if unauth { ",\"wdaAuthorized\":false" } else { "" }
+    "{\"ok\":false,\"httpStatus\":${resp.status}${unauth_kv},\"error\":${std.json.encode(msg)},\"ms\":${ms}}"
+}
+
+priv fn try_silent_auto_heal(mut b: BridgeClient) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match ctl_req(mut b, "POST", "/heal", "{}", 4000u64) {
+        .Some(r) if r.status == 200u16 => {
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            match parsed_opt {
+                .Some(v) => {
+                    let auth = jbool(v, "authorized") ?? false
+                    let healed = jbool(v, "healed") ?? false
+                    auth || healed
+                }
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 priv enum ElementsFetch {
     Ok
     Locked { json: str }
@@ -306,8 +426,10 @@ priv enum OpOutcome {
     Ok
     OkScroll { json: str }
     OkClipboard { text: str }
+    OkStealth { enabled: bool }
     Locked { json: str }
     Err { msg: str }
+    ErrUnauth { msg: str }
 }
 
 priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
@@ -377,6 +499,43 @@ priv fn extract_scroll_json(val: std.json.Value) -> Option<str> {
     last_match
 }
 
+priv fn parse_stealth_bool(val: std.json.Value) -> Option<bool> {
+    if val.get_view("value") is .Some(vv) {
+        if vv.is_object() {
+            if jbool(vv, "stealth") is .Some(st) {
+                return .Some(st)
+            }
+        }
+    }
+    jbool(val, "stealth")
+}
+
+priv fn extract_stealth_bool(val: std.json.Value) -> Option<bool> {
+    if jbool(val, "stealth") is .Some(st) {
+        return .Some(st)
+    }
+    let last_match: Option<bool> = .None
+    if val.get_view("results") is .Some(rv) {
+        if rv.is_array() {
+            let n = rv.len()
+            let i: u64 = 0u64
+            while i < n {
+                if rv.at_view(i) is .Some(item) {
+                    if jstr(item, "op") is .Some(op) {
+                        if op == "stealth" {
+                            if jbool(item, "stealth") is .Some(st2) {
+                                last_match = .Some(st2)
+                            }
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    last_match
+}
+
 priv fn append_extra_fields(base_kv: str, val: std.json.Value) -> str {
     let out = std.bytes.Bytes.with_capacity(base_kv.len() + 64u64)
     out.push_str(base_kv)
@@ -393,6 +552,12 @@ priv fn append_extra_fields(base_kv: str, val: std.json.Value) -> str {
         }
         out.push_str("\"clipboard\":")
         out.push_str(std.json.encode(clip))
+    }
+    if extract_stealth_bool(val) is .Some(st) {
+        if out.len() > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("\"stealth\":${st}")
     }
     try { out.to_str()? } catch { std.Malformed { .. } => base_kv }
 }
@@ -873,7 +1038,7 @@ priv fn observe_with_min_ts_inner(
             .Some(resp) => {
                 let ms = t0.elapsed_ms()
                 return Observation {
-                    text_json: "{\"ok\":false,\"error\":\"http ${resp.status}\",\"ms\":${ms}}",
+                    text_json: format_http_error_json(resp, ms),
                     image_b64: .None,
                     image_mime: "image/jpeg",
                 }
@@ -1025,6 +1190,12 @@ pub fn observe_with_wait(
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let res = observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
+    if is_unauthorized_wda_observation(res) {
+        if try_silent_auto_heal(mut b) {
+            return observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
+        }
+        return res
+    }
     let wait_ms = clamp_i64(wait_for_unlock_ms, 0i64, 120000i64)
     if wait_ms > 0i64 && is_locked_observation(res) {
         let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_observe")
@@ -1107,11 +1278,20 @@ priv fn resolve_label(mut b: BridgeClient, needle: str) -> ResolvedCoord
     .NotFound
 }
 
+priv fn http_err_outcome(resp: t3_phone_mcp.http.HttpResponse) -> OpOutcome {
+    let (msg, unauth) = format_http_error_parts(resp)
+    if unauth {
+        .ErrUnauth { msg: msg }
+    } else {
+        .Err { msg: msg }
+    }
+}
+
 priv fn classify_wda_resp(resp: Option<t3_phone_mcp.http.HttpResponse>) -> OpOutcome {
     match resp {
         .Some(r) if r.status == 423u16 => .Locked { json: format_locked_json(r, 0u64) },
         .Some(r) if r.status < 400u16 => .Ok,
-        .Some(r) => .Err { msg: "http ${r.status}" },
+        .Some(r) => http_err_outcome(r),
         .None => .Err { msg: "wda unreachable" },
     }
 }
@@ -1172,9 +1352,10 @@ priv fn exec_single_wda_op(
         let dur = jf64(args, "duration") ?? 0.02
         let tap_payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)},\"duration\":${fmt_num(dur)}}"
         match classify_wda_resp(wda_req(mut b, "POST", "/wda/tap/0", tap_payload, 8000u64)) {
-            .Ok | .OkScroll { .. } | .OkClipboard { .. } => ()
+            .Ok | .OkScroll { .. } | .OkClipboard { .. } | .OkStealth { .. } => ()
             .Locked { json } => { return .Locked { json: json } }
             .Err { msg } => { return .Err { msg: msg } }
+            .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
         }
         let delay_raw = ji64(args, "delayMs") ?? 80i64
         let delay_ms = if delay_raw < 0i64 { 0i64 } else if delay_raw > 2000i64 { 2000i64 } else { delay_raw }
@@ -1269,6 +1450,39 @@ priv fn exec_single_wda_op(
             let payload = "{\"name\":${std.json.encode(btn)}}"
             classify_wda_resp(wda_req(mut b, "POST", "/wda/pressButton", payload, 8000u64))
         }
+    } else if op == "lock" {
+        classify_wda_resp(wda_req(mut b, "POST", "/wda/pressButton", "{\"name\":\"lock\"}", 8000u64))
+    } else if op == "stealth" {
+        let enabled = jbool(args, "enabled") ?? true
+        let payload = "{\"enabled\":${enabled}}"
+        match wda_req(mut b, "POST", "/wda/screen/stealth", payload, 8000u64) {
+            .Some(r) if r.status == 423u16 => .Locked { json: format_locked_json(r, 0u64) },
+            .Some(r) if r.status < 400u16 => {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                match parsed_opt {
+                    .Some(val) => {
+                        if jbool(val, "ok") is .Some(false) {
+                            let err_msg = jstr(val, "error") ?? "stealth failed"
+                            if has_wda_authorized_false(val) {
+                                return .ErrUnauth { msg: err_msg }
+                            }
+                            return .Err { msg: err_msg }
+                        }
+                        match parse_stealth_bool(val) {
+                            .Some(st) => .OkStealth { enabled: st },
+                            .None => .Ok,
+                        }
+                    }
+                    .None => .Ok,
+                }
+            }
+            .Some(r) => http_err_outcome(r),
+            .None => .Err { msg: "wda unreachable" },
+        }
     } else if op == "launch" || op == "activate" {
         let .Some(bid) = jstr(args, "bundleId") else { return .Err { msg: "missing bundleId" } }
         let path = if op == "launch" { "/wda/apps/launch" } else { "/wda/apps/activate" }
@@ -1306,7 +1520,11 @@ priv fn exec_single_wda_op(
                 match parsed_opt {
                     .Some(val) => {
                         if jbool(val, "ok") is .Some(false) {
-                            return .Err { msg: jstr(val, "error") ?? "scroll_to failed" }
+                            let err_msg = jstr(val, "error") ?? "scroll_to failed"
+                            if has_wda_authorized_false(val) {
+                                return .ErrUnauth { msg: err_msg }
+                            }
+                            return .Err { msg: err_msg }
                         }
                         if val.get_view("scroll") is .Some(sv) {
                             if sv.is_object() {
@@ -1326,7 +1544,7 @@ priv fn exec_single_wda_op(
                     .None => .Ok,
                 }
             }
-            .Some(r) => .Err { msg: "http ${r.status}" },
+            .Some(r) => http_err_outcome(r),
             .None => .Err { msg: "wda unreachable" },
         }
     } else if op == "set_clipboard" {
@@ -1347,7 +1565,7 @@ priv fn exec_single_wda_op(
                     .None => .Err { msg: "invalid /wda/pasteboard response" },
                 }
             }
-            .Some(r) => .Err { msg: "http ${r.status}" },
+            .Some(r) => http_err_outcome(r),
             .None => .Err { msg: "wda unreachable" },
         }
     } else {
@@ -1474,6 +1692,19 @@ priv fn append_normalized_step(
         let btn = jstr(step, "button") ?? jstr(step, "name") ?? "home"
         if count > 0u64 { out.push_byte(44u8) }
         out.push_str("{\"op\":\"button\",\"button\":${std.json.encode(btn)},\"name\":${std.json.encode(btn)}}")
+        count = count + 1u64
+        return .None
+    }
+    if op == "lock" {
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"button\",\"button\":\"lock\",\"name\":\"lock\"}")
+        count = count + 1u64
+        return .None
+    }
+    if op == "stealth" {
+        let enabled = jbool(step, "enabled") ?? true
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"op\":\"stealth\",\"enabled\":${enabled}}")
         count = count + 1u64
         return .None
     }
@@ -1617,8 +1848,31 @@ priv fn extract_batch_error(val: std.json.Value) -> str {
     "batch failed"
 }
 
+priv fn count_succeeded_batch_steps(val: std.json.Value) -> u64 {
+    let from_results: u64 = 0u64
+    if val.get_view("results") is .Some(rv) {
+        if rv.is_array() {
+            let i: u64 = 0u64
+            let n = rv.len()
+            while i < n {
+                if rv.at_view(i) is .Some(item) {
+                    if jbool(item, "ok") is .Some(true) {
+                        from_results = from_results + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    let from_field: u64 = match ji64(val, "executed") {
+        .Some(e) if e > 0i64 => e.to_u64(),
+        _ => 0u64,
+    }
+    if from_field > from_results { from_field } else { from_results }
+}
+
 priv enum BatchHttpOutcome {
-    Done { obs: Observation }
+    Done { obs: Observation, executed: u64 }
     Fallback404
 }
 
@@ -1640,7 +1894,8 @@ priv fn exec_fused_batch(
                     text_json: format_locked_json(resp, t0.elapsed_ms()),
                     image_b64: .None,
                     image_mime: "image/jpeg",
-                }
+                },
+                executed: 0u64,
             }
         }
         .Some(resp) if resp.status == 404u16 => {
@@ -1657,19 +1912,22 @@ priv fn exec_fused_batch(
                 .Some(val) => {
                     let ok = jbool(val, "ok") ?? true
                     if !ok {
+                        let succeeded = count_succeeded_batch_steps(val)
+                        let unauth_kv = if has_wda_authorized_false(val) { ",\"wdaAuthorized\":false" } else { "" }
                         let err_msg = extract_batch_error(val)
                         let ms = t0.elapsed_ms()
                         return .Done {
                             obs: Observation {
-                                text_json: "{\"ok\":false,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
+                                text_json: "{\"ok\":false,\"executed\":${succeeded}${unauth_kv},\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
                                 image_b64: .None,
                                 image_mime: "image/jpeg",
-                            }
+                            },
+                            executed: succeeded,
                         }
                     }
                     let merged_prefix = append_extra_fields(ok_prefix_kv, val)
                     update_pts_from_field(mut b, val)
-                    let want_elems = obs_mode != "vision" && obs_mode != "jpeg" && obs_mode != "jpg"
+                    let want_elems = obs_mode != "vision" && obs_mode != "jpeg" && obs_mode != "jpg" && obs_mode != "none"
                     let got_elems = if want_elems { parse_elements_cache(mut b, val) } else { false }
                     if obs_mode == "none" {
                         if is_mutation {
@@ -1682,13 +1940,15 @@ priv fn exec_fused_batch(
                                 text_json: "{${merged_prefix},\"ms\":${ms}}",
                                 image_b64: .None,
                                 image_mime: "image/jpeg",
-                            }
+                            },
+                            executed: 0u64,
                         }
                     }
                     let jb64 = extract_jpeg_b64(val)
                     let img_src = if jb64.is_some() { "observe" } else { "none" }
                     .Done {
-                        obs: build_obs_result(mut b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), merged_prefix, is_mutation)
+                        obs: build_obs_result(mut b, got_elems, move jb64, "image/jpeg", img_src, t0.elapsed_ms(), merged_prefix, is_mutation),
+                        executed: 0u64,
                     }
                 }
                 .None => {
@@ -1703,7 +1963,8 @@ priv fn exec_fused_batch(
                                 text_json: "{${ok_prefix_kv},\"ms\":${ms}}",
                                 image_b64: .None,
                                 image_mime: "image/jpeg",
-                            }
+                            },
+                            executed: 0u64,
                         }
                     }
                     .Done {
@@ -1711,19 +1972,30 @@ priv fn exec_fused_batch(
                             text_json: "{\"ok\":false,\"error\":\"invalid /wda/batch response\",\"ms\":${ms}}",
                             image_b64: .None,
                             image_mime: "image/jpeg",
-                        }
+                        },
+                        executed: 0u64,
                     }
                 }
             }
         }
         .Some(resp) => {
             let ms = t0.elapsed_ms()
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            let succeeded = match parsed_opt {
+                .Some(v) => count_succeeded_batch_steps(v),
+                .None => 0u64,
+            }
             .Done {
                 obs: Observation {
-                    text_json: "{\"ok\":false,\"error\":\"http ${resp.status}\",\"ms\":${ms}}",
+                    text_json: format_http_error_json(resp, ms),
                     image_b64: .None,
                     image_mime: "image/jpeg",
-                }
+                },
+                executed: succeeded,
             }
         }
         .None => {
@@ -1733,7 +2005,8 @@ priv fn exec_fused_batch(
                     text_json: "{\"ok\":false,\"error\":\"wda unreachable\",\"ms\":${ms}}",
                     image_b64: .None,
                     image_mime: "image/jpeg",
-                }
+                },
+                executed: 0u64,
             }
         }
     }
@@ -1743,11 +2016,16 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
-    let obs_mode = jstr(args, "observe") ?? "auto"
+    let op = jstr(args, "op") ?? ""
+    let is_lock_op = op == "lock" || (op == "button" && (jstr(args, "button") ?? jstr(args, "name") ?? "") == "lock")
+    let obs_mode = match jstr(args, "observe") {
+        .Some(m) => m,
+        .None => if is_lock_op || op == "stealth" { "none" } else { "auto" },
+    }
     let max_dim = ji64(args, "maxDim") ?? 480i64
     let quality = jf64(args, "quality") ?? 0.55
-    let op = jstr(args, "op") ?? ""
     let is_mutation = is_ui_mutating_op(op)
+    let base_ok_kv = if is_lock_op { "\"ok\":true,\"locked\":true" } else { "\"ok\":true" }
 
     // 1. Single-RTT fused POST /wda/batch (action + smart waitSettled + observe)
     // Bypass batch when observe="none" on pure wait or get_clipboard (direct GET /wda/pasteboard).
@@ -1765,8 +2043,8 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         }
         let steps_str = try { steps_buf.to_str()? } catch { std.Malformed { .. } => "" }
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, op == "wait" || op == "get_clipboard")
-        match exec_fused_batch(mut b, body_str, obs_mode, "\"ok\":true", 35000u64, t0, is_mutation) {
-            .Done { obs } => { return obs }
+        match exec_fused_batch(mut b, body_str, obs_mode, base_ok_kv, 35000u64, t0, is_mutation) {
+            .Done { obs, .. } => { return obs }
             .Fallback404 => ()
         }
     }
@@ -1778,9 +2056,10 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     let settle_ms = if settle_raw < 0i64 { 0i64 } else if settle_raw > 10000i64 { 10000i64 } else { settle_raw }
 
     let extra_prefix = match outcome {
-        .Ok => "\"ok\":true",
+        .Ok => base_ok_kv,
         .OkScroll { json } => "\"ok\":true,\"scroll\":${json}",
         .OkClipboard { text } => "\"ok\":true,\"clipboard\":${std.json.encode(text)}",
+        .OkStealth { enabled } => "\"ok\":true,\"stealth\":${enabled}",
         .Locked { json } => {
             return Observation {
                 text_json: json,
@@ -1792,6 +2071,14 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
             let ms = t0.elapsed_ms()
             return Observation {
                 text_json: "{\"ok\":false,\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            }
+        }
+        .ErrUnauth { msg } => {
+            let ms = t0.elapsed_ms()
+            return Observation {
+                text_json: "{\"ok\":false,\"wdaAuthorized\":false,\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
                 image_b64: .None,
                 image_mime: "image/jpeg",
             }
@@ -1822,6 +2109,12 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let res = act_inner(mut b, args)
+    if is_unauthorized_wda_observation(res) {
+        if try_silent_auto_heal(mut b) {
+            return act_inner(mut b, args)
+        }
+        return res
+    }
     let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
     if wait_ms > 0i64 && is_locked_observation(res) {
         let op = jstr(args, "op") ?? "act"
@@ -1838,7 +2131,7 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     res
 }
 
-priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
+priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
@@ -1853,11 +2146,11 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         _ => .None,
     }
     let .Some(steps_arr) = steps_arr_opt else {
-        return Observation {
+        return (Observation {
             text_json: "{\"ok\":false,\"error\":\"missing steps array\"}",
             image_b64: .None,
             image_mime: "image/jpeg",
-        }
+        }, 0u64)
     }
 
     let n = steps_arr.len()
@@ -1878,11 +2171,11 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
                 }
                 if append_normalized_step(mut steps_buf, st_owned, mut step_count, false) is .Some(err_msg) {
                     let ms = t0.elapsed_ms()
-                    return Observation {
+                    return (Observation {
                         text_json: "{\"ok\":false,\"step\":${i},\"executed\":0,\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
                         image_b64: .None,
                         image_mime: "image/jpeg",
-                    }
+                    }, 0u64)
                 }
             }
             i = i + 1u64
@@ -1891,7 +2184,7 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         let body_str = build_batch_envelope(steps_str, args, obs_mode, max_dim, quality, false)
         let ok_kv = "\"ok\":true,\"executed\":${n},\"nativeBatch\":true"
         match exec_fused_batch(mut b, body_str, obs_mode, ok_kv, 35000u64, t0, batch_is_mutation) {
-            .Done { obs } => { return obs }
+            .Done { obs, executed } => { return (obs, executed) }
             .Fallback404 => ()
         }
     }
@@ -1900,6 +2193,7 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
     let executed: u64 = 0u64
     let last_scroll: Option<str> = .None
     let last_clip: Option<str> = .None
+    let last_stealth: Option<bool> = .None
     let i: u64 = 0u64
     while i < n {
         if steps_arr.at_view(i) is .Some(st) {
@@ -1921,20 +2215,32 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
                     last_clip = .Some(text)
                     executed = executed + 1u64
                 }
+                .OkStealth { enabled } => {
+                    last_stealth = .Some(enabled)
+                    executed = executed + 1u64
+                }
                 .Locked { json } => {
-                    return Observation {
+                    return (Observation {
                         text_json: json,
                         image_b64: .None,
                         image_mime: "image/jpeg",
-                    }
+                    }, executed)
                 }
                 .Err { msg } => {
                     let ms = t0.elapsed_ms()
-                    return Observation {
+                    return (Observation {
                         text_json: "{\"ok\":false,\"step\":${i},\"executed\":${executed},\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
                         image_b64: .None,
                         image_mime: "image/jpeg",
-                    }
+                    }, executed)
+                }
+                .ErrUnauth { msg } => {
+                    let ms = t0.elapsed_ms()
+                    return (Observation {
+                        text_json: "{\"ok\":false,\"step\":${i},\"executed\":${executed},\"wdaAuthorized\":false,\"error\":${std.json.encode(msg)},\"ms\":${ms}}",
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    }, executed)
                 }
             }
         }
@@ -1951,6 +2257,9 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
         extra_buf.push_str(",\"clipboard\":")
         extra_buf.push_str(std.json.encode(ct))
     }
+    if last_stealth is .Some(st) {
+        extra_buf.push_str(",\"stealth\":${st}")
+    }
     let fallback_prefix = try { extra_buf.to_str()? } catch { std.Malformed { .. } => "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false" }
 
     if obs_mode == "none" {
@@ -1959,29 +2268,37 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> Observation
             b.has_last_ui_hash = false
         }
         let ms = t0.elapsed_ms()
-        return Observation {
+        return (Observation {
             text_json: "{${fallback_prefix},\"ms\":${ms}}",
             image_b64: .None,
             image_mime: "image/jpeg",
-        }
+        }, executed)
     }
 
     let post_action_ms = std.time.wall_ns() / 1_000_000i64
     if settle_ms > 0i64 {
         std.time.sleep(std.time.millis(settle_ms))
     }
-    observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms, batch_is_mutation)
+    (observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, fallback_prefix, post_action_ms, batch_is_mutation), executed)
 }
 
 pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let res = batch_inner(mut b, args)
+    let (res, executed) = batch_inner(mut b, args)
+    if executed == 0u64 && is_unauthorized_wda_observation(res) {
+        if try_silent_auto_heal(mut b) {
+            let (retry_res, _) = batch_inner(mut b, args)
+            return retry_res
+        }
+        return res
+    }
     let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
-    if wait_ms > 0i64 && is_locked_observation(res) {
+    if executed == 0u64 && wait_ms > 0i64 && is_locked_observation(res) {
         let (unlocked, waited) = wait_until_unlocked(mut b, wait_ms, "Waiting for iPhone unlock/resume before phone_batch")
         if unlocked {
-            return batch_inner(mut b, args)
+            let (retry_res, _) = batch_inner(mut b, args)
+            return retry_res
         }
         return Observation {
             text_json: inject_waited_ms(res.text_json, waited),
@@ -1992,8 +2309,64 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     res
 }
 
+pub fn build_mirroring_doctor_json(awdl_active: bool, stealth_on: bool, app_running: bool) -> str {
+    let ready = awdl_active && !stealth_on
+    if ready {
+        "{\"ready\":true,\"awdlActive\":true,\"stealthMode\":false,\"appRunning\":${app_running}}"
+    } else {
+        let hint = if stealth_on && !awdl_active {
+            "Firewall Stealth Mode is enabled and awdl0 is inactive; run scripts/t3-phone-doctor.sh --fix to restore iPhone Mirroring."
+        } else if stealth_on {
+            "Firewall Stealth Mode is enabled (blocks peer-to-peer mirroring); run scripts/t3-phone-doctor.sh --fix to disable it."
+        } else {
+            "awdl0 is inactive (Wi-Fi/AWDL required for iPhone Mirroring); toggle Wi-Fi or run scripts/t3-phone-doctor.sh --fix."
+        }
+        "{\"ready\":false,\"awdlActive\":${awdl_active},\"stealthMode\":${stealth_on},\"appRunning\":${app_running},\"hint\":${std.json.encode(hint)}}"
+    }
+}
+
+priv fn probe_mirroring_doctor_json() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let fw_path = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+    let is_macos = try { std.sys.Fs.exists(fw_path)? } catch { std.sys.IoError { .. } => false }
+    if !is_macos {
+        return .None
+    }
+    let script = r#"AWDL=0; if ifconfig awdl0 2>/dev/null | grep -qE 'status: active|[<,]UP[,>]'; then AWDL=1; fi; STEALTH=0; if /usr/libexec/ApplicationFirewall/socketfilterfw --getstealthmode 2>/dev/null | grep -qiEw 'enabled|on'; then STEALTH=1; fi; APP=0; if pgrep -x "iPhone Mirroring" >/dev/null 2>&1; then APP=1; fi; printf '%s,%s,%s\n' "$AWDL" "$STEALTH" "$APP""#
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, 1_500_000_000u64)
+    let out_opt: Option<str> = try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } if code == 0u8 => .Some(o.stdout.trim().clone()),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(line) = out_opt else { return .None }
+    if line.len() != 5u64 {
+        return .None
+    }
+    let bytes = std.bytes.of_str(line)
+    if bytes[1u64] != 44u8 || bytes[3u64] != 44u8 {
+        return .None
+    }
+    if (bytes[0u64] != 48u8 && bytes[0u64] != 49u8)
+        || (bytes[2u64] != 48u8 && bytes[2u64] != 49u8)
+        || (bytes[4u64] != 48u8 && bytes[4u64] != 49u8)
+    {
+        return .None
+    }
+    let awdl_active = bytes[0u64] == 49u8
+    let stealth_on = bytes[2u64] == 49u8
+    let app_running = bytes[4u64] == 49u8
+    .Some(build_mirroring_doctor_json(awdl_active, stealth_on, app_running))
+}
+
 pub fn status(mut b: BridgeClient) -> str
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
     let ctl_json = match ctl_req(mut b, "GET", "/status", "", 3000u64) {
@@ -2018,10 +2391,14 @@ pub fn status(mut b: BridgeClient) -> str
         .None => "{\"error\":\"unreachable\"}",
     }
 
+    let mirroring_kv = match probe_mirroring_doctor_json() {
+        .Some(mj) => ",\"mirroring\":${mj}",
+        .None => "",
+    }
     let ms = t0.elapsed_ms()
     let wda_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.wda.ep))
     let ctl_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.ctl.ep))
-    "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}},\"ms\":${ms}}"
+    "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}}${mirroring_kv},\"ms\":${ms}}"
 }
 
 priv fn read_nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {

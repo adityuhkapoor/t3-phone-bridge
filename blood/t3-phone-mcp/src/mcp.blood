@@ -39,7 +39,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "open_url", "scroll_to", "set_clipboard", "get_clipboard", "wait", "wait_settled"]
+          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "lock", "stealth", "launch", "activate", "open_url", "scroll_to", "set_clipboard", "get_clipboard", "wait", "wait_settled"]
         },
         "x": {"type": "number"},
         "y": {"type": "number"},
@@ -60,7 +60,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "toX": {"type": "number"},
         "toY": {"type": "number"},
         "duration": {"type": "number", "description": "Seconds for swipe/long_press/tap"},
-        "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown)"},
+        "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown, lock)"},
+        "enabled": {"type": "boolean", "description": "Enable/disable OLED stealth dark-screen mode for op='stealth' (default true)"},
         "bundleId": {"type": "string", "description": "App bundle ID for launch/activate or optional target for open_url"},
         "ms": {"type": "integer", "description": "Milliseconds for op='wait'"},
         "observe": {
@@ -85,7 +86,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "steps": {
           "type": "array",
           "items": {"type": "object"},
-          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, launch, activate, open_url, scroll_to, set_clipboard, get_clipboard, wait, wait_settled; supports url, direction, maxSwipes, tap, step-level settleMs, submit, delayMs, minMs, maxMs)."
+          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, lock, stealth, launch, activate, open_url, scroll_to, set_clipboard, get_clipboard, wait, wait_settled; supports url, direction, maxSwipes, tap, step-level settleMs, submit, delayMs, minMs, maxMs, enabled)."
         },
         "observe": {
           "type": "string",
