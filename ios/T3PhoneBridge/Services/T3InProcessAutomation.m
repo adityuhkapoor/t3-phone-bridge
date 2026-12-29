@@ -91,6 +91,8 @@ implicitConfirmationInterval:(NSTimeInterval)interval
                                  arguments:(NSArray<NSString *> *)arguments
                                environment:(NSDictionary<NSString *, NSString *> *)environment
                                 completion:(void (^)(NSError * _Nullable error))completion;
+- (void)_XCT_openDefaultApplicationForURL:(NSURL *)url completion:(void (^)(NSError * _Nullable error))completion;
+- (void)_XCT_openURL:(NSURL *)url usingApplication:(NSString *)bundleID completion:(void (^)(NSError * _Nullable error))completion;
 - (void)_XCT_requestElementAtPoint:(CGPoint)point reply:(void (^)(id _Nullable element, NSError * _Nullable error))reply;
 - (void)_XCT_fetchAttributes:(NSArray<NSString *> *)attributes
                   forElement:(id)element
@@ -1383,6 +1385,51 @@ maximumFrequency:(NSUInteger)frequency
 
 + (void)activateAppWithBundleID:(NSString *)bundleID completion:(T3AutoVoidCompletion)completion {
     [self launchAppWithBundleID:bundleID completion:completion];
+}
+
++ (void)openURL:(NSURL *)url
+       bundleID:(NSString * _Nullable)bundleID
+     completion:(T3AutoVoidCompletion)completion {
+    [self openURL:url bundleID:bundleID allowAuthRetry:YES completion:completion];
+}
+
++ (void)openURL:(NSURL *)url
+       bundleID:(NSString * _Nullable)bundleID
+ allowAuthRetry:(BOOL)allowAuthRetry
+     completion:(T3AutoVoidCompletion)completion {
+    if (!url || url.scheme.length == 0) {
+        completion(T3MakeError(-53, @"Invalid URL: missing scheme"));
+        return;
+    }
+
+    void (^finish)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+        if (err && allowAuthRetry && T3IsNotAuthorizedError(err)) {
+            T3RetryAfterEnableAutomationMode(err, ^{
+                [self openURL:url bundleID:bundleID allowAuthRetry:NO completion:completion];
+            }, ^(NSError *combinedError) {
+                completion(combinedError);
+            });
+            return;
+        }
+        if (err) { T3RecordDaemonError(err); } else { T3RecordAuthorizedOK(); }
+        completion(err);
+    };
+
+    id proxy = [self currentProxy];
+    if (bundleID.length > 0 && proxy && [proxy respondsToSelector:@selector(_XCT_openURL:usingApplication:completion:)]) {
+        [proxy _XCT_openURL:url usingApplication:bundleID completion:finish];
+        return;
+    }
+    if (proxy && [proxy respondsToSelector:@selector(_XCT_openDefaultApplicationForURL:completion:)]) {
+        [proxy _XCT_openDefaultApplicationForURL:url completion:finish];
+        return;
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL ok) {
+            completion(ok ? nil : T3MakeError(-52, @"UIApplication openURL returned NO"));
+        }];
+    });
 }
 
 static NSString *T3ElementTypeName(NSUInteger rawType) {

@@ -414,6 +414,36 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
+    func openURL(_ urlString: String, bundleID: String?) async throws {
+        try gate.check()
+        guard let url = URL(string: urlString), let scheme = url.scheme, !scheme.isEmpty else {
+            throw InProcessWDAError(message: "Invalid URL: \(urlString)")
+        }
+        let targetBundle = (bundleID?.isEmpty == false) ? bundleID : nil
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            T3InProcessAutomation.open(url, bundleID: targetBundle) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+        }
+    }
+
+    func getClipboard() async throws -> String {
+        try gate.check()
+        let text = await MainActor.run { UIPasteboard.general.string ?? "" }
+        try gate.check()
+        return text
+    }
+
+    func setClipboard(_ text: String) async throws {
+        try gate.check()
+        await MainActor.run { UIPasteboard.general.string = text }
+        try gate.check()
+    }
+
     func pageSourceXML(maxDepth: Int, timeout: TimeInterval) async throws -> String {
         let clampedDepth = max(1, min(maxDepth, 24))
         let clampedTimeout = max(0.25, min(timeout, 10.0))
