@@ -37,7 +37,9 @@ struct BroadcastPickerOverlay: UIViewRepresentable {
 
 struct ContentView: View {
     @ObservedObject var controller: BridgeController
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
+    @State private var showDarkPhone = false
     @State private var setupURLDraft = ""
 
     var body: some View {
@@ -72,11 +74,30 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(controller: controller, feedback: controller.feedback)
             }
+            .sheet(isPresented: $showDarkPhone) {
+                DarkPhoneSetupSheet(controller: controller)
+            }
             .task {
                 if controller.probeReport == nil {
                     await controller.runGate0Probe()
                 }
             }
+        }
+        .accessibilityHidden(controller.stealthMode)
+        .overlay {
+            if controller.stealthMode {
+                StealthCurtainView { controller.setStealthMode(false) }
+                    .transition(.opacity)
+            }
+        }
+        .animation(.spring(duration: 0.35, bounce: 0), value: controller.stealthMode)
+        .statusBarHidden(controller.stealthMode)
+        .persistentSystemOverlays(controller.stealthMode ? .hidden : .automatic)
+        .onChange(of: controller.stealthMode) { _, active in
+            // A sheet floats above the curtain and would keep the screen lit.
+            guard active else { return }
+            showSettings = false
+            showDarkPhone = false
         }
         .preferredColorScheme(.dark)
     }
@@ -92,6 +113,8 @@ struct ContentView: View {
                 endsAt: controller.leaseEndsAt,
                 duration: controller.leaseDuration
             )
+            // Nobody sees the ring behind the curtain, so its animations rest as in the background.
+            .environment(\.scenePhase, controller.stealthMode ? .background : scenePhase)
             HeroText(phase: controller.phase, summary: controller.summary)
         }
         .frame(maxWidth: .infinity)
@@ -124,29 +147,32 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
+    /// Status only. Authorizing happens in the primary button.
     private var controlTile: some View {
-        if controller.control == .needsAuthorization {
-            Button {
-                Task { await controller.authorizeControl() }
-            } label: {
-                CapabilityTile(
-                    symbol: "lock.fill",
-                    title: "Authorize",
-                    level: .pending,
-                    busy: controller.isAuthorizing
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(controller.isAuthorizing)
-        } else {
-            CapabilityTile(
-                symbol: "hand.tap.fill",
-                title: "WDA",
-                level: controller.control == .ready ? .good : .off
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityValue(controller.control == .ready ? "Ready" : "Off")
+        CapabilityTile(
+            symbol: controller.control == .needsAuthorization ? "lock.fill" : "hand.tap.fill",
+            title: "WDA",
+            level: controlLevel,
+            busy: controller.isAuthorizing
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(controlValue)
+    }
+
+    private var controlLevel: CapabilityTile.Level {
+        switch controller.control {
+        case .ready: return .good
+        case .needsAuthorization: return .pending
+        case .off, .waiting: return .off
+        }
+    }
+
+    private var controlValue: String {
+        switch controller.control {
+        case .ready: return "Ready"
+        case .needsAuthorization: return "Needs authorization"
+        case .waiting: return "Starting"
+        case .off: return "Off"
         }
     }
 
@@ -168,6 +194,16 @@ struct ContentView: View {
                     PrimaryPill(title: "Use Passkey", symbol: "person.badge.key.fill", busy: controller.isBusy)
                 }
                 .disabled(controller.isBusy)
+            } else if needsControlAuthorization {
+                Button {
+                    Task { await controller.authorizeControl() }
+                } label: {
+                    PrimaryPill(title: "Authorize Control", symbol: "lock.open.fill", busy: controller.isAuthorizing)
+                        // The pill is white with black text, so multiplying colors only the fill.
+                        .colorMultiply(T3Palette.emerald)
+                }
+                .disabled(controller.isAuthorizing)
+                .accessibilityHint("Asks for Face ID or your passcode")
             } else if controller.isSessionActive {
                 Button { controller.togglePause() } label: {
                     PrimaryPill(
@@ -176,6 +212,7 @@ struct ContentView: View {
                         tint: controller.isPaused ? nil : T3Palette.amber
                     )
                 }
+                stealthButton
             } else {
                 Button {
                     Task { await controller.startSession() }
@@ -199,6 +236,33 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
+    /// A paused session offers Resume first, or pausing from the Live Activity would have no way back.
+    private var needsControlAuthorization: Bool {
+        controller.isSessionActive && controller.control == .needsAuthorization && !controller.isPaused
+    }
+
+    private var stealthButton: some View {
+        let active = controller.stealthMode
+        return Button { controller.toggleStealthMode() } label: {
+            Image(systemName: active ? "moon.stars.fill" : "moon.fill")
+                .font(.headline)
+                .foregroundStyle(active ? T3Palette.emerald : T3Palette.slate)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 58, height: 58)
+                .background((active ? T3Palette.emerald : T3Palette.slate).opacity(0.16), in: Circle())
+                .overlay {
+                    Circle()
+                        .strokeBorder(T3Palette.emerald, lineWidth: 2)
+                        .shadow(color: T3Palette.emerald.opacity(0.7), radius: 8)
+                        .opacity(active ? 1 : 0)
+                }
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("OLED Stealth")
+        .accessibilityValue(active ? "On" : "Off")
+        .accessibilityHint("Turns the screen black while agents keep working")
+    }
+
     @ViewBuilder
     private var message: some View {
         if let text = controller.bannerMessage {
@@ -216,6 +280,8 @@ struct ContentView: View {
     private var moreCard: some View {
         VStack(spacing: 14) {
             if !controller.needsGatewaySetup {
+                darkPhoneRow
+                Divider().overlay(Color.white.opacity(0.06))
                 passkeyRow
                 Divider().overlay(Color.white.opacity(0.06))
             }
@@ -224,6 +290,35 @@ struct ContentView: View {
         .padding(18)
         .background(T3Surface.card, in: T3Surface.tile)
         .padding(.top, 6)
+    }
+
+    private var darkPhoneRow: some View {
+        Button { showDarkPhone = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "moon.fill")
+                    .foregroundStyle(controller.isSessionActive ? T3Palette.emerald : Color.secondary)
+                    .frame(width: 26)
+                Text("Dark Phone & Mac")
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 8)
+                if controller.isSessionActive {
+                    Text("Stealth Ready")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(T3Palette.emerald)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows how to use the phone with its screen off")
     }
 
     private var passkeyRow: some View {
@@ -287,5 +382,253 @@ struct ContentView: View {
     private func saveGateway() {
         controller.saveGatewayProfile(name: "", httpsURL: setupURLDraft)
         setupURLDraft = ""
+    }
+}
+
+// MARK: - Stealth
+
+/// Black pixels are off on OLED, so this is a dark phone with a live session behind it.
+struct StealthCurtainView: View {
+    let wake: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Color.black
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 7) {
+                    dot
+                    Text("Stealth Active · Double-tap to wake")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white)
+                }
+                .opacity(0.22)
+                .padding(.bottom, 44)
+            }
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2, perform: wake)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Stealth screen active. Double tap to wake.")
+            .accessibilityAddTraits([.isButton, .isModal])
+            .accessibilityAction { wake() }
+    }
+
+    @ViewBuilder
+    private var dot: some View {
+        let circle = Circle().fill(T3Palette.emerald).frame(width: 6, height: 6)
+        if reduceMotion {
+            circle
+        } else {
+            circle.phaseAnimator([1.0, 0.3]) { view, level in
+                view.opacity(level)
+            } animation: { _ in
+                .easeInOut(duration: 1.8)
+            }
+        }
+    }
+}
+
+// MARK: - Dark phone sheet
+
+/// Two ways to keep the phone dark, each with the button that does it.
+struct DarkPhoneSetupSheet: View {
+    @ObservedObject var controller: BridgeController
+    @Environment(\.dismiss) private var dismiss
+    @State private var isLocking = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    stealthCard
+                    mirroringCard
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(T3Surface.background.ignoresSafeArea())
+            .navigationTitle("Dark Phone")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+
+    private var stealthCard: some View {
+        card(symbol: "moon.fill", title: "OLED Stealth", subtitle: "Works anywhere, Wi-Fi or 5G") {
+            Text("Tap the Moon and the screen goes black while agents keep working. Double-tap to wake.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            action(
+                title: "Go Dark Now",
+                symbol: "moon.fill",
+                enabled: controller.isSessionActive,
+                note: controller.isSessionActive
+                    ? "Apps an agent opens stay at the lowest brightness."
+                    : "Start a session first."
+            ) {
+                controller.setStealthMode(true)
+            }
+        }
+    }
+
+    private var mirroringCard: some View {
+        card(symbol: "macbook.and.iphone", title: "iPhone Mirroring", subtitle: "Phone locked, used from your Mac") {
+            Text("Stuck on “Connecting…”? Check these once on your Mac.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 16) {
+                SetupStep(
+                    number: 1,
+                    title: "Turn off the firewall’s Stealth Mode",
+                    detail: "System Settings → Network → Firewall → Options. Or run this on your Mac:",
+                    command: "t3-phone-doctor.sh --fix"
+                )
+                SetupStep(
+                    number: 2,
+                    title: "Clear the path between them",
+                    detail: "Same Wi-Fi, VPNs off, and MLO off if your router has Wi-Fi 7."
+                )
+                SetupStep(
+                    number: 3,
+                    title: "Pair once",
+                    detail: "Open iPhone Mirroring and choose to authenticate Automatically."
+                )
+            }
+            action(
+                title: "Lock iPhone Now",
+                symbol: "lock.fill",
+                busy: isLocking,
+                enabled: canLock && !isLocking,
+                note: lockNote
+            ) {
+                Task {
+                    isLocking = true
+                    await controller.lockDevice()
+                    isLocking = false
+                }
+            }
+        }
+    }
+
+    private var canLock: Bool {
+        controller.isSessionActive && controller.control == .ready
+    }
+
+    private var lockNote: String {
+        if !controller.isSessionActive { return "Start a session first." }
+        if !canLock { return "Authorize control first." }
+        return "Then open iPhone Mirroring on your Mac. T3 agents wait until you unlock."
+    }
+
+    private func card<Content: View>(
+        symbol: String,
+        title: String,
+        subtitle: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 38, height: 38)
+                    .background(T3Surface.control, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.headline)
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(T3Surface.card, in: T3Surface.tile)
+    }
+
+    private func action(
+        title: String,
+        symbol: String,
+        busy: Bool = false,
+        enabled: Bool,
+        note: String,
+        perform: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 10) {
+            Button(action: perform) {
+                PrimaryPill(title: title, symbol: symbol, tint: .white, busy: busy)
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            Text(note)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct SetupStep: View {
+    let number: Int
+    let title: String
+    let detail: String
+    var command: String?
+
+    /// Remembered, because the steps are done on another device.
+    @AppStorage private var done: Bool
+
+    init(number: Int, title: String, detail: String, command: String? = nil) {
+        self.number = number
+        self.title = title
+        self.detail = detail
+        self.command = command
+        _done = AppStorage(wrappedValue: false, "t3bridge.mirroringStep\(number)")
+    }
+
+    var body: some View {
+        Button { done.toggle() } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle")
+                    .font(.title3)
+                    .foregroundStyle(done ? T3Palette.emerald : .secondary)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 26)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if let command {
+                        Text(command)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(done ? "Done" : "Not done")
     }
 }

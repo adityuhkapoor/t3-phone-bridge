@@ -14,9 +14,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                alwaysOnSection
                 feedbackSection
-                controlSection
                 gatewaySection
+                pairingSection
                 diagnosticsSection
             }
             .navigationTitle("Settings")
@@ -103,15 +104,43 @@ struct SettingsView: View {
         }
     }
 
-    private var controlSection: some View {
-        Section("Control") {
-            Toggle("Auto-Start on Launch", isOn: $controller.autoStartOnLaunch)
-                .tint(T3Palette.emerald)
-            Toggle("Auto-Resume on Unlock", isOn: $controller.autoResumeOnUnlock)
-                .tint(T3Palette.emerald)
-            Picker("Auto-Off When Locked", selection: $controller.lockAutoOff) {
-                ForEach(LockAutoOff.allCases) { Text($0.label).tag($0) }
+    /// Every row says what it does, so nothing here needs a manual.
+    private var alwaysOnSection: some View {
+        Section("Always-On & Dark Phone") {
+            Toggle(isOn: $controller.autoStartOnLaunch) {
+                Text("Auto-Start on Launch")
+                Text("Connects when you open the app")
             }
+            Toggle(isOn: $controller.autoResumeOnUnlock) {
+                Text("Auto-Resume on Unlock")
+                Text("Goes live again, no extra tap")
+            }
+            Toggle(isOn: stealth) {
+                Text("OLED Stealth Screen")
+                Text(controller.isSessionActive
+                    ? "Black screen, double-tap to wake"
+                    : "Start a session to use this")
+            }
+            .disabled(!controller.isSessionActive)
+            Picker(selection: $controller.lockAutoOff) {
+                ForEach(LockAutoOff.allCases) { Text($0.label).tag($0) }
+            } label: {
+                Text("Auto-Off When Locked")
+                Text("Ends a session left locked")
+            }
+        }
+        .tint(T3Palette.emerald)
+    }
+
+    private var stealth: Binding<Bool> {
+        Binding(
+            get: { controller.stealthMode },
+            set: { controller.setStealthMode($0) }
+        )
+    }
+
+    private var pairingSection: some View {
+        Section("Pairing & Runner") {
             LabeledContent("Pairing File") {
                 Button(controller.hasPairingFile ? "Replace" : "Import") { showPairingImporter = true }
             }
