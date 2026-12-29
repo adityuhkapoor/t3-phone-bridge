@@ -27,9 +27,9 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func windowSizePoints() -> (width: Double, height: Double)
     func screenshotBase64PNG() async throws -> String
     func screenshotJPEG(maxDim: Int, quality: Double) async throws -> Data
-    func tap(x: Double, y: Double, duration: Double) async throws
+    func tap(x: Double, y: Double, duration: Double, waitForIdle: Bool) async throws
     func swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws
-    func performW3CActions(_ actions: [[String: Any]]) async throws
+    func performW3CActions(_ actions: [[String: Any]], waitForIdle: Bool) async throws
     func pressButton(name: String) async throws
     func typeText(_ text: String, frequency: Int) async throws
     func launchApp(bundleID: String) async throws
@@ -41,6 +41,14 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
 extension InProcessAutomationDriverProtocol {
     func authorizeAutomationMode() async throws -> String {
         try await authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+    }
+
+    func tap(x: Double, y: Double, duration: Double) async throws {
+        try await tap(x: x, y: y, duration: duration, waitForIdle: false)
+    }
+
+    func performW3CActions(_ actions: [[String: Any]]) async throws {
+        try await performW3CActions(actions, waitForIdle: false)
     }
 }
 
@@ -366,6 +374,26 @@ final class InProcessWDAServer {
         return num.intValue
     }
 
+    private static func boolOption(_ raw: Any?) -> Bool? {
+        if let value = raw as? Bool {
+            return value
+        }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            return num.intValue != 0
+        }
+        if let str = raw as? String {
+            switch str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "yes": return true
+            case "0", "false", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     private func decodeJSON(_ data: Data) -> [String: Any] {
         guard !data.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -532,7 +560,7 @@ final class InProcessWDAServer {
         }
     }
 
-    private static func framesRoughlyEqual(_ a: Data, _ b: Data) -> Bool {
+    static func framesRoughlyEqual(_ a: Data, _ b: Data) -> Bool {
         if a == b { return true }
         let maxLen = max(a.count, b.count)
         guard maxLen > 0 else { return true }
@@ -809,14 +837,16 @@ final class InProcessWDAServer {
                 guard let actions = json["actions"] as? [[String: Any]] else {
                     return fail(400, error: "invalid argument", message: "Missing actions array")
                 }
-                try await driver.performW3CActions(actions)
+                let waitForIdle = Self.boolOption(json["waitForIdle"]) ?? false
+                try await driver.performW3CActions(actions, waitForIdle: waitForIdle)
                 return ok(NSNull(), sessionId: sid)
 
             case ("POST", "/wda/tap/0"), ("POST", "/wda/tap"):
                 try await driver.ensureSession()
                 let dur = (json["duration"] as? NSNumber)?.doubleValue ?? 0.02
+                let waitForIdle = Self.boolOption(json["waitForIdle"]) ?? false
                 let pt = try await resolveCoordinates(step: json, op: "tap")
-                try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                try await driver.tap(x: pt.x, y: pt.y, duration: dur, waitForIdle: waitForIdle)
                 return ok(NSNull(), sessionId: sid)
 
             case ("POST", "/wda/dragfromtoforduration"):
@@ -1026,12 +1056,13 @@ final class InProcessWDAServer {
             let op = Self.batchOp(step)
             var stepEntry: [String: Any] = ["i": idx, "op": op]
 
+            let stepWaitForIdle = Self.boolOption(step["waitForIdle"]) ?? Self.boolOption(json["waitForIdle"]) ?? false
             do {
                 switch op {
                 case "tap":
                     let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.02
                     let pt = try await resolveCoordinates(step: step, op: op)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur, waitForIdle: stepWaitForIdle)
                     stepEntry["ok"] = true
 
                 case "tap_ref":
@@ -1042,7 +1073,7 @@ final class InProcessWDAServer {
                     var resolved = step
                     resolved["ref"] = ref
                     let pt = try await resolveCoordinates(step: resolved, op: op)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur, waitForIdle: stepWaitForIdle)
                     stepEntry["ok"] = true
                     stepEntry["ref"] = ref
                     stepEntry["c"] = [Int(pt.x.rounded()), Int(pt.y.rounded())]
@@ -1055,7 +1086,7 @@ final class InProcessWDAServer {
                     var resolved = step
                     resolved["label"] = label
                     let pt = try await resolveCoordinates(step: resolved, op: op)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: dur)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: dur, waitForIdle: stepWaitForIdle)
                     stepEntry["ok"] = true
                     if let ref = pt.matchedRef { stepEntry["ref"] = ref }
                     if let lbl = pt.matchedLabel { stepEntry["label"] = lbl }
@@ -1075,7 +1106,7 @@ final class InProcessWDAServer {
                     } else {
                         throw InProcessWDAError(message: "tap_and_type: missing text/value")
                     }
-                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02, waitForIdle: stepWaitForIdle)
                     let delayMs = max(0, min((step["delayMs"] as? NSNumber)?.intValue ?? 80, 2000))
                     if delayMs > 0 {
                         try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
@@ -1092,15 +1123,15 @@ final class InProcessWDAServer {
 
                 case "double_tap":
                     let pt = try await resolveCoordinates(step: step, op: op)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02, waitForIdle: false)
                     try? await Task.sleep(nanoseconds: 45_000_000)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02)
+                    try await driver.tap(x: pt.x, y: pt.y, duration: 0.02, waitForIdle: stepWaitForIdle)
                     stepEntry["ok"] = true
 
                 case "long_press":
                     let dur = (step["duration"] as? NSNumber)?.doubleValue ?? 0.65
                     let pt = try await resolveCoordinates(step: step, op: op)
-                    try await driver.tap(x: pt.x, y: pt.y, duration: max(0.3, dur))
+                    try await driver.tap(x: pt.x, y: pt.y, duration: max(0.3, dur), waitForIdle: stepWaitForIdle)
                     stepEntry["ok"] = true
 
                 case "swipe":

@@ -217,9 +217,38 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
-    func tap(x: Double, y: Double, duration: Double) async throws {
+    /// Waits for UI quiescence by polling low-resolution frames until two consecutive samples match.
+    /// Bounded and interruptible by `gate` so it never hangs indefinitely or leaks post-pause frames.
+    private func waitForUIIdle(minMs: Int = 60, maxMs: Int = 5000) async {
+        let clampedMin = max(0, min(minMs, 3000))
+        let clampedMax = max(clampedMin, min(maxMs, 5000))
+        let start = CFAbsoluteTimeGetCurrent()
+        if clampedMin > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(clampedMin) * 1_000_000)
+        }
+        var previous: Data?
+        while Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0) < clampedMax {
+            if gate.snapshot.hold != nil { break }
+            guard let sample = try? await captureJPEG(maxDim: 120, quality: 0.30) else {
+                break
+            }
+            if gate.snapshot.hold != nil { break }
+            if let prev = previous, InProcessWDAServer.framesRoughlyEqual(prev, sample) {
+                return
+            }
+            previous = sample
+            let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            let remainingMs = clampedMax - elapsedMs
+            if remainingMs <= 0 { break }
+            try? await Task.sleep(nanoseconds: UInt64(min(100, remainingMs)) * 1_000_000)
+        }
+    }
+
+    func tap(x: Double, y: Double, duration: Double, waitForIdle: Bool) async throws {
         try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // Uses testmanagerd implicitConfirmationInterval=0.0 in T3InProcessAutomation so taps
+            // never pay the 5.0-5.9s AX quiescence confirmation stall unless waitForIdle is requested.
             T3InProcessAutomation.synthesizeTap(at: CGPoint(x: x, y: y), duration: duration) { error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -227,6 +256,9 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                     continuation.resume(returning: ())
                 }
             }
+        }
+        if waitForIdle {
+            await waitForUIIdle()
         }
     }
 
@@ -247,7 +279,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
-    func performW3CActions(_ actions: [[String: Any]]) async throws {
+    func performW3CActions(_ actions: [[String: Any]], waitForIdle: Bool) async throws {
         // Minimal W3C pointer action compiler: down -> optional moves -> up.
         for source in actions {
             let type = (source["type"] as? String) ?? "pointer"
@@ -290,8 +322,11 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                         let sec = max(0.025, totalDurationMs / 1000.0)
                         if dist > 4.0 {
                             try await swipe(fromX: s.x, fromY: s.y, toX: e.x, toY: e.y, duration: max(0.05, sec))
+                            if waitForIdle {
+                                await waitForUIIdle()
+                            }
                         } else {
-                            try await tap(x: s.x, y: s.y, duration: sec)
+                            try await tap(x: s.x, y: s.y, duration: sec, waitForIdle: waitForIdle)
                         }
                     }
                     isDown = false
