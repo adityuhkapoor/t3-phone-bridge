@@ -58,6 +58,23 @@ grep -q playbooks "$dir/rpc"
 [[ $(grep -c gateway_failed "$dir/rpc") -eq 3 ]]
 ! grep -qE '1010|PRIVATE_MARKER' "$dir/rpc" || exit 1
 
+# No gateway or live dial request. Idle Continuity controls cannot fall
+# through to the handset, even with a locally bound numeric slot.
+"$bin" mcp --continuity --secrets-file "$dir/bundle" >"$dir/continuity" <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_status"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_send_dtmf","arguments":{"digits":"1"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_send_secret_dtmf","arguments":{"slot":"pin"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"call_speak","arguments":{"text":"test"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_hangup"}}
+RPC
+grep -Fq '\"transport\":\"continuity\"' "$dir/continuity"
+[[ $(grep -c no_active_call "$dir/continuity") -eq 4 ]]
+! grep -q 1010 "$dir/continuity" || exit 1
+"$bin" dry-run chexsystems --continuity | grep -q freeze_confirmed
+for conflict in --sip --inband-dtmf; do
+    if "$bin" dry-run chexsystems --continuity "$conflict" >/dev/null 2>&1; then exit 1; fi
+done
+
 cat >"$dir/mock.blood" <<'MOCK'
 namespace mock
 
@@ -70,7 +87,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         std.sys.Stdio.write_out("${port}\n")?
         let i = 0u64
         let speed = std.sys.Env.var("KEYPAD_BENCH") ?? ""
-        let count = if speed == "old" { 45u64 } else if speed == "new" { 11u64 } else { 5u64 }
+        let count = if speed == "denied" { 3u64 } else if speed == "old" { 45u64 } else if speed == "new" { 11u64 } else { 5u64 }
         while i < count {
             let fd = std.sys.Net.accept(listener)?
             defer std.sys.Net.close_quiet(move fd)
@@ -79,6 +96,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             let req = raw.to_str()?
             let code = if i == 4u64 && speed.is_empty() { "423 Locked" } else { "200 OK" }
             let body = if i == 4u64 && speed.is_empty() { "{\"error\":\"PRIVATE_MARKER\"}" }
+                else if speed == "denied" && i == 1u64 && req.starts_with("GET /observe?mode=elements ") { r#"{"elements":[]}"# }
+                else if speed == "denied" && i == 2u64 && req.starts_with("GET /status ") { r#"{"value":{"detail":"auth=DENIED(41)","authError":"PRIVATE_MARKER"}}"# }
                 else if req.starts_with("GET /status ") { "{\"bridgeConnected\":true,\"locked\":false,\"paused\":false}" }
                 else if req.starts_with("GET /observe") { r#"{"pts":[402,874],"elements":[{"t":"Btn","l":"1","c":[10,20]},{"t":"Btn","l":"0","c":[30,40]},{"t":"Btn","l":"End","c":[50,60]}]}"# }
                 else if req.starts_with("POST /wda/tap/0 ") && i == 3u64 { "{\"ok\":true}" }
@@ -109,6 +128,15 @@ out=$(echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call
 wait "$mock"
 mock=''
 echo "ok: file validation, external playbook, MCP tools, secret binding, mid-sequence 423"
+
+export KEYPAD_BENCH=denied
+: >"$dir/port"
+start_mock
+out=$("$bin" doctor)
+[[ "$out" == *wda_auth_denied* && "$out" != *PRIVATE_MARKER* && "$out" == *continuityReady* ]] || exit 1
+wait "$mock"
+mock=''
+echo "ok: Continuity isolation and empty WDA observation with denied authorization"
 
 # Compare with the previous binary by passing BASELINE_BIN to this script.
 cat >"$dir/bgcua" <<'BG'

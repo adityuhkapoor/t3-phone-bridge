@@ -4,6 +4,7 @@ namespace t3_phone_agent.status
 // the mutex out of all audio, process, network and JSON operations.
 pub struct Snapshot {
     pub active: bool = false,
+    pub transport: str = "iphone",
     pub start: u64 = 0u64,
     pub elapsed: u64 = 0u64,
     pub source: str = "none",
@@ -20,10 +21,14 @@ pub struct Snapshot {
 }
 
 pub fn reserve(lock: std.sync.Mutex<Snapshot>) -> bool needs { std.sys.Clock } {
+    reserve_for(lock,"iphone")
+}
+
+pub fn reserve_for(lock: std.sync.Mutex<Snapshot>, transport: str) -> bool needs { std.sys.Clock } {
     let start = std.sys.Clock.now()
     lock.with { mut s =>
         if s.active { false } else {
-            s = Snapshot { active: true, start: start, state: "starting", status: "starting" }
+            s = Snapshot { active: true, transport: transport.clone(), start: start, state: "starting", status: "starting" }
             true
         }
     }
@@ -79,6 +84,7 @@ pub fn report(lock: std.sync.Mutex<Snapshot>) -> str needs { std.sys.Clock } {
     let ms = if snap.active { (std.sys.Clock.now()-snap.start)/1000000u64 } else { snap.elapsed }
     let code = match snap.code { .Some(s) => std.json.encode(s), .None => "null" }
     let out = "{\"ok\":true,\"active\":${snap.active},\"elapsedMs\":${ms},\"audioSource\":${std.json.encode(snap.source)},"
+    out.push("\"transport\":${std.json.encode(snap.transport)},")
     out.push("\"state\":${std.json.encode(snap.state)},\"status\":${std.json.encode(snap.status)},\"overflowDrops\":${snap.drops},")
     out.push("\"bargeIns\":${snap.barge_ins},\"actions\":${std.json.encode(snap.actions)},")
     out.push("\"confirmationCode\":${code},\"transcript\":${std.json.encode(snap.tail)}}")

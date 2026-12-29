@@ -1,6 +1,6 @@
 # t3-phone-agent
 
-Build with Blood 0.0.24 and Xcode 26 or later. Blood implements both call transports, IVR rules, DSP, redaction and the stdio MCP server. The native bridge uses Apple frameworks for device audio, on-device speech, speech synthesis and Keychain access. SpeechAnalyzer is Swift-only and runs in the benchmark on macOS 26 or later. No third-party runtime is required.
+Build with Blood 0.0.24 and Xcode 26 or later. Blood implements the iPhone, Continuity and SIP transports, IVR rules, DSP, redaction and the stdio MCP server. The native bridge uses Apple frameworks for device audio, on-device speech, speech synthesis and Keychain access. SpeechAnalyzer is Swift-only and runs in the benchmark on macOS 26 or later. No third-party runtime is required.
 
 ## Local verification
 
@@ -44,9 +44,17 @@ Bind one JSON object of string values at launch using either `--keychain-service
 
 Reports contain action kinds, a redacted transcript and a newly detected confirmation code. Treat the report as sensitive. The agent masks case-insensitive vault text, numeric variants, spoken sequences and matching four-digit windows. A code overlapping a vault number is withheld. Transcription errors, split words and information absent from the vault can still expose personal information. Native secret buffers are wiped, but managed string copies may remain in memory. Keychain reads first use Security.framework. On authorization, interaction or item-not-found errors the bridge tries the system security tool through a private pipe with a 2.5 second deadline.
 
-Speech recognition warms up before dialing. On macOS 14.2 and newer, the agent first tries a private mono tap restricted to FaceTime, iPhone Mirroring and the call service. A silent healthy tap stays open. Creation or device failure falls back to an authorized microphone. Set `T3_PHONE_AUDIO_MODE=mic` to explicitly select it. Microphone capture automatically selects Speaker on the phone, requests voice processing and gates recognition during playback. Local speech and in-band tones may be audible to bystanders. Delivery depends on the physical audio route. Ring overflow evicts the oldest samples and reports the count in `overflowDrops`.
+Speech recognition warms up before dialing. On macOS 14.2 and newer, the agent first tries a private mono tap restricted to Phone, FaceTime, iPhone Mirroring and their call services. The agent refreshes the process list on connection. A silent healthy tap stays open. On the iPhone gateway path, creation or device failure falls back to an authorized microphone. Set `T3_PHONE_AUDIO_MODE=mic` to explicitly select it. Microphone capture automatically selects Speaker on the phone, requests voice processing and gates recognition during playback. Local speech and in-band tones may be audible to bystanders. Delivery depends on the physical audio route. Ring overflow evicts the oldest samples and reports the count in `overflowDrops`.
 
 The phone gateway accepts loopback HTTP through `T3_PHONE_CTL_URL` and `T3_PHONE_WDA_URL`. The keypad uses one layout and Mirroring geometry per batch, checks privacy before each digit and retries only explicit rejection. An HTTP 423 or ambiguous click stops dispatch. Override the optional Mirroring helper with `T3_PHONE_BGCUA_BIN`.
+
+### macOS Continuity Calling
+
+Use `--continuity` with `call` or `mcp` on macOS 26 with Phone configured for calls from your iPhone. The Mac needs Accessibility trust, on-device Speech recognition and permission to capture system audio. The transport opens the configured number in Phone with activation disabled. It checks the call UI and presses controls through Accessibility without moving the pointer. It uses English control labels. The Mac handles the call directly, independently of WDA and Mirroring.
+
+Run `t3-phone-agent doctor` first. An empty WDA observation followed by a denial on the WDA status endpoint reports `callState` as `wda_auth_denied`. The independent `continuityReady` check covers Phone installation, Accessibility trust, local recognition availability and a candidate input route. The `audio.tapTargets` list shows the matching CoreAudio processes. Doctor does not open a tap, test carrier service or place a call.
+
+Continuity requires a working process tap unless you explicitly set `T3_PHONE_AUDIO_MODE=mic`. A lost tap stops automation. Keypad actions use the in-call buttons and recheck the call before every key. Combining `--continuity` with `--sip` or `--inband-dtmf` is rejected. **The tap captures incoming audio only.** Speech synthesis still plays through the Mac output. A headset can prevent the other party from hearing it. Use keypad prompts when the physical route cannot carry speech.
 
 ### Unexpected prompts
 
@@ -69,9 +77,9 @@ The synthesizer resamples each callback into a bounded PCM16 ring. The media loo
 
 ## MCP
 
-Run `t3-phone-agent mcp` with the same local binding options. A startup `--playbook` is exposed under the alias `external`. The transport is newline-delimited JSON-RPC 2.0. Use only with a trusted client authorized to control real calls. Use `{"playbook":"ivr-navigator","async":true}` for a non-blocking start. The default is synchronous. Only one automated call may run per server. During an asynchronous call both transports accept manual speech and keypad commands. A `queued` response acknowledges admission to the eight-entry FIFO. The call loop checks for new actions each tick. A new action can replace speech. A digit batch, an in-progress gateway operation or a hook may delay dispatch. Secret keypad commands store only a validated numeric slot name and resolve its value at dispatch. The iPhone path rechecks call and privacy state, including between digits. Manual actions do not consume automatic playbook retries.
+Run `t3-phone-agent mcp` with the same local binding options. A startup `--playbook` is exposed under the alias `external`. The transport is newline-delimited JSON-RPC 2.0. Use only with a trusted client authorized to control real calls. Use `{"playbook":"ivr-navigator","async":true}` for a non-blocking start. The default is synchronous. Only one automated call may run per server. During an asynchronous call all three transports accept manual speech and keypad commands. A `queued` response acknowledges admission to the eight-entry FIFO. The call loop checks for new actions each tick. A new action can replace speech. A digit batch, an in-progress gateway operation or a hook may delay dispatch. Secret keypad commands store only a validated numeric slot name and resolve its value at dispatch. The iPhone path rechecks call and privacy state, including between digits. Manual actions do not consume automatic playbook retries.
 
-A full queue returns `call_busy`. Hangup takes priority at the next loop checkpoint. Pending actions are discarded at teardown. Without an automated call, the iPhone tools retain direct control of an existing handset call and SIP controls return `no_active_call`.
+A full queue returns `call_busy`. Hangup takes priority at the next loop checkpoint. Pending actions are discarded at teardown. Without an automated call, the iPhone tools retain direct control of an existing handset call and Continuity and SIP controls return `no_active_call`.
 
 | Tool | Arguments |
 | --- | --- |
@@ -82,6 +90,6 @@ A full queue returns `call_busy`. Hangup takes priority at the next loop checkpo
 | `call_send_secret_dtmf` | Local `slot` name |
 | `call_speak` | Public `text` |
 
-The in-memory `call_status` snapshot includes active state, elapsed time, audio source, overflow count, `bargeIns`, playbook state, outcome, the last eight action kinds, the last eight redacted lines and the captured code. Manual action kinds are `manual_dtmf`, `manual_dtmf_secret` and `manual_speak`. The snapshot omits pending actions and payloads. It is replaced on the next call and disappears on server exit.
+The in-memory `call_status` snapshot includes the selected transport, active state, elapsed time, audio source, overflow count, `bargeIns`, playbook state, outcome, the last eight action kinds, the last eight redacted lines and the captured code. Manual action kinds are `manual_dtmf`, `manual_dtmf_secret` and `manual_speak`. The snapshot omits pending actions and payloads. It is replaced on the next call and disappears on server exit.
 
 Paths, credentials and raw slot bindings are rejected as tool arguments. The server cannot prevent a client from recording inputs it has already received. Keep sensitive values entirely out of tool messages.

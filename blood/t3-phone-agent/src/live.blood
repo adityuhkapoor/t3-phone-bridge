@@ -8,11 +8,24 @@ pub fn outcome(op: t3_phone_agent.phone.CallOpResult) -> str {
     }
 }
 
-pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.ivr.IvrAction,
-    v: t3_phone_agent.vault.SecretVault, inband: bool) -> str
+priv fn active(g: t3_phone_agent.phone.GatewayClient, continuity: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    if !continuity { return outcome(g.active()) }
+    if t3_phone_agent.continuity.snapshot("").active() { "" } else { "no_active_call" }
+}
+
+priv fn hangup(g: t3_phone_agent.phone.GatewayClient, continuity: bool) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
 {
-    let check = outcome(g.active())
+    if continuity { t3_phone_agent.continuity.hangup() } else { outcome(g.hangup()) }
+}
+
+pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.ivr.IvrAction,
+    v: t3_phone_agent.vault.SecretVault, inband: bool, continuity: bool) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let check = active(g,continuity)
     if !check.is_empty() { return check }
     let keys = ""
     let text = ""
@@ -27,13 +40,13 @@ pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.iv
             let .Some(raw) = v.get(slot) else { return "missing_secret" }
             text = if as_digits { t3_phone_agent.vault.spoken_digits(raw) } else { raw }
         }
-        .Hangup => { return outcome(g.hangup()) }
-        .Wait => { return "" }
-        .Handoff => { return "" }
+        .Hangup => { return hangup(g,continuity) }
+        .Wait | .Handoff => { return "" }
     }
     if !text.is_empty() {
         return if t3_phone_agent.macos.begin(text) { "" } else { "tts_failed" }
     }
+    if continuity { return t3_phone_agent.continuity.dial_dtmf(keys) }
     if !inband { return outcome(g.dial_dtmf(keys,240i64)) }
     // Recheck privacy between in-band tones, including secret sequences.
     let i = 0u64
@@ -49,7 +62,7 @@ pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.iv
 }
 
 pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVault,
-    inband: bool, seconds: i64, hook: str, sip: bool, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> t3_phone_agent.ivr.Machine
+    inband: bool, seconds: i64, hook: str, sip: bool, continuity: bool, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> t3_phone_agent.ivr.Machine
     needs { std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
 {
     let m = t3_phone_agent.ivr.Machine.new(pb)
@@ -65,19 +78,30 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
         return m
     }
     let gw = t3_phone_agent.phone.GatewayClient.from_env()
-    let state = gw.state()
-    if state == "locked" { m.status = "device_locked"; return m }
-    if state == "unavailable" { m.status = "gateway_failed"; return m }
-    if state == "in_call" || state == "ringing" || state == "keypad_open" { m.status = "already_in_call"; return m }
+    if !continuity {
+        let state = gw.state()
+        if state == "locked" { m.status = "device_locked"; return m }
+        if state == "wda_auth_denied" { m.status = state; return m }
+        if state == "unavailable" { m.status = "gateway_failed"; return m }
+        if state == "in_call" || state == "ringing" || state == "keypad_open" { m.status = "already_in_call"; return m }
+    }
     if !t3_phone_agent.ivr.valid_dial(pb.dial_number) { m.status = "missing_dial"; return m }
-    if !t3_phone_agent.macos.stt_start(true) { m.status = "stt_unavailable"; return m }
+    let tap_only = continuity && (std.sys.Env.var("T3_PHONE_AUDIO_MODE") ?? "") != "mic"
+    if !t3_phone_agent.macos.stt_start(tap_only) { m.status = "stt_unavailable"; return m }
+    defer t3_phone_agent.macos.AudioSys.continuity_clear()
     defer t3_phone_agent.macos.stt_stop()
     let source = t3_phone_agent.macos.audio_source()
+    if tap_only && source != "tap" { m.status = "tap_required"; return m }
     t3_phone_agent.status.update(lock,m,source,0u64,false)
     if (lock.with { mut s => s.hangup }) { m.status = "cancelled"; return m }
-    let result = outcome(gw.dial_number(pb.dial_number))
+    let result = if continuity { t3_phone_agent.continuity.dial_number(pb.dial_number,lock) }
+        else { outcome(gw.dial_number(pb.dial_number)) }
     if !result.is_empty() { m.status = result; return m }
-    if t3_phone_agent.macos.audio_source() == "mic" {
+    if source == "tap" {
+        let refreshed = t3_phone_agent.macos.AudioSys.refresh_tap() != 0i32
+        if continuity && !refreshed { m.status = "tap_refresh_failed"; return m }
+    }
+    if !continuity && source == "mic" {
         let route = outcome(gw.enable_speaker())
         if !route.is_empty() { m.status = route; return m }
     }
@@ -93,19 +117,19 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
     while m.status.is_empty() {
         let now = clock.elapsed_ms().to_i64()
         if (lock.with { mut s => s.hangup }) {
-            let end = outcome(gw.hangup())
+            let end = hangup(gw,continuity)
             m.status = if end.is_empty() { "hung_up" } else { end }
             break
         }
         if now >= seconds*1000i64 { m.status = "timeout"; break }
         if now >= check_at {
             t3_phone_agent.status.update(lock,m,source,t3_phone_agent.macos.AudioSys.overflow_drops(),false)
-            let check = outcome(gw.active())
+            let check = active(gw,continuity)
             if !check.is_empty() { m.status = check; break }
             check_at = now + 1000i64
         }
         if speaking && now >= guard_at {
-            let check = outcome(gw.guard())
+            let check = if continuity { active(gw,true) } else { outcome(gw.guard()) }
             if !check.is_empty() { m.status = check; break }
             guard_at = now+100i64
         }
@@ -118,7 +142,8 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
             .Some(op.clone())
         } else {
             let .Some(pcm) = t3_phone_agent.macos.frame() else { m.status = "audio_failed"; break }
-            if source == "tap" && t3_phone_agent.macos.audio_source() == "mic" {
+            if tap_only && t3_phone_agent.macos.audio_source() != "tap" { m.status = "tap_required"; break }
+            if !continuity && source == "tap" && t3_phone_agent.macos.audio_source() == "mic" {
                 source = "mic"
                 let route = outcome(gw.enable_speaker())
                 if !route.is_empty() { m.status = route; break }
@@ -153,7 +178,7 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
             t3_phone_agent.status.update(lock,m,source,t3_phone_agent.macos.AudioSys.overflow_drops(),false)
             if action is .Handoff { break }
             t3_phone_agent.macos.stt_reset()
-            let err = dispatch(gw,action,v,inband)
+            let err = dispatch(gw,action,v,inband,continuity)
             if !err.is_empty() { m.status = err; break }
             speaking = action is .Speak { .. } || action is .SpeakSecret { .. }
             speak_start = clock.elapsed_ms().to_i64()

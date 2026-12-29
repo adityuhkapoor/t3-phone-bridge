@@ -22,6 +22,7 @@ mkdir -p .build/lib/swift
 cp "$(xcrun --show-sdk-path)"/usr/lib/swift/*.tbd .build/lib/swift/
 ar rcs .build/lib/libt3pa_macos.a .build/lib/macos_audio_bridge.o .build/lib/analyzer.o
 
+# Blood links AppKit and ApplicationServices via package.blood.
 "$BLOOD_BIN" build --release -o "$OUT"
 chmod +x "$OUT"
 echo "Built $OUT"

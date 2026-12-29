@@ -72,7 +72,10 @@ pub fn parse(input: str, require_cue: bool) -> Option<str> {
     let i = 0u64
     while i < tokens.len() {
         let w = tokens[i]
-        if w == "pin" || w == "confirmation" || w == "reference" || w == "passcode" || w == "code" {
+        // Includes "your freeze PIN", "security freeze PIN", "PIN number"
+        // and "confirmation number". Postal prompts are not code readbacks.
+        let postal = i > 0u64 && (tokens[i-1u64] == "zip" || tokens[i-1u64] == "postal")
+        if w == "pin" || w == "confirmation" || w == "reference" || w == "passcode" || (w == "code" && !postal) {
             ready = true
             out = ""
             i = i + 1u64

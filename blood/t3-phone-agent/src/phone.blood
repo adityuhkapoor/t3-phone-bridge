@@ -138,8 +138,15 @@ pub enum ElementsResult {
 
 priv fn observation(body: str) -> ElementsResult {
     let elements = parse_elements_json(body)
-    if elements.is_empty() { return .Err { msg: "missing_elements" } }
     let v = try { std.json.Value.parse(body)? } catch { _ => { return .Err { msg: "invalid_observation" } } }
+    if elements.is_empty() {
+        // Only a genuinely empty list warrants the additional WDA probe.
+        // Malformed observations and missing coordinates remain unavailable.
+        let list = try { v.get("value")? } catch { std.NotFound { .. } => v }
+        list = try { list.get("elements")? } catch { std.NotFound { .. } => list }
+        if list.is_array() && list.len() == 0u64 { return .Err { msg: "missing_elements" } }
+        return .Err { msg: "invalid_observation" }
+    }
     let w = 0.0
     let h = 0.0
     if v.get_view("pts") is .Some(pts) { w = coord(pts,0u64); h = coord(pts,1u64) }
@@ -427,12 +434,28 @@ pub fn classify(elems: Vec<UiElement>) -> str {
     "unknown"
 }
 
+priv fn denied(v: std.json.Value) -> bool {
+    t3_phone_agent.json.string(v,"detail").contains("DENIED(41)") || !t3_phone_agent.json.string(v,"authError").trim().is_empty()
+}
+
+pub fn wda_auth_denied(raw: str) -> bool {
+    let v = try { std.json.Value.parse(raw)? } catch { _ => { return false } }
+    denied(v) || (v.get_view("value") is .Some(inner) && denied(inner))
+}
+
 pub fn GatewayClient.state(g: GatewayClient) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     match g.fetch_elements() {
         .Ok { elements, .. } => classify(elements),
         .Locked { .. } => "locked",
+        .Err { msg } if msg == "missing_elements" => {
+            match t3_phone_agent.http.request(g.wda,"GET","/status","",1000u64) {
+                .Some(r) if r.status == 423u16 => "locked",
+                .Some(r) if r.status == 200u16 && wda_auth_denied(r.body) => "wda_auth_denied",
+                _ => "unavailable",
+            }
+        }
         .Err { .. } => "unavailable",
     }
 }

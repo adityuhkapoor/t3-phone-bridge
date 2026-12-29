@@ -14,9 +14,14 @@ pub shareable extern service AudioSys {
     fn tts_stream_pop(mut dst: [u8]) -> i32 = "t3pa_sys_tts_stream_pop";
     fn tts_stream_stop() = "t3pa_sys_tts_stream_stop";
     fn rtp_input(pcm: [u8]) -> i32 = "t3pa_sys_rtp_input";
+    fn continuity_elements() -> u64 = "t3pa_sys_continuity_elements";
+    fn continuity_press(idx: u64) -> i32 = "t3pa_sys_continuity_press";
+    fn continuity_dial(digits: [u8]) -> i32 = "t3pa_sys_continuity_dial";
+    fn continuity_clear() = "t3pa_sys_continuity_clear";
+    fn refresh_tap() -> i32 = "t3pa_sys_refresh_tap";
     fn doctor() -> u64 = "t3pa_sys_doctor";
     fn speech_probe(mode: i32) -> i64 = "t3pa_sys_speech_probe";
-    fn stt_start(on_device_only: i32) -> i32 = "t3pa_sys_stt_start";
+    fn stt_start(mode: i32) -> i32 = "t3pa_sys_stt_start";
     fn stt_poll() -> u64 = "t3pa_sys_stt_poll";
     fn stt_reset_text() = "t3pa_sys_stt_reset_text";
     fn stt_stop() = "t3pa_sys_stt_stop";
@@ -57,8 +62,8 @@ pub fn doctor_json() -> str needs { AudioSys } {
     take_buf(AudioSys.doctor()) ?? "{\"error\":\"doctor unavailable\"}"
 }
 
-pub fn stt_start(on_device_only: bool) -> bool needs { AudioSys } {
-    AudioSys.stt_start(if on_device_only { 1i32 } else { 0i32 }) != 0i32
+pub fn stt_start(require_tap: bool) -> bool needs { AudioSys } {
+    AudioSys.stt_start(if require_tap { 3i32 } else { 1i32 }) != 0i32
 }
 
 pub fn transcript() -> str needs { AudioSys } {
