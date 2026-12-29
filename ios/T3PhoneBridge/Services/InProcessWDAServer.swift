@@ -196,6 +196,8 @@ final class InProcessWDAServer {
     private let healCoordinator = InProcessHealCoordinator()
     var onPrepareHeal: (@Sendable () async -> Void)?
     var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
+    /// Provides passively cached device and cruise-control telemetry without blocking on main.
+    var telemetryProvider: (@Sendable () -> [String: Any])?
     /// Called on arbitrary threads for every request, which is how the app learns that something
     /// happened without polling: the core checks `/status` every few seconds, and every agent action
     /// arrives here right after the gateway announced it.
@@ -779,6 +781,11 @@ final class InProcessWDAServer {
                 let stateStr = holdState
                     ?? (ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready"))
                 var statusPayload = diagnosticFields()
+                if let telemetry = telemetryProvider?() {
+                    for (key, value) in telemetry {
+                        statusPayload[key] = value
+                    }
+                }
                 statusPayload["ready"] = ready
                 statusPayload["inProcess"] = true
                 statusPayload["driverReady"] = driver.isReady

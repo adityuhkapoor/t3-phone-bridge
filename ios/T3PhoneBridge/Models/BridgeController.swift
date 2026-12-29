@@ -32,7 +32,22 @@ final class BridgeController: ObservableObject {
     /// "Sleeping": the phone is locked. Wakes by itself or turns off, see `deviceDidUnlock`.
     @Published private(set) var isDeviceLocked = false
     @Published var lockAutoOff: LockAutoOff {
-        didSet { UserDefaults.standard.set(lockAutoOff.rawValue, forKey: Self.lockAutoOffKey) }
+        didSet {
+            UserDefaults.standard.set(lockAutoOff.rawValue, forKey: Self.lockAutoOffKey)
+            updateTelemetryCache()
+        }
+    }
+    @Published var autoResumeOnUnlock: Bool {
+        didSet {
+            UserDefaults.standard.set(autoResumeOnUnlock, forKey: Self.autoResumeOnUnlockKey)
+            updateTelemetryCache()
+        }
+    }
+    @Published var autoStartOnLaunch: Bool {
+        didSet {
+            UserDefaults.standard.set(autoStartOnLaunch, forKey: Self.autoStartOnLaunchKey)
+            updateTelemetryCache()
+        }
     }
     @Published private(set) var isAuthorizing = false
     @Published private(set) var bannerMessage: String?
@@ -47,6 +62,8 @@ final class BridgeController: ObservableObject {
     private static let runnerIDKey = "t3bridge.runnerBundleID"
     private static let profilesKey = "t3bridge.gatewayProfiles"
     private static let lockAutoOffKey = "t3bridge.lockAutoOff"
+    private static let autoResumeOnUnlockKey = "t3bridge.autoResumeOnUnlock"
+    private static let autoStartOnLaunchKey = "t3bridge.autoStartOnLaunch"
     /// How long a session waits for a Passkey before it shuts itself down.
     private static let authPauseLimit: TimeInterval = 10 * 60
     /// A shorter lock is a dimmed screen or a stray button press. Anything longer means the person
@@ -62,6 +79,7 @@ final class BridgeController: ObservableObject {
     private let audioKeepAlive = SilentAudioKeepAlive()
     private let ingestServer = FrameIngestServer()
     private let gate = AgentGate()
+    private let telemetryCache = DeviceTelemetryCache()
     private let inProcessDriver: T3InProcessAutomationDriver
     private let inProcessWDA: InProcessWDAServer
     private let core: BridgeCoreProtocol
@@ -99,6 +117,7 @@ final class BridgeController: ObservableObject {
     private var authLapsed = false
     private var authPausedAt: Date?
     private var lastControlAuthError: String?
+    private var didAttemptAutoStart = false
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -107,7 +126,10 @@ final class BridgeController: ObservableObject {
         self.inProcessDriver = driver
         self.inProcessWDA = InProcessWDAServer(port: BridgeDefaults.wdaPort, driver: driver, gate: gate)
         self.lockAutoOff = (UserDefaults.standard.object(forKey: Self.lockAutoOffKey) as? Int)
-            .flatMap(LockAutoOff.init) ?? .tenMinutes
+            .flatMap(LockAutoOff.init) ?? .off
+        self.autoResumeOnUnlock = (UserDefaults.standard.object(forKey: Self.autoResumeOnUnlockKey) as? Bool) ?? true
+        self.autoStartOnLaunch = (UserDefaults.standard.object(forKey: Self.autoStartOnLaunchKey) as? Bool) ?? true
+        UIDevice.current.isBatteryMonitoringEnabled = true
 
         let savedGateway = UserDefaults.standard.string(forKey: Self.gatewayURLKey) ?? ""
         self.gatewayBaseURL = savedGateway.isEmpty ? BridgeDefaults.defaultGatewayHTTPS : savedGateway
@@ -141,6 +163,9 @@ final class BridgeController: ObservableObject {
                 self?.broadcastLive = false
             }
         }
+        inProcessWDA.telemetryProvider = { [telemetryCache] in
+            telemetryCache.snapshotDictionary()
+        }
         inProcessWDA.onPrepareHeal = { [weak self] in
             await self?.prepareForRemoteHeal()
         }
@@ -166,6 +191,7 @@ final class BridgeController: ObservableObject {
             self.wake(.feedback, at: self.wakes[.feedback].map { min($0, due) } ?? due)
         }
         observeLifecycle()
+        updateTelemetryCache()
         // Clears a hold left behind by a run that was killed while paused.
         syncGate()
 
@@ -462,10 +488,13 @@ final class BridgeController: ObservableObject {
 
     // MARK: Auth
 
-    /// Returns a session good enough to start with, prompting for a Passkey only when the gateway
-    /// has actually refused us or there is nothing left to refresh with.
-    private func resolveValidAuthSession() async throws -> StoredAuthSession {
-        guard let current = authSession else { return try await promptForPasskey() }
+    /// Returns a session good enough to start with, prompting for a Passkey only when interactive
+    /// and the gateway has actually refused us or there is nothing left to refresh with.
+    private func resolveValidAuthSession(interactive: Bool = true) async throws -> StoredAuthSession {
+        guard let current = authSession else {
+            if !interactive { throw PasskeyAuthError.cancelled }
+            return try await promptForPasskey()
+        }
         if !current.isExpired() && !current.needsRefresh() { return current }
         do {
             return try await refreshAuth()
@@ -473,6 +502,7 @@ final class BridgeController: ObservableObject {
             forgetAuth()
             authLapsed = true
             updatePresentation()
+            if !interactive { throw PasskeyAuthError.cancelled }
             return try await promptForPasskey()
         } catch {
             // Offline or gateway hiccup: a JWT with life left still works.
@@ -665,7 +695,7 @@ final class BridgeController: ObservableObject {
                 return
             }
             // A clock that moved backwards tells us nothing, so take the careful branch.
-            if away < 0 || away >= Self.briefLock { isPaused = true }
+            if !autoResumeOnUnlock && (away < 0 || away >= Self.briefLock) { isPaused = true }
         }
         syncGate()
         handleWakeOrForeground(reason: "unlock")
@@ -714,6 +744,28 @@ final class BridgeController: ObservableObject {
             // Frames still in flight can outlive the capture by a moment.
             controller.wake(.followUp, after: 3.2)
         }
+        observe(UIDevice.batteryLevelDidChangeNotification) { $0.updateTelemetryCache() }
+        observe(UIDevice.batteryStateDidChangeNotification) { $0.updateTelemetryCache() }
+    }
+
+    private func updateTelemetryCache() {
+        let rawLevel = UIDevice.current.batteryLevel
+        let batteryLevel = rawLevel < 0 ? -1.0 : (Double(rawLevel) * 100.0).rounded() / 100.0
+        let batteryState: String
+        switch UIDevice.current.batteryState {
+        case .charging: batteryState = "charging"
+        case .full: batteryState = "full"
+        case .unplugged: batteryState = "unplugged"
+        case .unknown: batteryState = "unknown"
+        @unknown default: batteryState = "unknown"
+        }
+        telemetryCache.update(
+            batteryLevel: batteryLevel,
+            batteryState: batteryState,
+            autoResumeOnUnlock: autoResumeOnUnlock,
+            autoStartOnLaunch: autoStartOnLaunch,
+            lockAutoOffSec: lockAutoOff.rawValue
+        )
     }
 
     private func observe(_ name: Notification.Name, _ handler: @escaping @MainActor (BridgeController) -> Void) {
@@ -738,27 +790,46 @@ final class BridgeController: ObservableObject {
 
     // MARK: Session
 
+    func autoStartIfEligible() async {
+        guard !didAttemptAutoStart else { return }
+        didAttemptAutoStart = true
+        guard autoStartOnLaunch, !isSessionActive, !isBusy, !needsGatewaySetup, authSession != nil else {
+            return
+        }
+        await startSession(interactive: false)
+    }
+
     func startSession() async {
+        await startSession(interactive: true)
+    }
+
+    func startSession(interactive: Bool) async {
         guard !isBusy else { return }
         if authPausedAt != nil {
-            await signInWithPasskey()
+            if interactive {
+                await signInWithPasskey()
+            }
             return
         }
         guard !isSessionActive else { return }
         guard !needsGatewaySetup else {
-            bannerMessage = "Add a gateway first"
+            if interactive {
+                bannerMessage = "Add a gateway first"
+            }
             return
         }
         isBusy = true
-        bannerMessage = nil
+        if interactive {
+            bannerMessage = nil
+        }
         defer { isBusy = false }
 
         do {
-            let validAuth = try await resolveValidAuthSession()
+            let validAuth = try await resolveValidAuthSession(interactive: interactive)
 
             // Without a pairing file the session still runs; control then depends on in-process WDA.
             var pairingPath: String?
-            if hasPairingFile {
+            if interactive && hasPairingFile {
                 let pairingURL = try await pairingStore.unlockAndMaterializePairing()
                 pairingPath = pairingURL.path
             }
@@ -768,25 +839,35 @@ final class BridgeController: ObservableObject {
 
             // Start in-process WDA server on 127.0.0.1:8100 and authorize UI testing up front.
             // testmanagerd clears automation-enabled on app exit, so a fresh session starts
-            // unauthorized until enableAutomationMode runs. Since the user just tapped Start
-            // Session in the foreground, attempt authorization once right away (silent <100ms
-            // when unlocked/trusted, or Face ID in place) before falling back to .needsAuthorization.
+            // unauthorized until enableAutomationMode runs. Interactive starts allow the full
+            // Face ID timeout; non-interactive auto-starts only call enableAutomationMode when
+            // XAM explicitly reports authentication is not required, so launch never pops Face ID
+            // or blocks gAutoModeWorkQueue.
             do {
                 try await inProcessDriver.ensureSession()
-                if inProcessDriver.isAuthorized {
+                if !interactive {
+                    do {
+                        _ = try await inProcessDriver.verifyAuthorization()
+                        lastControlAuthError = nil
+                    } catch {
+                        if inProcessDriver.automationModeRequiresAuth == false {
+                            _ = try await inProcessDriver.authorizeAutomationMode(timeout: 3.0)
+                            lastControlAuthError = nil
+                        } else {
+                            lastControlAuthError = Self.formatAuthError(error)
+                        }
+                    }
+                } else if inProcessDriver.isAuthorized {
                     do {
                         _ = try await inProcessDriver.verifyAuthorization()
                     } catch {
-                        _ = try await inProcessDriver.authorizeAutomationMode(
-                            timeout: T3InProcessAutomationDriver.interactiveAuthTimeout
-                        )
+                        _ = try await inProcessDriver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
                     }
+                    lastControlAuthError = nil
                 } else {
-                    _ = try await inProcessDriver.authorizeAutomationMode(
-                        timeout: T3InProcessAutomationDriver.interactiveAuthTimeout
-                    )
+                    _ = try await inProcessDriver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+                    lastControlAuthError = nil
                 }
-                lastControlAuthError = nil
             } catch {
                 lastControlAuthError = Self.formatAuthError(error)
             }
@@ -814,7 +895,9 @@ final class BridgeController: ObservableObject {
 
             guard rc == 0 else {
                 stopSession()
-                bannerMessage = "Core start failed (\(rc))"
+                if interactive {
+                    bannerMessage = "Core start failed (\(rc))"
+                }
                 return
             }
 
@@ -828,7 +911,9 @@ final class BridgeController: ObservableObject {
             stopSession()
         } catch {
             stopSession()
-            bannerMessage = error.localizedDescription
+            if interactive {
+                bannerMessage = error.localizedDescription
+            }
         }
     }
 
@@ -1197,6 +1282,59 @@ final class BridgeController: ObservableObject {
             return String(format: "%.0f KB", Double(bytes) / 1024.0)
         }
         return "\(bytes) B"
+    }
+}
+
+/// Passively cached device and cruise-control telemetry read from the WDA queue without blocking on main.
+private final class DeviceTelemetryCache: @unchecked Sendable {
+    private struct Snapshot {
+        var batteryLevel: Double = -1.0
+        var batteryState: String = "unknown"
+        var autoResumeOnUnlock: Bool = true
+        var autoStartOnLaunch: Bool = true
+        var lockAutoOffSec: Int = LockAutoOff.off.rawValue
+    }
+
+    private let lock = NSLock()
+    private var current = Snapshot()
+
+    func update(
+        batteryLevel: Double,
+        batteryState: String,
+        autoResumeOnUnlock: Bool,
+        autoStartOnLaunch: Bool,
+        lockAutoOffSec: Int
+    ) {
+        lock.withLock {
+            current = Snapshot(
+                batteryLevel: batteryLevel,
+                batteryState: batteryState,
+                autoResumeOnUnlock: autoResumeOnUnlock,
+                autoStartOnLaunch: autoStartOnLaunch,
+                lockAutoOffSec: lockAutoOffSec
+            )
+        }
+    }
+
+    func snapshotDictionary() -> [String: Any] {
+        let snap = lock.withLock { current }
+        let thermalState: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermalState = "nominal"
+        case .fair: thermalState = "fair"
+        case .serious: thermalState = "serious"
+        case .critical: thermalState = "critical"
+        @unknown default: thermalState = "nominal"
+        }
+        return [
+            "batteryLevel": snap.batteryLevel,
+            "batteryState": snap.batteryState,
+            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "thermalState": thermalState,
+            "autoResumeOnUnlock": snap.autoResumeOnUnlock,
+            "autoStartOnLaunch": snap.autoStartOnLaunch,
+            "lockAutoOffSec": snap.lockAutoOffSec
+        ]
     }
 }
 

@@ -23,6 +23,9 @@ struct T3PhoneBridgeApp: App {
                 .onOpenURL { url in
                     controller.handleDeepLink(url)
                 }
+                .task {
+                    await controller.autoStartIfEligible()
+                }
         }
     }
 }
