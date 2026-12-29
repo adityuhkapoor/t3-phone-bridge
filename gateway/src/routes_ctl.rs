@@ -12,19 +12,65 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::oneshot;
 
-use crate::state::AppState;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
+
+use crate::protocol::GatewayToPhone;
+use crate::state::{AppState, SocketCommand};
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/status", get(status))
+        .route("/agent-state", get(agent_state).post(update_agent_state))
+        .route("/heal", post(heal))
         .route("/stop", post(stop))
+        .route("/frame", get(latest_frame))
         .route("/frame.jpg", get(latest_frame))
         .route("/stream.mjpg", get(stream_mjpg))
         .route("/view", get(view_page))
         .route("/syslog", get(syslog_handler))
         .route("/syslog/stream", get(syslog_sse))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentUpdate {
+    state: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    target_app: String,
+}
+
+async fn agent_state(State(app): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(app.agent_snapshot().await)
+}
+
+async fn update_agent_state(
+    State(app): State<Arc<AppState>>,
+    Json(update): Json<AgentUpdate>,
+) -> Response {
+    let decay = match update.state.as_str() {
+        "cooking" => Some(45),
+        "acting" => Some(20),
+        "needs_user" | "done" | "idle" => None,
+        _ => return (StatusCode::BAD_REQUEST, "invalid agent state").into_response(),
+    };
+    let snapshot = app
+        .set_agent_state(
+            &update.state,
+            &update.summary,
+            &update.action,
+            &update.target_app,
+            decay,
+        )
+        .await;
+    Json(snapshot).into_response()
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Response {
@@ -43,6 +89,88 @@ async fn status(State(state): State<Arc<AppState>>) -> Response {
 async fn stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let sent = state.stop_active_bridge().await;
     Json(serde_json::json!({ "ok": true, "stopSent": sent }))
+}
+
+async fn heal(State(state): State<Arc<AppState>>) -> Response {
+    let bridge = state.bridge.read().await.as_ref().map(|b| b.tx.clone());
+    let Some(tx) = bridge else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "No phone bridge connected",
+                "status": state.status_json().await,
+            })),
+        )
+            .into_response();
+    };
+
+    let req_id = state.alloc_req_id();
+    let (resp_tx, resp_rx) = oneshot::channel();
+    state.pending.lock().await.insert(req_id.clone(), resp_tx);
+    let cmd = SocketCommand::Send(GatewayToPhone::HttpReq {
+        id: req_id.clone(),
+        method: "POST".to_string(),
+        path: "/wda/heal".to_string(),
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        body_b64: BASE64_STD.encode(b"{}"),
+    });
+    if tx.send(cmd).await.is_err() {
+        state.pending.lock().await.remove(&req_id);
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Phone bridge disconnected during heal",
+                "status": state.status_json().await,
+            })),
+        )
+            .into_response();
+    }
+
+    match tokio::time::timeout(Duration::from_secs(12), resp_rx).await {
+        Ok(Ok(resp)) => {
+            let decoded = BASE64_STD
+                .decode(&resp.body_b64)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .unwrap_or(serde_json::Value::Null);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": resp.status < 400,
+                    "httpStatus": resp.status,
+                    "heal": decoded,
+                    "status": state.status_json().await,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(_)) => {
+            state.pending.lock().await.remove(&req_id);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Phone bridge closed before heal responded",
+                    "status": state.status_json().await,
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            state.pending.lock().await.remove(&req_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Timed out waiting for phone heal",
+                    "status": state.status_json().await,
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn latest_frame(State(state): State<Arc<AppState>>) -> Response {
@@ -74,32 +202,22 @@ async fn stream_mjpg(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.frame_tx.subscribe();
 
     let stream = futures_util::stream::unfold(
-        (rx, initial, true),
-        |(mut rx, init, first)| async move {
-            let frame = if first {
-                if let Some(f) = init {
+        (rx, initial),
+        |(mut rx, mut init)| async move {
+            let frame = loop {
+                let candidate = if let Some(f) = init.take() {
                     f
                 } else {
-                    loop {
-                        match rx.recv().await {
-                            Ok(f) => break f,
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => return None,
-                        }
-                    }
-                }
-            } else {
-                loop {
                     match rx.recv().await {
-                        Ok(f) => break f,
+                        Ok(f) => f,
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => return None,
                     }
+                };
+                if candidate.kind == 1 && !candidate.bytes.is_empty() {
+                    break candidate;
                 }
             };
-            if frame.kind != 1 {
-                return Some((Ok::<_, Infallible>(axum::body::Bytes::new()), (rx, None, false)));
-            }
             let mut chunk = Vec::with_capacity(frame.bytes.len() + 96);
             let hdr = format!(
                 "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
@@ -108,7 +226,7 @@ async fn stream_mjpg(State(state): State<Arc<AppState>>) -> Response {
             chunk.extend_from_slice(hdr.as_bytes());
             chunk.extend_from_slice(&frame.bytes);
             chunk.extend_from_slice(b"\r\n");
-            Some((Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), (rx, None, false)))
+            Some((Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), (rx, None)))
         },
     );
 

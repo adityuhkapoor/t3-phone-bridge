@@ -10,10 +10,15 @@ struct InProcessWDAError: LocalizedError {
 /// Clean-room protocol backing the in-process WDA HTTP/1.1 server on 127.0.0.1:8100.
 protocol InProcessAutomationDriverProtocol: AnyObject {
     var isReady: Bool { get }
+    var isAuthorized: Bool { get }
+    var hasProbedAuthorization: Bool { get }
+    var lastAuthError: String { get }
+    var currentPID: Int { get }
     var lastStatusDetail: String { get }
     var sessionUUID: String { get }
     func ensureSession() async throws
     func authorizeAutomationMode() async throws -> String
+    func verifyAuthorization() async throws -> String
     func windowSizePoints() -> (width: Double, height: Double)
     func screenshotBase64PNG() async throws -> String
     func tap(x: Double, y: Double, duration: Double) async throws
@@ -36,6 +41,7 @@ final class InProcessWDAServer {
     private var listener: NWListener?
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
+    var onHeal: (() -> Void)?
 
     init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol) {
         self.port = port
@@ -48,7 +54,13 @@ final class InProcessWDAServer {
 
     func start() throws {
         guard listener == nil else { return }
-        let params = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw InProcessWDAError(message: "Invalid port \(port)")
@@ -111,14 +123,23 @@ final class InProcessWDAServer {
                 if next.count - bodyStart >= contentLength || isComplete {
                     let bodyEnd = min(bodyStart + contentLength, next.count)
                     let body = Data(next[bodyStart..<bodyEnd])
+                    let remainder = bodyEnd < next.count ? Data(next[bodyEnd...]) : Data()
                     let parts = requestLine.split(separator: " ")
                     let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
                     let rawTarget = parts.count > 1 ? String(parts[1]) : "/"
                     let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+                    let connHeader = headers["connection"]?.lowercased() ?? ""
+                    let keepAlive = !isComplete && connHeader.contains("keep-alive")
 
                     Task {
                         let (statusCode, jsonObject) = await self.route(method: method, path: path, body: body)
-                        self.sendJSON(connection: connection, status: statusCode, object: jsonObject)
+                        self.sendJSON(
+                            connection: connection,
+                            status: statusCode,
+                            object: jsonObject,
+                            keepAlive: keepAlive,
+                            nextBuffer: remainder
+                        )
                     }
                     return
                 }
@@ -132,12 +153,19 @@ final class InProcessWDAServer {
         }
     }
 
-    private func sendJSON(connection: NWConnection, status: Int, object: [String: Any]) {
+    private func sendJSON(
+        connection: NWConnection,
+        status: Int,
+        object: [String: Any],
+        keepAlive: Bool,
+        nextBuffer: Data
+    ) {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
         let reason: String
         switch status {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
+        case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         default: reason = "Internal Server Error"
         }
@@ -145,14 +173,18 @@ final class InProcessWDAServer {
             "HTTP/1.1 \(status) \(reason)",
             "Content-Type: application/json; charset=utf-8",
             "Content-Length: \(data.count)",
-            "Connection: close",
+            "Connection: \(keepAlive ? "keep-alive" : "close")",
             "",
             ""
         ].joined(separator: "\r\n")
         var payload = Data(header.utf8)
         payload.append(data)
-        connection.send(content: payload, completion: .contentProcessed { _ in
-            connection.cancel()
+        connection.send(content: payload, completion: .contentProcessed { [weak self] sendError in
+            if keepAlive && sendError == nil, let self {
+                self.readRequest(connection: connection, buffer: nextBuffer)
+            } else {
+                connection.cancel()
+            }
         })
     }
 
@@ -206,13 +238,20 @@ final class InProcessWDAServer {
             switch (method, normalizedPath) {
             case ("GET", "/status"):
                 let size = driver.windowSizePoints()
+                let authorized = driver.isAuthorized
+                let ready = driver.isReady && authorized
+                let stateStr = ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready")
                 return ok([
-                    "ready": true,
+                    "ready": ready,
                     "inProcess": true,
                     "driverReady": driver.isReady,
+                    "authorized": authorized,
+                    "authProbed": driver.hasProbedAuthorization,
+                    "authError": driver.lastAuthError,
+                    "pid": driver.currentPID,
                     "sessionUUID": driver.sessionUUID,
                     "detail": driver.lastStatusDetail,
-                    "state": "success",
+                    "state": stateStr,
                     "os": [
                         "name": "iOS",
                         "version": UIDevice.current.systemVersion
@@ -223,6 +262,9 @@ final class InProcessWDAServer {
 
             case ("POST", "/session"):
                 try await driver.ensureSession()
+                if !driver.hasProbedAuthorization || !driver.isAuthorized {
+                    _ = try? await driver.verifyAuthorization()
+                }
                 let newID = "t3-\(Int(Date().timeIntervalSince1970))"
                 sessionLock.lock()
                 activeSessionID = newID
@@ -232,7 +274,10 @@ final class InProcessWDAServer {
                     "capabilities": [
                         "platformName": "iOS",
                         "device": UIDevice.current.model,
-                        "inProcess": true
+                        "inProcess": true,
+                        "authorized": driver.isAuthorized,
+                        "authError": driver.lastAuthError,
+                        "pid": driver.currentPID
                     ]
                 ], sessionId: newID)
 
@@ -322,7 +367,26 @@ final class InProcessWDAServer {
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
                 let result = try await driver.authorizeAutomationMode()
-                return ok(["result": result, "sessionUUID": driver.sessionUUID], sessionId: sid)
+                return ok([
+                    "result": result,
+                    "authorized": driver.isAuthorized,
+                    "authError": driver.lastAuthError,
+                    "pid": driver.currentPID,
+                    "sessionUUID": driver.sessionUUID
+                ], sessionId: sid)
+
+            case ("POST", "/wda/heal"):
+                onHeal?()
+                try await driver.ensureSession()
+                let result = (try? await driver.authorizeAutomationMode()) ?? driver.lastStatusDetail
+                return ok([
+                    "healed": true,
+                    "result": result,
+                    "authorized": driver.isAuthorized,
+                    "authError": driver.lastAuthError,
+                    "pid": driver.currentPID,
+                    "sessionUUID": driver.sessionUUID
+                ], sessionId: sid)
 
             case ("GET", "/wda/locked"):
                 return ok(false, sessionId: sid)
@@ -331,6 +395,18 @@ final class InProcessWDAServer {
                 return fail(404, error: "unknown command", message: "\(method) \(path)")
             }
         } catch {
+            let nsErr = error as NSError
+            if nsErr.domain == "XCTDaemonErrorDomain" && nsErr.code == 41 {
+                return (403, [
+                    "sessionId": currentSessionID(),
+                    "value": [
+                        "error": "unauthorized",
+                        "domain": nsErr.domain,
+                        "code": nsErr.code,
+                        "message": nsErr.localizedDescription
+                    ]
+                ])
+            }
             return fail(500, error: "unknown error", message: error.localizedDescription)
         }
     }

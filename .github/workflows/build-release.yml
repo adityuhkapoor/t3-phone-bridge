@@ -1,0 +1,208 @@
+name: Build & Release IPA + Gateway
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional semver override (e.g. 1.0.2)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-and-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (macOS + aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core -> target
+            gateway -> target
+
+      - name: Test gateway and core
+        run: |
+          cargo test --manifest-path gateway/Cargo.toml
+          cargo test --manifest-path core/Cargo.toml --lib
+
+      - name: Build macOS gateway release
+        run: cargo build --manifest-path gateway/Cargo.toml --release
+
+      - name: Build iOS ARM64 static core library
+        run: |
+          IPHONEOS_DEPLOYMENT_TARGET=18.0 \
+            cargo build --manifest-path core/Cargo.toml --release --lib --target aarch64-apple-ios
+          (cd ios && ./scripts/link_core.sh)
+
+      - name: Create CI Local.xcconfig
+        run: |
+          cat > ios/Config/Local.xcconfig <<'EOF'
+          DEVELOPMENT_TEAM =
+          APP_BUNDLE_PREFIX = dev.t3bridge
+          T3_DEFAULT_GATEWAY_URL =
+          WDA_RUNNER_BUNDLE_ID = dev.t3bridge.wdarunner.xctrunner
+          EOF
+
+      - name: Build unsigned T3PhoneBridge.app (verifies Swift + ObjC + extensions)
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          VER="${INPUT_VER:-1.0.${RUN_NUMBER}}"
+          cd ios
+          xcodebuild \
+            -project T3PhoneBridge.xcodeproj \
+            -target T3PhoneBridge \
+            -sdk iphoneos \
+            -configuration Release \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${VER}" \
+            CURRENT_PROJECT_VERSION="${RUN_NUMBER}" \
+            clean build
+
+      - name: Package T3PhoneBridge.ipa (SideStore / AltStore compatible)
+        run: |
+          mkdir -p dist/Payload
+          cp -R ios/build/Release-iphoneos/T3PhoneBridge.app dist/Payload/
+          (cd dist && zip -qry T3PhoneBridge.ipa Payload)
+          cp gateway/target/release/t3-bridge-gateway dist/t3-bridge-gateway-macos-arm64
+          ls -lh dist/T3PhoneBridge.ipa dist/t3-bridge-gateway-macos-arm64
+
+      - name: Upload macOS & iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-and-macos-dist
+          path: |
+            dist/T3PhoneBridge.ipa
+            dist/t3-bridge-gateway-macos-arm64
+
+  build-windows-gateway:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway -> target
+
+      - name: Test & build Windows gateway release
+        run: |
+          cargo test --manifest-path gateway/Cargo.toml
+          cargo build --manifest-path gateway/Cargo.toml --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item gateway/target/release/t3-bridge-gateway.exe dist/t3-bridge-gateway-windows-x86_64.exe
+
+      - name: Upload Windows gateway artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gateway-dist
+          path: dist/t3-bridge-gateway-windows-x86_64.exe
+
+  publish-release:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [build-ios-and-macos, build-windows-gateway]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SideStore / AltStore apps.json source feed
+        env:
+          GH_REPO: ${{ github.repository }}
+          INPUT_VER: ${{ github.event.inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          VER="${INPUT_VER:-1.0.${RUN_NUMBER}}"
+          DATE_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          IPA_SIZE="$(stat -c%s artifacts/T3PhoneBridge.ipa)"
+          SHORT="${SHORT_SHA:0:7}"
+          DOWNLOAD_URL="https://github.com/${GH_REPO}/releases/download/latest/T3PhoneBridge.ipa"
+          cat > artifacts/apps.json <<EOF
+          {
+            "name": "T3 Phone Bridge",
+            "identifier": "dev.t3bridge.source",
+            "sourceURL": "https://github.com/${GH_REPO}/releases/download/latest/apps.json",
+            "apps": [
+              {
+                "name": "T3 Bridge",
+                "bundleIdentifier": "dev.t3bridge.app",
+                "developerName": "T3 Phone Bridge Contributors",
+                "subtitle": "Remote iOS screen and UI automation over any network",
+                "localizedDescription": "Passkey-gated remote iOS screen streaming and in-process UI automation over 5G, LTE, or Wi-Fi with zero VPN and zero jailbreak.",
+                "versions": [
+                  {
+                    "version": "${VER}",
+                    "date": "${DATE_ISO}",
+                    "localizedDescription": "Automated macOS CI build (${SHORT})",
+                    "downloadURL": "${DOWNLOAD_URL}",
+                    "size": ${IPA_SIZE},
+                    "minOSVersion": "18.0"
+                  }
+                ],
+                "appPermissions": {
+                  "entitlements": [],
+                  "privacy": {
+                    "NSFaceIDUsageDescription": "Unlock your pairing file and authorize remote debug sessions.",
+                    "NSLocalNetworkUsageDescription": "Receive local ReplayKit frames on 127.0.0.1."
+                  }
+                }
+              }
+            ]
+          }
+          EOF
+          cat artifacts/apps.json
+
+      - name: Publish rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if gh release view latest -R "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload latest \
+              artifacts/T3PhoneBridge.ipa \
+              artifacts/apps.json \
+              artifacts/t3-bridge-gateway-macos-arm64 \
+              artifacts/t3-bridge-gateway-windows-x86_64.exe \
+              --clobber -R "${GH_REPO}"
+            gh release edit latest \
+              --title "T3 Phone Bridge Latest (build #${RUN_NUMBER})" \
+              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required). Add \`apps.json\` as a SideStore source for 1-tap on-device updates over 5G/Wi-Fi." \
+              -R "${GH_REPO}"
+          else
+            gh release create latest \
+              artifacts/T3PhoneBridge.ipa \
+              artifacts/apps.json \
+              artifacts/t3-bridge-gateway-macos-arm64 \
+              artifacts/t3-bridge-gateway-windows-x86_64.exe \
+              --title "T3 Phone Bridge Latest (build #${RUN_NUMBER})" \
+              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required). Add \`apps.json\` as a SideStore source for 1-tap on-device updates over 5G/Wi-Fi." \
+              -R "${GH_REPO}"
+          fi

@@ -130,6 +130,8 @@ enum NetworkProbeService {
         let waitRes = sem.wait(timeout: .now() + 4.0)
         let open = T3InProcessAutomation.isSessionOpen()
         var detail = T3InProcessAutomation.lastStatusDetail()
+        var authorized = false
+        var authError: String?
 
         if waitRes == .timedOut && !open {
             detail += " timeout"
@@ -147,8 +149,11 @@ enum NetworkProbeService {
             }
             _ = shotSem.wait(timeout: .now() + 3.0)
             if shotBytes > 0 {
+                authorized = true
                 detail += " screenshot=\(shotBytes)B"
             } else if let shotErr {
+                authorized = false
+                authError = shotErr
                 detail += " shotErr=\(shotErr)"
             }
         } else if let sessionErr {
@@ -162,6 +167,8 @@ enum NetworkProbeService {
             xcaxSharedNonNil: open,
             xctSessionPresent: open,
             xctSharedNonNil: open,
+            authorized: authorized,
+            authError: authError,
             detail: detail
         )
     }

@@ -19,9 +19,9 @@ enum PasskeyAuthError: LocalizedError {
         case .missingCallbackToken:
             return "Callback missing jwt or gateway"
         case .cancelled:
-            return "Passkey sign-in cancelled"
+            return "Sign-in cancelled"
         case .unauthorized:
-            return "Session expired — sign in with Passkey"
+            return "Session expired"
         }
     }
 }
@@ -97,12 +97,12 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
             }
         }
 
-        let parsed = try Self.parseCallbackURL(callbackURL, fallbackBaseURL: trimmed)
-        try save(session: parsed)
-        return parsed
+        return try Self.parseCallbackURL(callbackURL, fallbackBaseURL: trimmed)
     }
 
-    /// Calls `POST /auth/refresh` with the current Bearer JWT for sliding session renewal.
+    /// Trades the refresh token (or, for gateways without one, the still-valid JWT) for a new session.
+    /// Throws `.unauthorized` only when the gateway refuses or nothing usable is left; every other
+    /// error is transient and safe to retry. The caller owns persisting the result.
     func refreshToken(gatewayBaseURLString: String, current: StoredAuthSession) async throws -> StoredAuthSession {
         let trimmed = gatewayBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -122,7 +122,15 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
         var request = URLRequest(url: refreshURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
-        request.setValue("Bearer \(current.jwt)", forHTTPHeaderField: "Authorization")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let refresh = current.usableRefreshToken() {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(["refresh": refresh])
+        } else if !current.isExpired(leeway: 0) {
+            request.setValue("Bearer \(current.jwt)", forHTTPHeaderField: "Authorization")
+        } else {
+            throw PasskeyAuthError.unauthorized
+        }
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -132,16 +140,35 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
             throw PasskeyAuthError.unauthorized
         }
         guard (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let nextJWT = (json["jwt"] as? String) ?? (json["token"] as? String),
+              let reply = try? JSONDecoder().decode(RefreshReply.self, from: data),
+              let nextJWT = reply.jwt ?? reply.token,
               !nextJWT.isEmpty else {
             throw PasskeyAuthError.sessionFailed("Refresh failed (HTTP \(http.statusCode))")
         }
 
-        let wssURL = (json["gateway"] as? String) ?? current.gatewayWSSURL
-        let updated = StoredAuthSession(jwt: nextJWT, gatewayWSSURL: wssURL, issuedAt: Date())
-        try save(session: updated)
-        return updated
+        let now = Date()
+        var next = StoredAuthSession(
+            jwt: nextJWT,
+            gatewayWSSURL: reply.gateway.flatMap { $0.isEmpty ? nil : $0 } ?? current.gatewayWSSURL,
+            issuedAt: now,
+            refreshToken: current.refreshToken,
+            refreshExpiresAt: current.refreshExpiresAt
+        )
+        if let rotated = reply.refresh, !rotated.isEmpty {
+            next.refreshToken = rotated
+            next.refreshExpiresAt = now.addingTimeInterval(
+                reply.refreshExpiresInSec ?? BridgeDefaults.refreshTokenLifetimeSeconds
+            )
+        }
+        return next
+    }
+
+    private struct RefreshReply: Decodable {
+        let jwt: String?
+        let token: String?
+        let refresh: String?
+        let gateway: String?
+        let refreshExpiresInSec: TimeInterval?
     }
 
     static func parseCallbackURL(_ url: URL, fallbackBaseURL: String) throws -> StoredAuthSession {
@@ -149,17 +176,18 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
             throw PasskeyAuthError.missingCallbackToken
         }
         let items = components.queryItems ?? []
-        let jwt = items.first(where: { $0.name == "jwt" || $0.name == "token" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !jwt.isEmpty else {
+        func value(_ names: String...) -> String? {
+            let raw = items.first { names.contains($0.name) }?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw?.isEmpty == false ? raw : nil
+        }
+        guard let jwt = value("jwt", "token") else {
             throw PasskeyAuthError.missingCallbackToken
         }
 
-        let providedGateway = items.first(where: { $0.name == "gateway" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let wssURL: String
-        if let providedGateway, !providedGateway.isEmpty {
-            wssURL = providedGateway
+        if let provided = value("gateway") {
+            wssURL = provided
         } else {
             let derived = fallbackBaseURL
                 .replacingOccurrences(of: "https://", with: "wss://")
@@ -167,17 +195,27 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
             wssURL = "\(derived)/ws/bridge"
         }
 
-        return StoredAuthSession(jwt: jwt, gatewayWSSURL: wssURL, issuedAt: Date())
+        let now = Date()
+        let refresh = value("refresh")
+        return StoredAuthSession(
+            jwt: jwt,
+            gatewayWSSURL: wssURL,
+            issuedAt: now,
+            refreshToken: refresh,
+            refreshExpiresAt: refresh.map { _ in now.addingTimeInterval(BridgeDefaults.refreshTokenLifetimeSeconds) }
+        )
     }
 
+    private static let itemQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+        kSecAttrAccount as String: account
+    ]
+
     func loadStoredSession() -> StoredAuthSession? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: Self.account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        var query = Self.itemQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else {
@@ -186,30 +224,26 @@ final class PasskeyAuthManager: NSObject, ASWebAuthenticationPresentationContext
         return try? JSONDecoder().decode(StoredAuthSession.self, from: data)
     }
 
-    func save(session: StoredAuthSession) throws {
-        let data = try JSONEncoder().encode(session)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: Self.account
+    /// Best effort: a Keychain failure must never cost the live session its fresh token.
+    /// AfterFirstUnlock, because background refreshes rotate the token while the phone is locked.
+    @discardableResult
+    func save(session: StoredAuthSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(session) else { return false }
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        SecItemDelete(query as CFDictionary)
-
-        var attrs = query
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw PasskeyAuthError.sessionFailed("Keychain save failed (\(status))")
+        var status = SecItemUpdate(Self.itemQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(Self.itemQuery.merging(attributes) { $1 } as CFDictionary, nil)
         }
+        if status != errSecSuccess {
+            NSLog("T3BRIDGE auth keychain save failed: %d", status)
+        }
+        return status == errSecSuccess
     }
 
     func clearSession() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: Self.account
-        ]
-        SecItemDelete(query as CFDictionary)
+        SecItemDelete(Self.itemQuery as CFDictionary)
     }
 }

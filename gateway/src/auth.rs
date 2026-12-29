@@ -20,6 +20,7 @@ use crate::state::unix_secs;
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub const REFRESH_TTL_SEC: u64 = 7 * 86_400;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct JwtClaims {
     pub iat: u64,
     pub exp: u64,
     pub jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
 }
 
 struct PendingChallenge {
@@ -191,6 +194,24 @@ impl AuthState {
         expected_id_b64u: &str,
         override_label: Option<String>,
     ) -> Result<(String, String), String> {
+        let (sub, redirect) = self
+            .authenticate_registration(
+                client_data_json_b64u,
+                attestation_object_b64u,
+                expected_id_b64u,
+                override_label,
+            )
+            .await?;
+        Ok((self.mint_jwt(&sub)?, redirect))
+    }
+
+    pub(crate) async fn authenticate_registration(
+        &self,
+        client_data_json_b64u: &str,
+        attestation_object_b64u: &str,
+        expected_id_b64u: &str,
+        override_label: Option<String>,
+    ) -> Result<(String, String), String> {
         let client_bytes = URL_SAFE_NO_PAD
             .decode(client_data_json_b64u)
             .map_err(|_| "invalid clientDataJSON base64url")?;
@@ -262,11 +283,28 @@ impl AuthState {
         std::fs::write(&self.passkeys_path, json)
             .map_err(|e| format!("write passkeys.json: {e}"))?;
 
-        let jwt = self.mint_jwt(&pk.id)?;
-        Ok((jwt, redirect))
+        Ok((pk.id, redirect))
     }
 
     pub async fn finish_login(
+        &self,
+        credential_id_b64u: &str,
+        client_data_json_b64u: &str,
+        auth_data_b64u: &str,
+        signature_b64u: &str,
+    ) -> Result<(String, String), String> {
+        let (sub, redirect) = self
+            .authenticate_login(
+                credential_id_b64u,
+                client_data_json_b64u,
+                auth_data_b64u,
+                signature_b64u,
+            )
+            .await?;
+        Ok((self.mint_jwt(&sub)?, redirect))
+    }
+
+    pub(crate) async fn authenticate_login(
         &self,
         credential_id_b64u: &str,
         client_data_json_b64u: &str,
@@ -340,18 +378,26 @@ impl AuthState {
                 .map_err(|e| format!("write passkeys.json: {e}"))?;
         }
 
-        let jwt = self.mint_jwt(&pk_id)?;
-        Ok((jwt, redirect))
+        Ok((pk_id, redirect))
     }
 
     pub fn mint_jwt(&self, sub: &str) -> Result<String, String> {
+        self.issue_token(sub, Some("access"), self.jwt_ttl_sec)
+    }
+
+    pub fn issue_refresh_token(&self, sub: &str) -> Result<String, String> {
+        self.issue_token(sub, Some("refresh"), REFRESH_TTL_SEC)
+    }
+
+    fn issue_token(&self, sub: &str, typ: Option<&str>, ttl: u64) -> Result<String, String> {
         let now = unix_secs();
         let mut jti_raw = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut jti_raw);
         let claims = JwtClaims {
             sub: sub.to_string(),
             iat: now,
-            exp: now + self.jwt_ttl_sec,
+            exp: now + ttl,
+            typ: typ.map(str::to_owned),
             jti: URL_SAFE_NO_PAD.encode(jti_raw),
         };
         let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -368,6 +414,14 @@ impl AuthState {
     }
 
     pub fn verify_jwt(&self, token: &str) -> Result<JwtClaims, &'static str> {
+        let claims = self.verify_refresh_or_access(token)?;
+        if claims.typ.as_deref() == Some("refresh") {
+            return Err("access token required");
+        }
+        Ok(claims)
+    }
+
+    pub fn verify_refresh_or_access(&self, token: &str) -> Result<JwtClaims, &'static str> {
         let mut parts = token.split('.');
         let header_b64 = parts.next().ok_or("malformed jwt")?;
         let payload_b64 = parts.next().ok_or("malformed jwt")?;
@@ -401,6 +455,10 @@ impl AuthState {
             .map_err(|_| "invalid jwt payload")?;
         let claims: JwtClaims =
             serde_json::from_slice(&payload_bytes).map_err(|_| "invalid jwt claims")?;
+        // Tokens issued before typed JWTs are legacy access tokens.
+        if !matches!(claims.typ.as_deref(), None | Some("access" | "refresh")) {
+            return Err("invalid jwt type");
+        }
         if claims.exp <= unix_secs() {
             return Err("jwt expired");
         }
@@ -586,6 +644,21 @@ mod tests {
         let tok = auth.mint_jwt("cred-1").unwrap();
         let claims = auth.verify_jwt(&tok).unwrap();
         assert_eq!(claims.sub, "cred-1");
+        assert_eq!(claims.typ.as_deref(), Some("access"));
+        assert_eq!(claims.exp - claims.iat, 60);
+        let legacy = auth.issue_token("cred-1", None, 60).unwrap();
+        assert!(auth.verify_jwt(&legacy).is_ok());
+        let refresh = auth.issue_refresh_token("cred-1").unwrap();
+        let claims = auth.verify_refresh_or_access(&refresh).unwrap();
+        assert_eq!(claims.typ.as_deref(), Some("refresh"));
+        assert_eq!(claims.exp - claims.iat, 604_800);
+        assert!(auth.verify_jwt(&refresh).is_err());
+        let expired = auth.issue_token("cred-1", Some("refresh"), 0).unwrap();
+        let unknown = auth.issue_token("cred-1", Some("unknown"), 60).unwrap();
+        for token in [expired, unknown] {
+            assert!(auth.verify_refresh_or_access(&token).is_err());
+            assert!(auth.verify_jwt(&token).is_err());
+        }
 
         let mut tampered = tok.clone();
         tampered.pop();

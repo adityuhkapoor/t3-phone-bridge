@@ -1,32 +1,32 @@
 # T3 Phone Bridge
 
-Remote live screen + full UI automation for a **stock, non-jailbroken iPhone (iOS 18+)** from any Windows PC or Mac over **any network** (5G, LTE, Wi-Fi, NAT, CGNAT) — **1 single app**, **zero VPN**, **zero Clash Mi**, **zero Personal Hotspot**, **zero pairing file**, **zero paid Apple Developer entitlements**, gated by **WebAuthn Passkey + Face ID**, with **0% idle battery drain**.
+Remote live screen + full UI automation for a **stock, non-jailbroken iPhone (iOS 18+)** from any Windows PC or Mac over **any network** (5G, LTE, Wi-Fi, NAT, CGNAT, Bluetooth ON/OFF) — **1 single app**, **zero VPN**, **zero Clash Mi**, **zero Personal Hotspot**, **zero pairing file**, **zero paid Apple Developer entitlements**, gated by **WebAuthn Passkey + 7-day sliding refresh**, with **Dynamic Island live agent status** and **0% idle battery drain**.
 
 ## How It Works (Clean-Room In-Process Architecture)
 
 1. On iOS 18 with **Developer Mode** + **Enable UI Automation** ON and a mounted Developer Disk Image (`/System/Developer`), `T3PhoneBridge` embeds Xcode's runtime frameworks (`lib_TestingInterop.dylib`, `Testing.framework`, `XCTestCore.framework`, `XCUIAutomation.framework`) and loads `/System/Developer` `XCTAutomationSupport` & `XCTestSupport`.
-2. It binds `XCTestSessionIdentifier`, opens an in-process `XCTRunnerDaemonSession` (`com.apple.testmanagerd`), and calls Apple's official `[[XCUIDevice sharedDevice] automationModeInterface] enableAutomationModeWithError:`.
-3. `InProcessWDAServer` serves a WDA-compatible HTTP/1.1 API on `127.0.0.1:8100` (`/status`, `/session`, `/window/size`, `/screenshot`, `/source`, `/actions`, `/wda/tap/0`, `/wda/dragfromtoforduration`, `/wda/homescreen`, `/wda/pressButton`, `/wda/keys`, `/wda/apps/launch`, `/wda/apps/activate`).
-4. `libt3bridge_core.a` attaches directly to `127.0.0.1:8100` (`transport: "inproc_wda"`), multiplexes WDA HTTP + adaptive ReplayKit frames (`127.0.0.1:18101`) over an authenticated outbound WSS tunnel (with exponential reconnect, 10s ping/pong zombie detection, control-plane preemption, and 1-slot frame drop queue) to `t3-bridge-gateway` running behind any public HTTPS proxy (Tailscale Funnel, Cloudflare Tunnel, Caddy, Nginx).
+2. It binds `XCTestSessionIdentifier`, opens an in-process `XCTRunnerDaemonSession` (`com.apple.testmanagerd`), calls Apple's official `[[XCUIDevice sharedDevice] automationModeInterface] enableAutomationModeWithError:`, and auto-heals `XCTDaemonErrorDomain(41)` automatically.
+3. `InProcessWDAServer` serves a keep-alive HTTP/1.1 WDA API on `127.0.0.1:8100` (`/status`, `/session`, `/window/size`, `/screenshot`, `/source`, `/actions`, `/wda/tap/0`, `/wda/dragfromtoforduration`, `/wda/homescreen`, `/wda/pressButton`, `/wda/keys`, `/wda/apps/launch`, `/wda/apps/activate`, `/wda/authorize`, `/wda/heal`).
+4. `libt3bridge_core.a` attaches via a persistent `TCP_NODELAY` HTTP/1.1 pool to `127.0.0.1:8100`, multiplexes WDA HTTP + adaptive ReplayKit frames (`127.0.0.1:18101`) with 3-tier biased preemption (`ctrl` > `syslog` > 1-slot video) over an authenticated outbound WSS tunnel (instant 450ms handoff probe across Wi-Fi ↔ 5G, 6s zero-drop gateway hold, 401 pause until token refresh) to `t3-bridge-gateway` behind any public HTTPS proxy (Tailscale Funnel, Cloudflare Tunnel, Caddy, Nginx).
+5. **Cross-app Live Feedback:** `T3BridgeLiveActivity` (Dynamic Island & Lock Screen, strictly session-scoped with 0 APNs pushes and 0% idle drain) + debounced local handback banners + haptics tell you at a glance over *any* app whether the agent is **Cooking** (hands off), **Acting**, waiting for **Check T3** / **Your turn**, or **Reconnecting**.
 
 ## Network Compatibility Matrix
 
-| Wi-Fi | Hotspot | Cellular | Local Automation | Live Screen + WSS |
-|---|---|---|---|---|
-| ON | OFF | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
-| OFF | ON | ON | In-process `127.0.0.1:8100` | Outbound WSS |
-| OFF | OFF | ON | In-process `127.0.0.1:8100` | Outbound WSS |
-| ON | ON | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
-
-*(Legacy RSD `10.7.0.1:49152` + `.mobiledevicepairing` fallback remains available in `core/` for devices without in-process Automation Mode.)*
+| Wi-Fi | Hotspot | Cellular | Bluetooth | Local Automation | Live Screen + WSS |
+|---|---|---|---|---|---|
+| ON | OFF | ON/OFF | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
+| OFF | ON | ON | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
+| OFF | OFF | ON | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
+| ON | ON | ON/OFF | ON/OFF | In-process `127.0.0.1:8100` | Outbound WSS |
 
 ## Components
 
 | Component | Path | Stack | Role |
 |---|---|---|---|
-| **Core Library** | `core/` | Rust (`libt3bridge_core.a` + `t3bridge_core.h`) | Attaches to in-process `127.0.0.1:8100`, runs local ReplayKit ingest (`127.0.0.1:18101`) with adaptive backpressure headers (`X-Bridge-*`), manages resilient outbound WSS tunnel, and retains optional RSD fallback. |
-| **Gateway Daemon** | `gateway/` | Rust (`t3-bridge-gateway` / `.exe`) | ES256 WebAuthn Passkey auth (`/auth/passkey`, `/auth/refresh`, `/auth/setup`), authenticated `/ws/bridge` (3s pre-dispatch hold, 10s RTT ping, `ReplaceClose` handover), local WDA proxy (`127.0.0.1:8100`), live viewer/vision/syslog (`127.0.0.1:8101`), and `install-service` / `uninstall-service`. |
-| **iOS App + Extension** | `ios/` | SwiftUI + ObjC + `RPBroadcastUploadExtension` | `T3PhoneBridge.app` (`InProcessWDAServer`, `T3InProcessAutomation`, `ASWebAuthenticationSession` Passkey, `NWPathMonitor`, multi-gateway profiles, session-scoped silent audio keepalive, Action Button `AppIntent`) + `T3ScreenBroadcast.appex` (adaptive 1–15 fps frame-diff JPEG encoder). |
+| **Core Library** | `core/` | Rust (`libt3bridge_core.a` + `t3bridge_core.h`) | `TCP_NODELAY` HTTP/1.1 keep-alive WDA client, local ReplayKit ingest (`127.0.0.1:18101`) with adaptive backpressure headers (`X-Bridge-*`), instant-handoff WSS client, live `agent_state` receiver, and 401 auth pause. |
+| **Gateway Daemon** | `gateway/` | Rust (`t3-bridge-gateway` / `.exe`) | ES256 WebAuthn Passkey auth + 7-day sliding refresh (`/auth/passkey`, `/auth/refresh`, `/auth/setup`), 6s zero-drop WDA proxy (`127.0.0.1:8100`), live viewer/vision/syslog/agent-state/heal (`127.0.0.1:8101`), automatic WDA activity inference, and `install-service` / `uninstall-service`. |
+| **iOS App + Extensions** | `ios/` | SwiftUI + ObjC + `ActivityKit` + `ReplayKit` | `T3PhoneBridge.app` (`InProcessWDAServer`, `T3InProcessAutomation`, `FeedbackCoordinator`, route/reset-resilient `SilentAudioKeepAlive`, Keychain 7-day refresh) + `T3ScreenBroadcast.appex` + `T3BridgeLiveActivity.appex`. |
+| **Zero-Mac Cloud OTA** | `.github/workflows/build-release.yml` | GitHub Actions (`macos-15` + `windows-latest`) | Compiles `T3PhoneBridge.ipa`, SideStore/AltStore `apps.json` feed, and macOS/Windows gateway binaries automatically on every push to `main` — update directly on-device over 5G with SideStore without needing a Mac. |
 
 ## Setup & Build
 
@@ -37,7 +37,6 @@ cargo test
 cargo build --release                                  # macOS / Linux
 cargo build --release --target x86_64-pc-windows-gnu   # Windows x86_64
 
-# Example behind any HTTPS reverse proxy (Tailscale Funnel, Cloudflare Tunnel, Caddy):
 t3-bridge-gateway \
   --public-addr 127.0.0.1:8443 \
   --wda-addr 127.0.0.1:8100 \
@@ -53,11 +52,13 @@ t3-bridge-gateway install-service
 ### 2. Core Static Library (`core/`)
 ```sh
 cd core
-cargo test
-IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build --release --target aarch64-apple-ios
+cargo test --lib
+IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build --release --lib --target aarch64-apple-ios
 ```
 
-### 3. iOS App (`ios/`)
+### 3. iOS App (`ios/`) — Local Xcode OR Zero-Mac SideStore OTA
+* **Zero-Mac OTA (SideStore):** Add `https://github.com/<owner>/<repo>/releases/download/latest/apps.json` as a SideStore source once for 1-tap on-device updates and automatic 7-day re-signing over 5G/Wi-Fi.
+* **Local Xcode:**
 ```sh
 cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
 # Edit ios/Config/Local.xcconfig with your DEVELOPMENT_TEAM, APP_BUNDLE_PREFIX,
@@ -73,19 +74,18 @@ xcodebuild -project T3PhoneBridge.xcodeproj \
   build
 ```
 
-## Usage
+## Control & Live Feedback Endpoints (`127.0.0.1:8101` & `:8100`)
 
-1. Launch **T3 Bridge** → tap **Sign In** (Safari WebAuthn Passkey / Face ID) → tap **Start Session**.
-2. Approve Automation Mode if prompted.
-3. Optional: tap the Broadcast icon next to **Start Session** to stream live ReplayKit frames (adaptive 1–15 fps, 0 bytes when static).
-4. Drive your phone from the gateway host:
-   - WDA API: `http://127.0.0.1:8100/{status,screenshot,source,actions,wda/homescreen,...}`
-   - Vision frame: `http://127.0.0.1:8101/frame.jpg`
-   - Live viewer: `http://127.0.0.1:8101/view`
-   - Status / Stop: `GET http://127.0.0.1:8101/status`, `POST http://127.0.0.1:8101/stop`
-5. Tap **Stop Session** when done → tears down WSS, local WDA server, ReplayKit ingest, and silent audio for **0% idle battery drain**.
+* **WDA API (`:8100`):** `/{status,screenshot,source,actions,wda/tap/0,wda/dragfromtoforduration,wda/homescreen,wda/keys,wda/apps/launch,wda/authorize,wda/heal}`
+* **Live Agent State (`:8101`):**
+  * `POST /agent-state` `{"state":"cooking|acting|needs_user|done|idle","summary":"Check T3 Code","action":"tap","targetApp":"T3 Code"}`
+  * `GET /agent-state` — current state snapshot (also mirrored in `GET /status`).
+  * Automatic inference: every WDA action automatically pulses `acting` → `cooking` (15s decay to `idle`) even when callers don't post `/agent-state` explicitly.
+* **Runtime Self-Heal (`:8101`):** `POST /heal` — re-authorizes Automation Mode, restarts audio keepalive, and returns live health.
+* **Live Screen & Session (`:8101`):** `GET /frame.jpg`, `GET /stream.mjpg`, `GET /view`, `GET /status`, `POST /stop`.
 
 ## Security & Open-Source Hygiene
 
+- Deep-link `t3bridge://auth` rejects gateway hosts not already configured in the app's trusted profiles.
 - Never commit `ios/Config/Local.xcconfig`, `*.mobiledevicepairing`, `*.key`, `*.pem`, `data/`, `target/`, or `build/` (enforced via `.gitignore`).
 - Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

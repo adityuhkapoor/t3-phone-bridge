@@ -22,16 +22,25 @@ final class BridgeController: ObservableObject {
     @Published private(set) var isProbing = false
     @Published private(set) var isBusy = false
     @Published private(set) var broadcastLive = false
-    @Published private(set) var remainingSeconds: TimeInterval = BridgeDefaults.sessionDurationSeconds
+    /// What the person should read right now. Hero ring, Live Activity, and banners all follow it.
+    @Published private(set) var phase: BridgePhase = .offline
+    @Published private(set) var summary = ""
+    @Published private(set) var control: ControlAccess = .off
+    @Published private(set) var leaseEndsAt: Date?
+    @Published private(set) var isAuthorizing = false
     @Published private(set) var bannerMessage: String?
     @Published private(set) var ddiPresent = false
     @Published private(set) var networkSummary = "Ready"
 
     let usesRealRustCore: Bool
+    let feedback = FeedbackCoordinator()
+    private(set) var leaseDuration: TimeInterval = BridgeDefaults.sessionDurationSeconds
 
     private static let gatewayURLKey = "t3bridge.gatewayBaseURL"
     private static let runnerIDKey = "t3bridge.runnerBundleID"
     private static let profilesKey = "t3bridge.gatewayProfiles"
+    /// How long a session waits for a Passkey before it shuts itself down.
+    private static let authPauseLimit: TimeInterval = 10 * 60
 
     private let authManager = PasskeyAuthManager()
     private let pairingStore = KeychainPairingStore()
@@ -42,12 +51,22 @@ final class BridgeController: ObservableObject {
     private let core: BridgeCoreProtocol
 
     private var pathMonitor: NWPathMonitor?
-    private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .utility)
-    private var lastPathSignature = ""
+    private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .userInitiated)
     private var statusTimer: Timer?
     private var expiryDate: Date?
-    private var isRefreshingToken = false
+    private var sessionStartedAt: Date?
+    private var reconnectingSince: Date?
+    private var lastFramesSent: UInt64 = 0
+    private var lastFrameAt: Date?
+
+    private var refreshTask: Task<StoredAuthSession, Error>?
     private var lastRefreshAttempt = Date.distantPast
+    private var lastAuthRefreshCompletedAt: Date?
+    private var refreshFailures = 0
+    private var refreshRefused = false
+    /// The gateway ended our sign-in, as opposed to never having signed in.
+    private var authLapsed = false
+    private var authPausedAt: Date?
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -61,6 +80,10 @@ final class BridgeController: ObservableObject {
 
         self.gatewayProfiles = Self.loadProfiles(defaultURL: self.gatewayBaseURL)
         self.authSession = authManager.loadStoredSession()
+        if let stored = authSession {
+            // Re-save moves items written by older builds to after-first-unlock protection.
+            authManager.save(session: stored)
+        }
         self.hasPairingFile = pairingStore.hasStoredPairing()
         self.ddiPresent = Self.checkDDIDirectory()
 
@@ -81,17 +104,18 @@ final class BridgeController: ObservableObject {
                 self?.broadcastLive = false
             }
         }
+        inProcessWDA.onHeal = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.healSession()
+            }
+        }
 
         importDroppedPairingIfPresent()
         hasPairingFile = pairingStore.hasStoredPairing()
     }
 
     var isSessionActive: Bool {
-        status.parsedState.isRunning
-    }
-
-    var isScreenOnlyActive: Bool {
-        isSessionActive && !status.wdaReady
+        expiryDate != nil
     }
 
     var needsGatewaySetup: Bool {
@@ -141,22 +165,33 @@ final class BridgeController: ObservableObject {
             gatewayProfiles.insert(GatewayProfile(id: UUID().uuidString, name: displayName, httpsURL: cleaned), at: 0)
         }
         persistProfiles()
+        if !gatewayBaseURL.isEmpty && gatewayBaseURL != cleaned {
+            leaveGateway()
+        }
         gatewayBaseURL = cleaned
-        bannerMessage = "Gateway set: \(displayName)"
+        bannerMessage = nil
+    }
+
+    /// Tokens belong to one gateway; never carry them, or a running session, to another.
+    private func leaveGateway() {
+        if isSessionActive { stopSession() }
+        forgetAuth()
+        authLapsed = false
+        updatePresentation()
     }
 
     func selectGatewayProfile(_ profile: GatewayProfile) {
         guard gatewayBaseURL != profile.httpsURL else { return }
+        leaveGateway()
         gatewayBaseURL = profile.httpsURL
-        authManager.clearSession()
-        authSession = nil
-        bannerMessage = "Switched to \(profile.name)"
+        bannerMessage = nil
     }
 
     func removeGatewayProfile(_ profile: GatewayProfile) {
         gatewayProfiles.removeAll { $0.id == profile.id }
         persistProfiles()
         if gatewayBaseURL == profile.httpsURL {
+            leaveGateway()
             gatewayBaseURL = gatewayProfiles.first?.httpsURL ?? ""
         }
     }
@@ -170,7 +205,7 @@ final class BridgeController: ObservableObject {
     func signInWithPasskey() async {
         guard !isBusy else { return }
         guard !needsGatewaySetup else {
-            bannerMessage = "Enter a gateway URL first"
+            bannerMessage = "Add a gateway first"
             return
         }
         isBusy = true
@@ -178,14 +213,42 @@ final class BridgeController: ObservableObject {
         defer { isBusy = false }
 
         do {
-            let session = try await authManager.signIn(gatewayBaseURLString: gatewayBaseURL)
-            authSession = session
-            saveGatewayProfile(name: URL(string: gatewayBaseURL)?.host ?? "Gateway", httpsURL: gatewayBaseURL)
-            bannerMessage = "Passkey verified"
+            resume(with: try await promptForPasskey())
         } catch PasskeyAuthError.cancelled {
             bannerMessage = nil
         } catch {
             bannerMessage = error.localizedDescription
+        }
+    }
+
+    private func isTrustedGatewayHost(_ candidateURLString: String) -> Bool {
+        guard let candidateHost = URL(string: candidateURLString)?.host?.lowercased(),
+              !candidateHost.isEmpty else {
+            return false
+        }
+        let configuredHosts: [String] = ([gatewayBaseURL] + gatewayProfiles.map(\.httpsURL))
+            .compactMap { URL(string: $0)?.host?.lowercased() }
+            .filter { !$0.isEmpty }
+        if configuredHosts.isEmpty {
+            return true
+        }
+        return configuredHosts.contains(candidateHost)
+    }
+
+    func healSession() {
+        audioKeepAlive.ensureRunning()
+        core.notifyNetworkChange()
+        if isSessionActive {
+            Task {
+                _ = try? await inProcessDriver.verifyAuthorization()
+                if let current = authSession, current.isExpired() || current.needsRefresh() {
+                    if let updated = try? await refreshAuth() {
+                        resume(with: updated)
+                    }
+                }
+                status = core.statusSnapshot()
+                updatePresentation()
+            }
         }
     }
 
@@ -194,19 +257,26 @@ final class BridgeController: ObservableObject {
         if url.host == "auth" {
             do {
                 let session = try PasskeyAuthManager.parseCallbackURL(url, fallbackBaseURL: gatewayBaseURL)
-                try authManager.save(session: session)
-                authSession = session
-                bannerMessage = "Passkey verified"
+                guard isTrustedGatewayHost(session.gatewayWSSURL) else {
+                    bannerMessage = "Untrusted gateway host ignored"
+                    return
+                }
+                adopt(session)
+                resume(with: session)
+                bannerMessage = nil
             } catch {
                 bannerMessage = error.localizedDescription
             }
         } else if url.host == "config" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let items = components?.queryItems ?? []
-            if let rawURL = items.first(where: { $0.name == "url" })?.value {
+            if let rawURL = items.first(where: { $0.name == "url" })?.value,
+               rawURL.lowercased().hasPrefix("https://") {
                 let name = items.first(where: { $0.name == "name" })?.value ?? ""
                 saveGatewayProfile(name: name, httpsURL: rawURL)
             }
+        } else if url.host == "heal" {
+            healSession()
         } else if url.host == "start" {
             Task { await startSession() }
         } else if url.host == "stop" {
@@ -216,9 +286,10 @@ final class BridgeController: ObservableObject {
 
     func signOut() {
         stopSession()
-        authManager.clearSession()
-        authSession = nil
-        bannerMessage = "Signed out"
+        forgetAuth()
+        authLapsed = false
+        updatePresentation()
+        bannerMessage = nil
     }
 
     func importPairing(url: URL) {
@@ -285,10 +356,164 @@ final class BridgeController: ObservableObject {
         bannerMessage = "Probe JSON copied"
     }
 
+    // MARK: Auth
+
+    /// Returns a session good enough to start with, prompting for a Passkey only when the gateway
+    /// has actually refused us or there is nothing left to refresh with.
+    private func resolveValidAuthSession() async throws -> StoredAuthSession {
+        guard let current = authSession else { return try await promptForPasskey() }
+        if !current.isExpired() && !current.needsRefresh() { return current }
+        do {
+            return try await refreshAuth()
+        } catch PasskeyAuthError.unauthorized {
+            forgetAuth()
+            authLapsed = true
+            updatePresentation()
+            return try await promptForPasskey()
+        } catch {
+            // Offline or gateway hiccup: a JWT with life left still works.
+            if !current.isExpired() { return current }
+            throw error
+        }
+    }
+
+    private func promptForPasskey() async throws -> StoredAuthSession {
+        let session = try await authManager.signIn(gatewayBaseURLString: gatewayBaseURL)
+        adopt(session)
+        return session
+    }
+
+    /// Hands a fresh sign-in to a session that was waiting for it.
+    private func resume(with session: StoredAuthSession) {
+        if isSessionActive {
+            authPausedAt = nil
+            applyToLiveSession(session)
+        }
+        updatePresentation()
+    }
+
+    private func adopt(_ session: StoredAuthSession) {
+        authManager.save(session: session)
+        authSession = session
+        authLapsed = false
+        refreshRefused = false
+        lastAuthRefreshCompletedAt = Date()
+        feedback.clearAuthExpired()
+    }
+
+    private func forgetAuth() {
+        authManager.clearSession()
+        authSession = nil
+    }
+
+    /// Single-flight: refresh tokens may rotate, so two concurrent exchanges could burn the session.
+    private func refreshAuth() async throws -> StoredAuthSession {
+        if let refreshTask { return try await refreshTask.value }
+        guard let current = authSession else { throw PasskeyAuthError.unauthorized }
+        let baseURL = gatewayBaseURL
+        let task = Task { @MainActor in
+            let result: Result<StoredAuthSession, Error>
+            do {
+                result = .success(try await authManager.refreshToken(gatewayBaseURLString: baseURL, current: current))
+            } catch {
+                result = .failure(error)
+            }
+            // Signed out, signed in again, or switched gateway meanwhile: this answer, good or bad,
+            // is about a session that no longer exists.
+            guard authSession == current, gatewayBaseURL == baseURL else { throw CancellationError() }
+            let updated = try result.get()
+            adopt(updated)
+            return updated
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        return try await task.value
+    }
+
+    /// Keeps the lease alive: proactively past 75% of the JWT's life, urgently once it is rejected.
+    private func maintainAuth(rejected: Bool) {
+        guard refreshTask == nil, let current = authSession else { return }
+        let now = Date()
+        let urgent = rejected || current.isExpired(leeway: 0)
+
+        if refreshRefused {
+            if urgent { lapseAuth() }
+            return
+        }
+        guard urgent || current.needsRefresh() else { return }
+        // Core needs a moment to reconnect with a token it was just handed.
+        if rejected, let done = lastAuthRefreshCompletedAt, now.timeIntervalSince(done) < 5 { return }
+        let wait = urgent ? min(60, 3 * pow(2, Double(min(refreshFailures, 5)))) : 60
+        guard now.timeIntervalSince(lastRefreshAttempt) >= wait else { return }
+        lastRefreshAttempt = now
+        refreshFailures += 1
+
+        Task {
+            do {
+                let updated = try await refreshAuth()
+                if isSessionActive {
+                    applyToLiveSession(updated)
+                }
+            } catch PasskeyAuthError.unauthorized {
+                // Keep a still-valid lease running to its end instead of cutting it short.
+                refreshRefused = true
+                if urgent { lapseAuth() }
+            } catch {
+                // Offline: keep the refresh token and retry with backoff.
+            }
+        }
+    }
+
+    private func applyToLiveSession(_ session: StoredAuthSession) {
+        setLease(session)
+        _ = core.updateJWT(session.jwt)
+    }
+
+    private func setLease(_ session: StoredAuthSession) {
+        let now = Date()
+        let end = session.expirationDate.flatMap { $0 > now ? $0 : nil }
+            ?? now.addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
+        expiryDate = end
+        leaseEndsAt = end
+        leaseDuration = max(1, end.timeIntervalSince(session.issuedAt))
+    }
+
+    /// The gateway refused to renew. If it has also dropped the socket, hold the session so one
+    /// Passkey tap resumes it in place; otherwise end remote control now.
+    private func lapseAuth() {
+        guard authPausedAt == nil else { return }
+        let canHold = isSessionActive && !status.wsConnected
+        forgetAuth()
+        authLapsed = true
+        bannerMessage = nil
+        if canHold {
+            authPausedAt = Date()
+            leaseEndsAt = nil
+        } else if isSessionActive {
+            stopSession()
+            feedback.announceAuthExpired()
+        }
+        updatePresentation()
+    }
+
+    /// Only for cores that predate the `auth_expired` state.
+    private static func isTokenRejection(_ message: String?) -> Bool {
+        guard let lower = message?.lowercased(), !lower.contains("wda"), !lower.contains("xct") else { return false }
+        return ["401", "403", "unauthorized", "forbidden", "jwt expired", "token expired", "invalid token", "missing bearer"]
+            .contains(where: lower.contains)
+    }
+
+    // MARK: Session
+
     func startSession() async {
-        guard !isBusy && !isSessionActive else { return }
+        guard !isBusy else { return }
+        if authPausedAt != nil {
+            await signInWithPasskey()
+            return
+        }
+        guard !isSessionActive else { return }
         guard !needsGatewaySetup else {
-            bannerMessage = "Configure a gateway URL first"
+            bannerMessage = "Add a gateway first"
             return
         }
         isBusy = true
@@ -296,25 +521,19 @@ final class BridgeController: ObservableObject {
         defer { isBusy = false }
 
         do {
-            if authSession == nil {
-                let session = try await authManager.signIn(gatewayBaseURLString: gatewayBaseURL)
-                authSession = session
-            }
-            guard let authSession else {
-                bannerMessage = "Sign in with Passkey first"
-                return
-            }
+            let validAuth = try await resolveValidAuthSession()
 
-            // Optional pairing: if missing (or user cancels Face ID), degrade gracefully to Screen-Only mode.
+            // Without a pairing file the session still runs; control then depends on in-process WDA.
             var pairingPath: String?
             if hasPairingFile {
                 let pairingURL = try await pairingStore.unlockAndMaterializePairing()
                 pairingPath = pairingURL.path
             }
 
-            // Start in-process WDA server on 127.0.0.1:8100 (zero Clash Mi / VPN / Hotspot needed!).
-            // `libt3bridge_core.a` L0 immediately attaches to 127.0.0.1:8100 with 0 ms latency.
+            // Start in-process WDA server on 127.0.0.1:8100 and probe actual UI testing auth
+            // so /status reports truthful ready/authorized state (never masking error 41).
             try? await inProcessDriver.ensureSession()
+            _ = try? await inProcessDriver.verifyAuthorization()
             try? inProcessWDA.start()
 
             // Start silent audio keepalive ONLY during active debug sessions -> 0% idle drain.
@@ -328,35 +547,32 @@ final class BridgeController: ObservableObject {
 
             ddiPresent = Self.checkDDIDirectory()
             let ddiPath = ddiDirectoryURL?.path
+            lastFramesSent = core.statusSnapshot().framesSent
             let rc = core.startSession(
                 pairingPath: pairingPath,
                 ddiDir: ddiPath,
                 runnerBundleID: runnerBundleID,
-                gatewayWSSURL: authSession.gatewayWSSURL,
-                jwtToken: authSession.jwt
+                gatewayWSSURL: validAuth.gatewayWSSURL,
+                jwtToken: validAuth.jwt
             )
 
             guard rc == 0 else {
-                audioKeepAlive.stop()
-                ingestServer.stop()
-                pairingStore.wipeTempPairingFile()
+                stopSession()
                 bannerMessage = "Core start failed (\(rc))"
                 return
             }
 
-            expiryDate = Date().addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
-            remainingSeconds = BridgeDefaults.sessionDurationSeconds
+            sessionStartedAt = Date()
+            setLease(validAuth)
             startPathMonitor()
             status = core.statusSnapshot()
+            feedback.begin(event: status.agentEventID)
+            updatePresentation()
             startPolling()
-
-            if pairingPath == nil {
-                bannerMessage = "Screen Live — enable Wi-Fi/Hotspot for tap"
-            }
+        } catch PasskeyAuthError.cancelled {
+            stopSession()
         } catch {
-            audioKeepAlive.stop()
-            ingestServer.stop()
-            pairingStore.wipeTempPairingFile()
+            stopSession()
             bannerMessage = error.localizedDescription
         }
     }
@@ -366,7 +582,12 @@ final class BridgeController: ObservableObject {
         statusTimer = nil
         stopPathMonitor()
         expiryDate = nil
-        remainingSeconds = BridgeDefaults.sessionDurationSeconds
+        leaseEndsAt = nil
+        sessionStartedAt = nil
+        authPausedAt = nil
+        reconnectingSince = nil
+        refreshFailures = 0
+        lastRefreshAttempt = .distantPast
         broadcastLive = false
 
         _ = core.stopSession()
@@ -374,30 +595,63 @@ final class BridgeController: ObservableObject {
         ingestServer.stop()
         audioKeepAlive.stop()
         pairingStore.wipeTempPairingFile()
+        feedback.end()
         status = core.statusSnapshot()
+        updatePresentation()
+    }
+
+    /// One-tap recovery from error 41: iOS asks for the passcode, then control turns on in place.
+    func authorizeControl() async {
+        guard !isAuthorizing else { return }
+        isAuthorizing = true
+        defer { isAuthorizing = false }
+        do {
+            _ = try await inProcessDriver.authorizeAutomationMode()
+            bannerMessage = nil
+            core.notifyNetworkChange()
+        } catch {
+            bannerMessage = "Turn on Enable UI Automation in Settings, Developer"
+        }
+        updatePresentation()
     }
 
     private func startPathMonitor() {
         stopPathMonitor()
         let monitor = NWPathMonitor()
-        lastPathSignature = ""
+        let coreRef = self.core
+        // Serial-queue-confined state: avoids MainActor hop so Wi-Fi <-> Cellular
+        // handoffs trigger immediate 0ms active probe + reconnect even while backgrounded.
+        var lastPathSig = ""
+        var lastIfaceSig = ""
         monitor.pathUpdateHandler = { [weak self] path in
             let ifaceList = path.availableInterfaces
                 .filter { path.usesInterfaceType($0.type) }
                 .map(\.name)
                 .sorted()
                 .joined(separator: ",")
-            let sig = "\(path.status)|\(ifaceList)|\(path.isExpensive)|\(path.isConstrained)"
+            var activeTypes: [String] = []
+            if path.usesInterfaceType(.wifi) { activeTypes.append("wifi") }
+            if path.usesInterfaceType(.cellular) { activeTypes.append("cellular") }
+            if path.usesInterfaceType(.wiredEthernet) { activeTypes.append("wired") }
+            if path.usesInterfaceType(.other) { activeTypes.append("other") }
+            let ifaceSig = "\(activeTypes.joined(separator: ","))|\(ifaceList)"
+            let sig = "\(path.status)|\(ifaceSig)|\(path.isExpensive)|\(path.isConstrained)"
             let label = Self.describePath(path)
+
+            let hadPrevious = !lastPathSig.isEmpty
+            let changed = lastPathSig != sig || lastIfaceSig != ifaceSig
+            lastPathSig = sig
+            lastIfaceSig = ifaceSig
+            let cameBack = hadPrevious && changed && path.status == .satisfied
+            if cameBack {
+                coreRef.notifyNetworkChange()
+            }
+
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.networkSummary = label
-                if self.lastPathSignature != sig {
-                    let shouldNotify = !self.lastPathSignature.isEmpty
-                    self.lastPathSignature = sig
-                    if shouldNotify {
-                        self.core.notifyNetworkChange()
-                    }
+                self?.networkSummary = label
+                if cameBack {
+                    self?.lastRefreshAttempt = .distantPast
+                    self?.refreshFailures = 0
                 }
             }
         }
@@ -408,7 +662,6 @@ final class BridgeController: ObservableObject {
     private func stopPathMonitor() {
         pathMonitor?.cancel()
         pathMonitor = nil
-        lastPathSignature = ""
     }
 
     nonisolated private static func describePath(_ path: NWPath) -> String {
@@ -431,74 +684,127 @@ final class BridgeController: ObservableObject {
     }
 
     private func tick() {
-        if let expiryDate {
-            let left = expiryDate.timeIntervalSinceNow
-            if left <= 0 {
+        guard isSessionActive else { return }
+        audioKeepAlive.ensureRunning()
+        let next = core.statusSnapshot()
+        if next != status { status = next }
+        trackBroadcast()
+
+        if let authPausedAt {
+            if Date().timeIntervalSince(authPausedAt) > Self.authPauseLimit {
                 stopSession()
-                bannerMessage = "Session expired after 30m"
-                return
-            }
-            remainingSeconds = left
-        }
-        status = core.statusSnapshot()
-        if status.parsedState == .idle || status.parsedState == .error {
-            if expiryDate != nil {
-                if let err = status.lastError {
-                    bannerMessage = err
-                }
-                stopSession()
+            } else {
+                updatePresentation()
             }
             return
         }
-        maybeRefreshJWT()
-    }
 
-    /// Refreshes JWT proactively at 75% TTL so active sessions survive past 30 minutes seamlessly.
-    private func maybeRefreshJWT() {
-        guard !isRefreshingToken,
-              let current = authSession,
-              Date().timeIntervalSince(lastRefreshAttempt) > 60 else {
+        let pastStartupGrace = sessionStartedAt.map { Date().timeIntervalSince($0) > 2 } ?? true
+        if status.wsConnected { refreshFailures = 0 }
+        let rejected = status.parsedState == .authExpired
+            || (!status.wsConnected && Self.isTokenRejection(status.lastError))
+
+        if !rejected && (status.parsedState == .error || (status.parsedState == .idle && pastStartupGrace)) {
+            let reason = status.lastError
+            stopSession()
+            bannerMessage = reason
             return
         }
-        let ttl: TimeInterval
-        if let exp = current.expirationDate {
-            ttl = exp.timeIntervalSince(current.issuedAt)
-        } else {
-            ttl = 30 * 60
+        maintainAuth(rejected: rejected)
+        updatePresentation()
+    }
+
+    /// Frames stop on a still screen, so capture state decides once frames have been seen.
+    private func trackBroadcast() {
+        guard core.usesRealRustCore else { return }
+        if status.framesSent != lastFramesSent {
+            lastFramesSent = status.framesSent
+            lastFrameAt = Date()
         }
-        let age = Date().timeIntervalSince(current.issuedAt)
-        guard ttl > 60 && age >= ttl * 0.75 else { return }
+        guard let lastFrameAt, let sessionStartedAt, lastFrameAt >= sessionStartedAt else {
+            if broadcastLive { broadcastLive = false }
+            return
+        }
+        let live = UIScreen.main.isCaptured || Date().timeIntervalSince(lastFrameAt) < 3
+        if live != broadcastLive { broadcastLive = live }
+    }
 
-        isRefreshingToken = true
-        lastRefreshAttempt = Date()
-        let baseURL = gatewayBaseURL
+    // MARK: Presentation
 
-        Task { @MainActor in
-            defer { self.isRefreshingToken = false }
-            do {
-                let updated = try await self.authManager.refreshToken(gatewayBaseURLString: baseURL, current: current)
-                self.authSession = updated
-                _ = self.core.updateJWT(updated.jwt)
-                if let exp = updated.expirationDate {
-                    self.expiryDate = exp
-                } else {
-                    self.expiryDate = Date().addingTimeInterval(BridgeDefaults.sessionDurationSeconds)
-                }
-            } catch PasskeyAuthError.unauthorized {
-                self.authManager.clearSession()
-                self.authSession = nil
-                self.bannerMessage = PasskeyAuthError.unauthorized.localizedDescription
-            } catch {
-                // Transient offline drop — retry on next minute window.
-            }
+    private func updatePresentation() {
+        let nextPhase = resolvePhase()
+        if nextPhase != phase { phase = nextPhase }
+        let nextControl = resolveControl()
+        if nextControl != control { control = nextControl }
+        let nextSummary = Self.tidy(agentLine(for: nextPhase))
+        if nextSummary != summary { summary = nextSummary }
+
+        guard isSessionActive else { return }
+        feedback.sync(
+            T3BridgeActivityAttributes.ContentState(
+                phase: phase,
+                summary: summary,
+                action: phase == .acting ? status.agentAction : "",
+                wdaReady: control == .ready,
+                rttMs: status.wsConnected ? status.rttMs : nil,
+                sessionEndsAt: leaseEndsAt.flatMap { $0 > Date() ? $0 : nil }
+            ),
+            event: status.agentEventID
+        )
+    }
+
+    private func resolvePhase() -> BridgePhase {
+        if authPausedAt != nil { return .authExpired }
+        guard isSessionActive else { return authLapsed ? .authExpired : .offline }
+
+        switch status.parsedState {
+        case .reconnecting, .authExpired:
+            // A clean Wi-Fi to 5G handoff is over in well under a second; do not flash it.
+            let since = reconnectingSince ?? Date()
+            reconnectingSince = since
+            if Date().timeIntervalSince(since) >= 1 { return .reconnecting }
+            return phase == .offline ? .connecting : phase
+        case .connecting, .mountingDDI, .launchingWDA, .idle:
+            reconnectingSince = nil
+            return .connecting
+        default:
+            reconnectingSince = nil
+        }
+
+        switch status.agentState {
+        case "cooking": return .cooking
+        case "acting": return .acting
+        case "needs_user": return .needsUser
+        case "done": return .done
+        default: return .ready
         }
     }
 
-    func formattedCountdown() -> String {
-        let total = max(0, Int(remainingSeconds))
-        let minutes = total / 60
-        let seconds = total % 60
-        return String(format: "%02d:%02d", minutes, seconds)
+    private func agentLine(for phase: BridgePhase) -> String {
+        switch phase {
+        case .cooking, .needsUser, .done:
+            return status.agentSummary
+        case .acting:
+            return status.agentSummary.isEmpty ? status.agentTargetApp : status.agentSummary
+        default:
+            return ""
+        }
+    }
+
+    private func resolveControl() -> ControlAccess {
+        guard isSessionActive, authPausedAt == nil else { return .off }
+        if status.wdaReady && status.wdaAuthorized { return .ready }
+        if inProcessDriver.hasProbedAuthorization && !inProcessDriver.isAuthorized { return .needsAuthorization }
+        return .waiting
+    }
+
+    /// Agent text is untrusted for layout: one line, bounded, no separators.
+    private static func tidy(_ text: String) -> String {
+        let flat = text
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•")))
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return flat.count > 80 ? flat.prefix(79).trimmingCharacters(in: .whitespaces) + "…" : flat
     }
 
     func formattedBytes(_ bytes: UInt64) -> String {

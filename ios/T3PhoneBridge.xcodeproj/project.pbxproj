@@ -25,6 +25,18 @@
 		B1000000000000000000000D /* T3ScreenBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = P10000000000000000000002 /* T3ScreenBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B20000000000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000001 /* SampleHandler.swift */; };
 		B20000000000000000000002 /* FrameEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* FrameEncoder.swift */; };
+		B10000000000000000000011 /* HeroRing.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* HeroRing.swift */; };
+		B10000000000000000000012 /* CapabilityTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* CapabilityTile.swift */; };
+		B10000000000000000000013 /* NetworkProbeCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* NetworkProbeCard.swift */; };
+		B10000000000000000000014 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* SettingsView.swift */; };
+		B10000000000000000000015 /* FeedbackCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* FeedbackCoordinator.swift */; };
+		B50000000000000000000003 /* T3BridgeLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000003 /* T3BridgeLiveActivityBundle.swift */; };
+		B50000000000000000000004 /* T3LiveActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000004 /* T3LiveActivityViews.swift */; };
+		B10000000000000000000016 /* T3PhaseStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000001 /* T3PhaseStyle.swift */; };
+		B50000000000000000000001 /* T3PhaseStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000001 /* T3PhaseStyle.swift */; };
+		B10000000000000000000017 /* T3BridgeActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000002 /* T3BridgeActivityAttributes.swift */; };
+		B50000000000000000000002 /* T3BridgeActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000002 /* T3BridgeActivityAttributes.swift */; };
+		B50000000000000000000005 /* T3BridgeLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = P10000000000000000000003 /* T3BridgeLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -34,6 +46,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = T10000000000000000000002;
 			remoteInfo = T3ScreenBroadcast;
+		};
+		D10000000000000000000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = T10000000000000000000003;
+			remoteInfo = T3BridgeLiveActivity;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -45,6 +64,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				B1000000000000000000000D /* T3ScreenBroadcast.appex in Embed Foundation Extensions */,
+				B50000000000000000000005 /* T3BridgeLiveActivity.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -78,6 +98,17 @@
 		F40000000000000000000002 /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig.example; sourceTree = "<group>"; };
 		P10000000000000000000001 /* T3PhoneBridge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = T3PhoneBridge.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		P10000000000000000000002 /* T3ScreenBroadcast.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = T3ScreenBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F10000000000000000000013 /* HeroRing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeroRing.swift; sourceTree = "<group>"; };
+		F10000000000000000000014 /* CapabilityTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapabilityTile.swift; sourceTree = "<group>"; };
+		F10000000000000000000015 /* NetworkProbeCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProbeCard.swift; sourceTree = "<group>"; };
+		F10000000000000000000016 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		F10000000000000000000017 /* FeedbackCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackCoordinator.swift; sourceTree = "<group>"; };
+		F50000000000000000000003 /* T3BridgeLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3BridgeLiveActivityBundle.swift; sourceTree = "<group>"; };
+		F50000000000000000000004 /* T3LiveActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3LiveActivityViews.swift; sourceTree = "<group>"; };
+		F50000000000000000000001 /* T3PhaseStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3PhaseStyle.swift; sourceTree = "<group>"; };
+		F50000000000000000000002 /* T3BridgeActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = T3BridgeActivityAttributes.swift; sourceTree = "<group>"; };
+		F50000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		P10000000000000000000003 /* T3BridgeLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = T3BridgeLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -95,6 +126,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FR1000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -104,6 +142,8 @@
 				G40000000000000000000001 /* Config */,
 				G10000000000000000000001 /* T3PhoneBridge */,
 				G20000000000000000000001 /* T3ScreenBroadcast */,
+				G60000000000000000000001 /* T3BridgeLiveActivity */,
+				G50000000000000000000001 /* Shared */,
 				G30000000000000000000001 /* Vendor */,
 				G90000000000000000000001 /* Products */,
 			);
@@ -137,6 +177,10 @@
 				F10000000000000000000001 /* T3PhoneBridgeApp.swift */,
 				F10000000000000000000002 /* StartT3DebugIntent.swift */,
 				F10000000000000000000003 /* ContentView.swift */,
+				F10000000000000000000013 /* HeroRing.swift */,
+				F10000000000000000000014 /* CapabilityTile.swift */,
+				F10000000000000000000015 /* NetworkProbeCard.swift */,
+				F10000000000000000000016 /* SettingsView.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -153,6 +197,7 @@
 		G10000000000000000000004 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				F10000000000000000000017 /* FeedbackCoordinator.swift */,
 				F10000000000000000000006 /* PasskeyAuthManager.swift */,
 				F10000000000000000000007 /* KeychainPairingStore.swift */,
 				F10000000000000000000008 /* NetworkProbeService.swift */,
@@ -190,8 +235,28 @@
 			children = (
 				P10000000000000000000001 /* T3PhoneBridge.app */,
 				P10000000000000000000002 /* T3ScreenBroadcast.appex */,
+				P10000000000000000000003 /* T3BridgeLiveActivity.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		G50000000000000000000001 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				F50000000000000000000001 /* T3PhaseStyle.swift */,
+				F50000000000000000000002 /* T3BridgeActivityAttributes.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		G60000000000000000000001 /* T3BridgeLiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				F50000000000000000000003 /* T3BridgeLiveActivityBundle.swift */,
+				F50000000000000000000004 /* T3LiveActivityViews.swift */,
+				F50000000000000000000005 /* Info.plist */,
+			);
+			path = T3BridgeLiveActivity;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -211,6 +276,7 @@
 			);
 			dependencies = (
 				TD1000000000000000000001 /* PBXTargetDependency */,
+				TD1000000000000000000002 /* PBXTargetDependency */,
 			);
 			name = T3PhoneBridge;
 			productName = T3PhoneBridge;
@@ -233,6 +299,22 @@
 			productReference = P10000000000000000000002 /* T3ScreenBroadcast.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		T10000000000000000000003 /* T3BridgeLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL1000000000000000000004 /* Build configuration list for PBXNativeTarget "T3BridgeLiveActivity" */;
+			buildPhases = (
+				S10000000000000000000003 /* Sources */,
+				FR1000000000000000000003 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = T3BridgeLiveActivity;
+			productName = T3BridgeLiveActivity;
+			productReference = P10000000000000000000003 /* T3BridgeLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -247,6 +329,9 @@
 						CreatedOnToolsVersion = 26.5;
 					};
 					T10000000000000000000002 = {
+						CreatedOnToolsVersion = 26.5;
+					};
+					T10000000000000000000003 = {
 						CreatedOnToolsVersion = 26.5;
 					};
 				};
@@ -266,6 +351,7 @@
 			targets = (
 				T10000000000000000000001 /* T3PhoneBridge */,
 				T10000000000000000000002 /* T3ScreenBroadcast */,
+				T10000000000000000000003 /* T3BridgeLiveActivity */,
 			);
 		};
 /* End PBXProject section */
@@ -318,6 +404,13 @@
 				B1000000000000000000000E /* InProcessWDAServer.swift in Sources */,
 				B1000000000000000000000F /* T3InProcessAutomationDriver.swift in Sources */,
 				B10000000000000000000010 /* T3InProcessAutomation.m in Sources */,
+				B10000000000000000000011 /* HeroRing.swift in Sources */,
+				B10000000000000000000012 /* CapabilityTile.swift in Sources */,
+				B10000000000000000000013 /* NetworkProbeCard.swift in Sources */,
+				B10000000000000000000014 /* SettingsView.swift in Sources */,
+				B10000000000000000000015 /* FeedbackCoordinator.swift in Sources */,
+				B10000000000000000000016 /* T3PhaseStyle.swift in Sources */,
+				B10000000000000000000017 /* T3BridgeActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -330,6 +423,17 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		S10000000000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B50000000000000000000003 /* T3BridgeLiveActivityBundle.swift in Sources */,
+				B50000000000000000000004 /* T3LiveActivityViews.swift in Sources */,
+				B50000000000000000000001 /* T3PhaseStyle.swift in Sources */,
+				B50000000000000000000002 /* T3BridgeActivityAttributes.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -337,6 +441,11 @@
 			isa = PBXTargetDependency;
 			target = T10000000000000000000002 /* T3ScreenBroadcast */;
 			targetProxy = D10000000000000000000001 /* PBXContainerItemProxy */;
+		};
+		TD1000000000000000000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = T10000000000000000000003 /* T3BridgeLiveActivity */;
+			targetProxy = D10000000000000000000002 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -514,6 +623,56 @@
 			};
 			name = Release;
 		};
+		BC4000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = T3BridgeLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app.liveactivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Debug;
+		};
+		BC4000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F40000000000000000000001 /* Local.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = T3BridgeLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_PREFIX).app.liveactivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -540,6 +699,15 @@
 			buildConfigurations = (
 				BC3000000000000000000001 /* Debug */,
 				BC3000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CL1000000000000000000004 /* Build configuration list for PBXNativeTarget "T3BridgeLiveActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC4000000000000000000001 /* Debug */,
+				BC4000000000000000000002 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -8,6 +8,22 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         T3InProcessAutomation.isSessionOpen()
     }
 
+    var isAuthorized: Bool {
+        T3InProcessAutomation.isAuthorized()
+    }
+
+    var hasProbedAuthorization: Bool {
+        T3InProcessAutomation.hasProbedAuthorization()
+    }
+
+    var lastAuthError: String {
+        T3InProcessAutomation.lastAuthError()
+    }
+
+    var currentPID: Int {
+        Int(T3InProcessAutomation.currentPID())
+    }
+
     var lastStatusDetail: String {
         T3InProcessAutomation.lastStatusDetail()
     }
@@ -17,7 +33,21 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func authorizeAutomationMode() async throws -> String {
-        try T3InProcessAutomation.enableMode()
+        try? T3InProcessAutomation.enableAutomationMode()
+        return try await verifyAuthorization()
+    }
+
+    func verifyAuthorization() async throws -> String {
+        T3InProcessAutomation.resetAuthorizationState()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            T3InProcessAutomation.probeAuthorization(withTimeout: 3.0) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
+            }
+        }
         return T3InProcessAutomation.lastStatusDetail()
     }
 
