@@ -146,3 +146,10 @@ test "http_423_locked_surfaces_cleanly_without_retry_in_observe_act_batch" {
         assert(non_status_hits.load(.Acquire) == 4u64)
     }
 }
+
+test "chunked_decoder_rejects_u64_overflow_and_corrupt_terminator_without_trapping" {
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("10000000000000000\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("1\r\na\r\nffffffffffffffff\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhelloXX0\r\n\r\n")) is .Bad)
+    assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")) is .Done { .. })
+}

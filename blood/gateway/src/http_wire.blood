@@ -168,7 +168,7 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
         } else {
             return .None
         }
-        if acc > (std.u64.MAX / 16u64) {
+        if acc > (std.u64.MAX - d) / 16u64 {
             return .None
         }
         acc = acc * 16u64 + d
@@ -203,28 +203,39 @@ priv fn try_decode_chunked(buf: [u8], max_body: u64) -> ChunkDecode {
         let data_start = line_end + 2u64
         if chunk_len == 0u64 {
             // Optional trailers terminated by CRLF
-            if data_start + 2u64 <= buf.len && buf[data_start] == 13u8 && buf[data_start + 1u64] == 10u8 {
-                return .Done {
-                    body: std.bytes.Bytes.into_vec(move out),
-                    consumed: data_start + 2u64,
+            if data_start + 2u64 <= buf.len {
+                if buf[data_start] == 13u8 && buf[data_start + 1u64] == 10u8 {
+                    return .Done {
+                        body: std.bytes.Bytes.into_vec(move out),
+                        consumed: data_start + 2u64,
+                    }
+                }
+                if buf[data_start] == 13u8 || buf[data_start] == 10u8 {
+                    return .Bad
                 }
             }
-            if find_crlf_crlf(buf[data_start..buf.len]) is .Some(tr_end) {
-                return .Done {
-                    body: std.bytes.Bytes.into_vec(move out),
-                    consumed: data_start + tr_end + 4u64,
+            if data_start < buf.len {
+                if find_crlf_crlf(buf[data_start..buf.len]) is .Some(tr_end) {
+                    return .Done {
+                        body: std.bytes.Bytes.into_vec(move out),
+                        consumed: data_start + tr_end + 4u64,
+                    }
                 }
             }
             return .NeedMore
         }
-        if out.len() + chunk_len > max_body {
+        if chunk_len > max_body || chunk_len > max_body - out.len() {
             return .TooLarge
         }
-        if data_start + chunk_len + 2u64 > buf.len {
+        if chunk_len > buf.len || data_start + 2u64 > buf.len - chunk_len {
             return .NeedMore
         }
-        out.push_bytes(buf[data_start..(data_start + chunk_len)])
-        pos = data_start + chunk_len + 2u64
+        let term = data_start + chunk_len
+        if buf[term] != 13u8 || buf[term + 1u64] != 10u8 {
+            return .Bad
+        }
+        out.push_bytes(buf[data_start..term])
+        pos = term + 2u64
     }
     .Bad
 }
@@ -268,6 +279,7 @@ pub fn try_parse_http_request(buf: [u8], max_body: u64) -> ParseReqResult {
 
     let headers: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.with_capacity(lines.len())
     let content_len: Option<u64> = .None
+    let has_te = false
     let chunked = false
     let keep_alive = version != "HTTP/1.0"
 
@@ -286,8 +298,14 @@ pub fn try_parse_http_request(buf: [u8], max_body: u64) -> ParseReqResult {
                         std.Overflow { .. } => .None
                     }
                     let .Some(cl) = parsed else { return .BadRequest }
+                    if content_len is .Some(prev_cl) {
+                        if prev_cl != cl {
+                            return .BadRequest
+                        }
+                    }
                     content_len = .Some(cl)
                 } else if kl == "transfer-encoding" {
+                    has_te = true
                     if ascii_lower(v).contains("chunked") {
                         chunked = true
                     }
@@ -303,6 +321,14 @@ pub fn try_parse_http_request(buf: [u8], max_body: u64) -> ParseReqResult {
             }
         }
         i = i + 1u64
+    }
+
+    // RFC 9112 §6.3: reject smuggling attempts combining Transfer-Encoding and Content-Length
+    if has_te && content_len.is_some() {
+        return .BadRequest
+    }
+    if has_te && !chunked {
+        return .BadRequest
     }
 
     let body_start = hdr_end + 4u64
@@ -536,14 +562,24 @@ pub fn WsFragmentState.new() -> WsFragmentState {
 }
 
 pub fn try_decode_ws_message(buf: [u8], mut frag: WsFragmentState) -> WsReadStep {
+    try_decode_ws_message_mode(buf, mut frag, true)
+}
+
+pub fn try_decode_ws_message_mode(buf: [u8], mut frag: WsFragmentState, require_mask: bool) -> WsReadStep {
     if buf.len < 2u64 {
         return .NeedMore
     }
     let b0 = buf[0u64]
     let b1 = buf[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        return .Error { why: "non-zero RSV bits" }
+    }
     let fin = (b0 & 0x80u8) != 0u8
     let opcode = b0 & 0x0fu8
     let masked = (b1 & 0x80u8) != 0u8
+    if require_mask && !masked {
+        return .Error { why: "unmasked client frame" }
+    }
     let len7 = (b1 & 0x7fu8).to_u64()
     let hdr_len: u64 = 2u64
     let payload_len: u64 = if len7 < 126u64 {

@@ -299,7 +299,7 @@ priv fn ws_send_binary(ws: TestWsClient, data: [u8]) -> bool needs { std.sys.Net
 
 priv fn ws_recv_msg(mut ws: TestWsClient, timeout_ms: u64) -> Option<t3_bridge_gateway.http_wire.WsMessage> needs { std.sys.Net, std.sys.Poll } {
     while true {
-        match t3_bridge_gateway.http_wire.try_decode_ws_message(ws.rx.view_of(), mut ws.frag) {
+        match t3_bridge_gateway.http_wire.try_decode_ws_message_mode(ws.rx.view_of(), mut ws.frag, false) {
             .NeedMore => {
                 let got = recv_some_timeout(ws.fd, mut ws.rx, timeout_ms)
                 if got <= 0i64 { return .None }
@@ -734,23 +734,25 @@ test "http chunked request and fragmented ws frames" {
         _ => { assert false }
     }
 
-    // Fragmented WS text frame: "hel" (FIN=0, TEXT) + "lo" (FIN=1, CONT)
+    // Fragmented masked client->server WS text frame: "hel" (FIN=0, TEXT) + "lo" (FIN=1, CONT)
     let f1 = std.bytes.Bytes.new()
     f1.push_byte(0x01u8) // FIN=0, TEXT
-    f1.push_byte(3u8)
+    f1.push_byte(0x83u8) // MASK=1, len=3
+    f1.push_byte(0x00u8); f1.push_byte(0x00u8); f1.push_byte(0x00u8); f1.push_byte(0x00u8)
     f1.push_str("hel")
     let f2 = std.bytes.Bytes.new()
     f2.push_byte(0x80u8) // FIN=1, CONT
-    f2.push_byte(2u8)
+    f2.push_byte(0x82u8) // MASK=1, len=2
+    f2.push_byte(0x00u8); f2.push_byte(0x00u8); f2.push_byte(0x00u8); f2.push_byte(0x00u8)
     f2.push_str("lo")
     let frag = t3_bridge_gateway.http_wire.WsFragmentState.new()
     match t3_bridge_gateway.http_wire.try_decode_ws_message(f1.view_of(), mut frag) {
-        .Fragment { consumed } => { assert consumed == 5u64 }
+        .Fragment { consumed } => { assert consumed == 9u64 }
         _ => { assert false }
     }
     match t3_bridge_gateway.http_wire.try_decode_ws_message(f2.view_of(), mut frag) {
         .Msg { msg, consumed } => {
-            assert consumed == 4u64
+            assert consumed == 8u64
             match msg {
                 .Text { text } => { assert text == "hello" }
                 _ => { assert false }
@@ -1438,6 +1440,80 @@ test "e2e paused and locked privacy shield clears frame drops binary and returns
             std.tasks.Task.join_ok(move server_task)
         }
         std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "chaos hardening: chunked overflow smuggling unmasked ws challenge cap and ring syslog" {
+    provide { std.sys.Host } {
+        // 1. Chunked u64 overflow must never trap
+        let ovf1 = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(ovf1, 1048576u64) is .TooLarge
+
+        let ovf2 = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(ovf2, 1048576u64) is .BadRequest
+
+        // 2. Corrupt chunk payload terminator (XX instead of CRLF) rejected with 400
+        let bad_term = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\ne\r\n{\"pin\":\"1234\"}XX0\r\n\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(bad_term, 1048576u64) is .BadRequest
+
+        // 3. HTTP request smuggling rejected with 400
+        let dup_cl = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 14\r\n\r\n{\"pin\":\"1234\"}")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(dup_cl, 1048576u64) is .BadRequest
+
+        let te_cl = std.bytes.of_str("POST /auth/pin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 14\r\n\r\n0\r\n\r\n")
+        assert t3_bridge_gateway.http_wire.try_parse_http_request(te_cl, 1048576u64) is .BadRequest
+
+        // 4. RFC 6455: reject unmasked client WS frame and non-zero RSV bits
+        let frag = t3_bridge_gateway.http_wire.WsFragmentState.new()
+        let unmasked: [u8; 4] = [0x81u8, 0x02u8, 0x68u8, 0x69u8]
+        assert t3_bridge_gateway.http_wire.try_decode_ws_message(unmasked, mut frag) is .Error { .. }
+
+        let bad_rsv: [u8; 8] = [0xc1u8, 0x82u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x68u8, 0x69u8]
+        assert t3_bridge_gateway.http_wire.try_decode_ws_message(bad_rsv, mut frag) is .Error { .. }
+
+        // 5. Challenge map capped at 256 entries
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-cap-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(tmp.path(), "127.0.0.1", "http://127.0.0.1", 1800u64, move .None, move .None) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let k: u64 = 0u64
+        while k < 300u64 {
+            assert auth.issue_challenge(.Register, "", "Phone").is_ok()
+            k = k + 1u64
+        }
+        assert auth.challenges.len() == 256u64
+
+        // 6. Syslog O(1) circular ring preserves exact chronological order after wrap
+        let cfg = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: "127.0.0.1:0",
+            wda_addr: "127.0.0.1:0",
+            ctl_addr: "127.0.0.1:0",
+            public_url: "http://127.0.0.1",
+            gateway_wss_url: "ws://127.0.0.1/ws/bridge",
+            rp_id: "127.0.0.1",
+            origin: "http://127.0.0.1",
+            wda_timeout_ns: 5_000_000_000u64,
+            wda_hold_ns: 0u64,
+            jwt_ttl_sec: 1800u64,
+            dev_pin_enabled: false,
+        }
+        let st = t3_bridge_gateway.state.GatewayState.new(move cfg, move auth, 0u64)
+        let batch: Vec<str> = Vec.with_capacity(2500u64)
+        let si: u64 = 0u64
+        while si < 2500u64 {
+            batch.push("line-${si}")
+            si = si + 1u64
+        }
+        st.push_syslog(batch)
+        assert st.syslog_total == 2500u64
+        assert st.syslog.len() == 2000u64
+        let tail_json = t3_bridge_gateway.routes_ctl.build_syslog_json(st, .Some(3u64))
+        assert tail_json.contains("\"line-2497\",\"line-2498\",\"line-2499\"")
+        let all_json = t3_bridge_gateway.routes_ctl.build_syslog_json(st, .None)
+        assert all_json.contains("\"lines\":[\"line-500\",")
+
         let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     }
 }

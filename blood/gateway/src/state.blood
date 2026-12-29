@@ -178,6 +178,7 @@ pub struct GatewayState {
 
     pub latest_frame: Option<FrameSnapshot>,
     pub syslog: Vec<str>,
+    pub syslog_head: u64,
 
     pub in_flight_wda: Map<str, PendingWdaReq>,
     pub waiting_wda: Vec<PendingWdaReq>,
@@ -210,6 +211,7 @@ pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway
         agent: AgentActivityState.idle(),
         latest_frame: .None,
         syslog: Vec.with_capacity(SYSLOG_RING_CAP),
+        syslog_head: 0u64,
         in_flight_wda: Map.new(),
         waiting_wda: Vec.new(),
         in_flight_heal: Map.new(),
@@ -332,17 +334,12 @@ pub fn GatewayState.push_frame(
 pub fn GatewayState.push_syslog(mut st: GatewayState, lines: Vec<str>) {
     let i: u64 = 0u64
     while i < lines.len() {
-        if st.syslog.len() >= SYSLOG_RING_CAP {
-            // Shift drop oldest when full (rare, capped at 2000)
-            let next: Vec<str> = Vec.with_capacity(SYSLOG_RING_CAP)
-            let k: u64 = 1u64
-            while k < st.syslog.len() {
-                next.push(st.syslog[k].clone())
-                k = k + 1u64
-            }
-            st.syslog = next
+        if st.syslog.len() < SYSLOG_RING_CAP {
+            st.syslog.push(lines[i].clone())
+        } else {
+            st.syslog[st.syslog_head] = lines[i].clone()
+            st.syslog_head = (st.syslog_head + 1u64) % SYSLOG_RING_CAP
         }
-        st.syslog.push(lines[i].clone())
         st.syslog_total = st.syslog_total + 1u64
         i = i + 1u64
     }

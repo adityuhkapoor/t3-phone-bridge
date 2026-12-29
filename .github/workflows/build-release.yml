@@ -34,8 +34,8 @@ jobs:
 
       - name: Test all pure-Blood packages (core, gateway, t3-phone-mcp, coredevice-relay)
         run: |
-          (cd blood/core && blood test)
-          (cd blood/gateway && blood test)
+          (cd blood/core && blood pkg fetch && blood test)
+          (cd blood/gateway && blood pkg fetch && blood test)
           (cd blood/t3-phone-mcp && blood test)
           (cd blood/coredevice-relay && blood test)
 
@@ -121,6 +121,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Push-Location blood/gateway
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build --release -o ..\..\dist\t3-bridge-gateway-windows-x86_64.exe

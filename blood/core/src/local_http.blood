@@ -270,6 +270,9 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
         } else {
             return .None
         }
+        if acc > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
         acc = acc * 16u64 + d
         any = true
         i = i + 1u64
@@ -277,44 +280,66 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
     if any { .Some(acc) } else { .None }
 }
 
-pub fn try_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> {
-    let out = std.bytes.Bytes.with_capacity(data.len)
+priv enum ChunkDecodeStatus {
+    NeedMore
+    Done { body: Vec<u8>, consumed: u64 }
+    Bad
+}
+
+priv fn try_decode_chunked_checked(data: [u8]) -> ChunkDecodeStatus {
+    let out = std.bytes.Bytes.with_capacity(if data.len > MAX_BODY_BYTES { MAX_BODY_BYTES } else { data.len })
     let pos: u64 = 0u64
     while true {
         let .Some(line_end) = find_crlf_from(data, pos) else {
-            return .None
+            return .NeedMore
         }
         let sz_buf = std.bytes.Bytes.with_capacity(line_end - pos)
         if line_end > pos {
             sz_buf.push_bytes(data[pos..line_end])
         }
-        let sz_str = try { sz_buf.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        let sz_str = try { sz_buf.to_str()? } catch { std.Malformed { .. } => { return .Bad } }
         let .Some(chunk_len) = parse_hex_u64(sz_str) else {
-            return .None
+            return .Bad
         }
         let data_start = line_end + 2u64
         if chunk_len == 0u64 {
-            if data_start + 2u64 <= data.len
-                && data[data_start] == 13u8
-                && data[data_start + 1u64] == 10u8
-            {
-                return .Some((std.bytes.Bytes.into_vec(move out), data_start + 2u64))
+            if data_start + 2u64 <= data.len {
+                if data[data_start] == 13u8 && data[data_start + 1u64] == 10u8 {
+                    return .Done { body: std.bytes.Bytes.into_vec(move out), consumed: data_start + 2u64 }
+                }
+                if data[data_start] == 13u8 || data[data_start] == 10u8 {
+                    return .Bad
+                }
             }
             if data_start < data.len {
                 let .Some(tr_end) = find_crlf_crlf(data[data_start..data.len]) else {
-                    return .None
+                    return .NeedMore
                 }
-                return .Some((std.bytes.Bytes.into_vec(move out), data_start + tr_end + 4u64))
+                return .Done { body: std.bytes.Bytes.into_vec(move out), consumed: data_start + tr_end + 4u64 }
             }
-            return .None
+            return .NeedMore
         }
-        if data_start + chunk_len + 2u64 > data.len {
-            return .None
+        if chunk_len > MAX_BODY_BYTES || chunk_len > MAX_BODY_BYTES - out.len() {
+            return .Bad
         }
-        out.push_bytes(data[data_start..(data_start + chunk_len)])
-        pos = data_start + chunk_len + 2u64
+        if chunk_len > data.len || data_start + 2u64 > data.len - chunk_len {
+            return .NeedMore
+        }
+        let term = data_start + chunk_len
+        if data[term] != 13u8 || data[term + 1u64] != 10u8 {
+            return .Bad
+        }
+        out.push_bytes(data[data_start..term])
+        pos = term + 2u64
     }
-    .None
+    .Bad
+}
+
+pub fn try_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> {
+    match try_decode_chunked_checked(data) {
+        .Done { body, consumed } => .Some((body, consumed)),
+        _ => .None,
+    }
 }
 
 priv fn parse_status_code(status_line: str) -> u16 {
@@ -443,12 +468,18 @@ priv fn send_and_read_once(
     if chunked {
         while true {
             let rest = raw.view_of()[body_start..raw.len()]
-            if try_decode_chunked(rest) is .Some((decoded, consumed)) {
-                let exact = body_start + consumed == raw.len()
-                return Result<(LocalHttpResponse, bool), str>.Ok((
-                    LocalHttpResponse { status, headers: resp_headers, body: decoded },
-                    can_keep_alive && exact,
-                ))
+            match try_decode_chunked_checked(rest) {
+                .Done { body, consumed } => {
+                    let exact = body_start + consumed == raw.len()
+                    return Result<(LocalHttpResponse, bool), str>.Ok((
+                        LocalHttpResponse { status, headers: resp_headers, body: body },
+                        can_keep_alive && exact,
+                    ))
+                },
+                .Bad => {
+                    return Result<(LocalHttpResponse, bool), str>.Err("malformed chunked HTTP body")
+                },
+                .NeedMore => (),
             }
             if raw.len() > MAX_BODY_BYTES {
                 return Result<(LocalHttpResponse, bool), str>.Err("chunked HTTP response too large")

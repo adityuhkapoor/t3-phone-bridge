@@ -60,7 +60,7 @@ priv fn http_worker_entry(move args: HttpWorkerArgs)
         Shared.with_mutex(metrics) { mut m =>
             m.http_proxied = m.http_proxied + 1u64
         }
-        session_push_ctrl(session, move resp_json)
+        session_finish_http_resp(session, move resp_json)
     }
     std.sync.Receiver.release(move rx)
     Shared.release_mutex(move pool)
@@ -285,7 +285,7 @@ priv fn wait_backoff_interruptible(
 }
 
 pub fn session_main_thread(move args: SessionThreadArgs)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify, SockUtil }
 {
     let SessionThreadArgs {
         gateway_wss_url,
@@ -479,7 +479,7 @@ pub fn spawn_session(
     jwt: str,
     metrics: Shared<Mutex<MetricsData>>,
 ) -> Result<ActiveSession, str>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify, SockUtil }
 {
     let ws_wake = make_wake_pipe()
     let ingest_wake = make_wake_pipe()

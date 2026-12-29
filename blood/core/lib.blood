@@ -187,7 +187,7 @@ pub fn c_start_session(
     let .Some(wss_url) = opt_cstr_to_string(gateway_wss_url) else { return -1i32 }
     let .Some(jwt_str) = opt_cstr_to_string(jwt_token) else { return -2i32 }
 
-    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, GlobalSlot } {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil, GlobalSlot } {
         with_session_slot { s_slot, m_shared =>
             Shared.with_mutex(s_slot) { mut slot =>
                 if slot.is_some() {

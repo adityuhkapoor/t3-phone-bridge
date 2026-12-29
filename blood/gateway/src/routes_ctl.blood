@@ -142,6 +142,7 @@ pub fn build_syslog_json(st: t3_bridge_gateway.state.GatewayState, tail: Option<
         .None => total_len,
     }
     let start = total_len - n
+    let oldest = if total_len < t3_bridge_gateway.state.SYSLOG_RING_CAP { 0u64 } else { st.syslog_head }
     let out = std.bytes.Bytes.with_capacity(128u64 + n * 48u64)
     out.push_str("{\"total\":")
     out.push_u64(st.syslog_total)
@@ -155,7 +156,8 @@ pub fn build_syslog_json(st: t3_bridge_gateway.state.GatewayState, tail: Option<
             out.push_byte(44u8)
         }
         first = false
-        std.json.push_str(mut out, st.syslog[i])
+        let idx = (oldest + i) % total_len
+        std.json.push_str(mut out, st.syslog[idx])
         i = i + 1u64
     }
     out.push_str("]}")

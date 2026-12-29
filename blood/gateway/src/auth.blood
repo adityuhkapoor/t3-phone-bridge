@@ -261,6 +261,28 @@ pub fn AuthState.issue_challenge(
         j = j + 1u64
     }
 
+    // Cap pending challenges at 256 entries, evicting the oldest if full
+    while a.challenges.len() >= 256u64 {
+        let cur_keys = a.challenges.keys_view()
+        let oldest_key: Option<str> = .None
+        let oldest_ts: u64 = std.u64.MAX
+        let ci: u64 = 0u64
+        while ci < cur_keys.len {
+            let ck = cur_keys[ci]
+            if a.challenges.get_view(ck) is .Some(entry) {
+                if entry.created_at_ns <= oldest_ts {
+                    oldest_ts = entry.created_at_ns
+                    oldest_key = .Some(ck.clone())
+                }
+            }
+            ci = ci + 1u64
+        }
+        match oldest_key {
+            .Some(evict_k) => { let _ = a.challenges.remove(evict_k) }
+            .None => break,
+        }
+    }
+
     a.challenges.insert(challenge.clone(), PendingChallenge {
         kind: kind,
         redirect: redirect.clone(),

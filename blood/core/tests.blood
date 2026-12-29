@@ -128,6 +128,11 @@ test "try_decode_chunked_handles_partial_and_complete" {
     assert consumed == full.len()
     let body_str = std.text.from_utf8(body)?
     assert body_str == "{\"ok\":true}"
+
+    // Chaos regressions: u64 overflow hex lengths and corrupt chunk terminators must not trap or succeed
+    assert try_decode_chunked(std.bytes.of_str("1\r\na\r\nffffffffffffffff\r\n")).is_none()
+    assert try_decode_chunked(std.bytes.of_str("10000000000000000\r\n")).is_none()
+    assert try_decode_chunked(std.bytes.of_str("e\r\n{\"pin\":\"1234\"}XX0\r\n\r\n")).is_none()
 }
 
 test "embedded_webpki_trust_store_loads_cleanly" {
@@ -578,7 +583,7 @@ priv fn mock_ws_server(move args: MockWsArgs) needs { std.sys.Net } {
 }
 
 test "wss_client_hello_agent_state_and_remote_stop" {
-    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify } {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
         let (lfd, port) = listen_ephemeral()
         assert lfd >= 0i32 && port != 0u16
         let saw_hello = Shared.new_mutex(false)
@@ -670,7 +675,7 @@ priv fn wake_after_401_thread(move args: WakeAfterDelayArgs) needs { std.sys.Clo
 }
 
 test "wss_401_enters_auth_expired_and_wakes_on_jwt_update" {
-    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify } {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
         let (lfd, port) = listen_ephemeral()
         assert lfd >= 0i32 && port != 0u16
         let saw_hello = Shared.new_mutex(false)
@@ -888,7 +893,7 @@ priv fn mock_preempt_ws_server(move args: MockPreemptWsArgs) needs { std.sys.Net
 }
 
 test "wss_control_preempts_video_and_dispatches_http_req" {
-    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify } {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
         let (lfd, port) = listen_ephemeral()
         assert lfd >= 0i32 && port != 0u16
         let ctrl_first = Shared.new_mutex(false)

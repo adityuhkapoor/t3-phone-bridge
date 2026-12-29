@@ -212,7 +212,7 @@ final class InProcessWDAServer {
                         headers[k] = v
                     }
                 }
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                let contentLength = max(0, Int(headers["content-length"] ?? "0") ?? 0)
                 let bodyStart = headerRange.upperBound
                 if next.count - bodyStart >= contentLength || isComplete {
                     let bodyEnd = min(bodyStart + contentLength, next.count)

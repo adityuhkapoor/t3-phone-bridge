@@ -7,6 +7,10 @@ pub const TOK_CTL_LISTENER: u64 = 3u64
 const MAX_STREAM_OUTBOX: u64 = 2_097_152u64 // 2 MiB backpressure cap for MJPEG/SSE viewers
 const BRIDGE_AGENT_HWM: u64 = 65_536u64 // Coalesce agent_state if bridge outbox exceeds 64 KiB
 const MAX_PUBLIC_BODY: u64 = 1_048_576u64 // 1 MiB for auth/ctl JSON requests
+const HTTP_HEADER_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s Slowloris header/body timeout
+const HTTP_IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60s idle HTTP keep-alive timeout
+const CLOSE_FLUSH_TIMEOUT_NS: u64 = 10_000_000_000u64 // 10s max wait to flush closing/replaced sockets
+const MAX_PUBLIC_HTTP_CONNS: u64 = 24u64 // Bound unauthenticated Slowloris FDs on public port
 
 @derive(std.Eq, Copy)
 pub enum ListenerRole {
@@ -31,6 +35,10 @@ pub struct Conn {
     pub inbox: std.bytes.Bytes,
     pub outbox: std.bytes.Bytes,
     pub close_after_flush: bool,
+    pub close_deadline_ns: Option<u64>,
+    pub last_rx_ns: u64,
+    pub req_started_ns: u64,
+    pub requests_completed: u64,
     pub ws_session_id: u64,
     pub ws_last_activity_ns: u64,
     pub ws_next_ping_ns: u64,
@@ -47,6 +55,10 @@ pub fn Conn.new(id: u64, fd: i32, role: ListenerRole, now_ns: u64) -> Conn {
         inbox: std.bytes.Bytes.with_capacity(4096u64),
         outbox: std.bytes.Bytes.with_capacity(4096u64),
         close_after_flush: false,
+        close_deadline_ns: .None,
+        last_rx_ns: now_ns,
+        req_started_ns: now_ns,
+        requests_completed: 0u64,
         ws_session_id: 0u64,
         ws_last_activity_ns: now_ns,
         ws_next_ping_ns: now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS,
@@ -337,10 +349,21 @@ priv fn close_conn_now(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     let .Some(c) = srv.conns.remove(conn_id) else { return }
     let was_ws = c.mode == .WsBridge
+    let was_wda = c.role == .Wda
     let sess = c.ws_session_id
     let fd = c.fd
     let _ = try { std.sys.Poll.deregister(mut poller, fd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     close_raw(fd)
+    if was_wda && !srv.state.waiting_wda.is_empty() {
+        let prev = std.mem.replace(mut srv.state.waiting_wda, Vec.new())
+        let wi: u64 = 0u64
+        while wi < prev.len() {
+            if prev[wi].client_conn_id != conn_id {
+                srv.state.waiting_wda.push(prev[wi].clone())
+            }
+            wi = wi + 1u64
+        }
+    }
     if was_ws {
         on_bridge_disconnected(mut srv, mut poller, sess, ws_reason, now_ns)
     }
@@ -372,6 +395,7 @@ priv fn send_to_active_bridge(
     if is_stop {
         t3_bridge_gateway.http_wire.write_ws_close_empty(mut c.outbox)
         c.close_after_flush = true
+        c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
     }
     srv.conns.insert(bconn, move c)
     let _ = flush_conn_by_id(mut srv, mut poller, bconn, now_ns)
@@ -446,6 +470,13 @@ priv fn dispatch_wda_req(
         }
     }
 
+    // publish_agent_update flushes to the active bridge and may synchronously detect a dead socket.
+    // Never insert into in_flight_wda for a session that just disconnected!
+    if srv.state.active_bridge_conn.is_none() || srv.state.active_session_id != active_sess {
+        srv.state.waiting_wda.push(move req)
+        return
+    }
+
     let req_id = srv.state.alloc_req_id()
     if !req.counted {
         req.counted = true
@@ -459,8 +490,12 @@ priv fn dispatch_wda_req(
         headers: req.headers.clone(),
         body_b64: req.body_b64.clone(),
     }
-    srv.state.in_flight_wda.insert(req_id, move req)
-    let _ = send_to_active_bridge(mut srv, mut poller, msg, false, now_ns)
+    srv.state.in_flight_wda.insert(req_id.clone(), move req)
+    if !send_to_active_bridge(mut srv, mut poller, msg, false, now_ns) {
+        if srv.state.in_flight_wda.remove(req_id) is .Some(r) {
+            srv.state.waiting_wda.push(move r)
+        }
+    }
 }
 
 priv fn fail_or_requeue_session_requests(
@@ -548,11 +583,9 @@ priv fn register_bridge(
     mut srv: GatewayServer,
     mut poller: std.sys.Poller,
     conn_id: u64,
+    session_id: u64,
     now_ns: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
-    let session_id = srv.state.next_session_id
-    srv.state.next_session_id = session_id + 1u64
-
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     let old_conn = srv.state.active_bridge_conn
     let old_sess = srv.state.active_session_id
 
@@ -583,6 +616,7 @@ priv fn register_bridge(
         if srv.conns.remove(prev_cid) is .Some(prev) {
             t3_bridge_gateway.http_wire.write_ws_close(mut prev.outbox, 1000u16, "replaced")
             prev.close_after_flush = true
+            prev.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
             srv.conns.insert(prev_cid, move prev)
             let _ = flush_conn_by_id(mut srv, mut poller, prev_cid, now_ns)
         }
@@ -592,7 +626,6 @@ priv fn register_bridge(
     }
 
     drain_waiting_wda(mut srv, mut poller, now_ns)
-    session_id
 }
 
 priv fn on_bridge_disconnected(
@@ -708,9 +741,14 @@ priv fn handle_phone_http_resp(
             t3_bridge_gateway.routes_wda.write_wda_proxy_response(mut c.outbox, resp, wda_req.keep_alive)
             if !wda_req.keep_alive {
                 c.close_after_flush = true
+                c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
             }
+            let has_pipelined = wda_req.keep_alive && !c.inbox.is_empty()
             srv.conns.insert(wda_req.client_conn_id, move c)
-            let _ = flush_conn_by_id(mut srv, mut poller, wda_req.client_conn_id, now_ns)
+            let still_alive = flush_conn_by_id(mut srv, mut poller, wda_req.client_conn_id, now_ns)
+            if still_alive && has_pipelined {
+                process_wda_inbox(mut srv, mut poller, wda_req.client_conn_id, now_ns)
+            }
         }
         return
     }
@@ -992,6 +1030,45 @@ priv fn handle_wda_request(
     dispatch_wda_req(mut srv, mut poller, move pending, now_ns)
 }
 
+priv fn process_wda_inbox(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    conn_id: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Some(c) = srv.conns.remove(conn_id) else { return }
+    if c.mode != .Http || c.role != .Wda || c.close_after_flush {
+        srv.conns.insert(conn_id, move c)
+        return
+    }
+    match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), t3_bridge_gateway.routes_wda.MAX_PROXY_BODY) {
+        .NeedMore => {
+            srv.conns.insert(conn_id, move c)
+        }
+        .TooLarge => {
+            t3_bridge_gateway.http_wire.write_json_response(mut c.outbox, 413u16, "{\"error\":\"Request body too large\"}", Vec.new(), false)
+            c.close_after_flush = true
+            c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        .BadRequest => {
+            t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 400u16, "Bad Request", false)
+            c.close_after_flush = true
+            c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
+            srv.conns.insert(conn_id, move c)
+            let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        .Complete { req, consumed } => {
+            c.inbox.consume(consumed)
+            c.requests_completed = c.requests_completed + 1u64
+            c.req_started_ns = now_ns
+            srv.conns.insert(conn_id, move c)
+            handle_wda_request(mut srv, mut poller, conn_id, req, now_ns)
+        }
+    }
+}
+
 priv fn process_http_inbox(
     mut srv: GatewayServer,
     mut poller: std.sys.Poller,
@@ -1004,8 +1081,12 @@ priv fn process_http_inbox(
             srv.conns.insert(conn_id, move c)
             return
         }
-        let max_body = if c.role == .Wda { t3_bridge_gateway.routes_wda.MAX_PROXY_BODY } else { MAX_PUBLIC_BODY }
-        match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), max_body) {
+        if c.role == .Wda {
+            srv.conns.insert(conn_id, move c)
+            process_wda_inbox(mut srv, mut poller, conn_id, now_ns)
+            return
+        }
+        match t3_bridge_gateway.http_wire.try_parse_http_request(c.inbox.view_of(), MAX_PUBLIC_BODY) {
             .NeedMore => {
                 srv.conns.insert(conn_id, move c)
                 return
@@ -1013,6 +1094,7 @@ priv fn process_http_inbox(
             .TooLarge => {
                 t3_bridge_gateway.http_wire.write_json_response(mut c.outbox, 413u16, "{\"error\":\"Request body too large\"}", Vec.new(), false)
                 c.close_after_flush = true
+                c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
                 srv.conns.insert(conn_id, move c)
                 let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
                 return
@@ -1020,12 +1102,15 @@ priv fn process_http_inbox(
             .BadRequest => {
                 t3_bridge_gateway.http_wire.write_text_response(mut c.outbox, 400u16, "Bad Request", false)
                 c.close_after_flush = true
+                c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
                 srv.conns.insert(conn_id, move c)
                 let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
                 return
             }
             .Complete { req, consumed } => {
                 c.inbox.consume(consumed)
+                c.requests_completed = c.requests_completed + 1u64
+                c.req_started_ns = now_ns
                 let role = c.role
                 if role == .Public {
                     let action = t3_bridge_gateway.routes_public.handle_public_request(mut srv.state, req, mut c.outbox)
@@ -1033,6 +1118,7 @@ priv fn process_http_inbox(
                         .Handled => {
                             if !req.keep_alive {
                                 c.close_after_flush = true
+                                c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
                             }
                             srv.conns.insert(conn_id, move c)
                             if !flush_conn_by_id(mut srv, mut poller, conn_id, now_ns) {
@@ -1042,25 +1128,21 @@ priv fn process_http_inbox(
                         .UpgradeWs { sec_ws_key } => {
                             let accept = t3_bridge_gateway.http_wire.ws_accept_key(sec_ws_key)
                             t3_bridge_gateway.http_wire.write_ws_upgrade_response(mut c.outbox, accept)
+                            let sess = srv.state.next_session_id
+                            srv.state.next_session_id = sess + 1u64
                             c.mode = .WsBridge
+                            c.ws_session_id = sess
                             c.close_after_flush = false
+                            c.close_deadline_ns = .None
                             c.ws_last_activity_ns = now_ns
                             c.ws_next_ping_ns = now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS
                             srv.conns.insert(conn_id, move c)
-                            let sess = register_bridge(mut srv, mut poller, conn_id, now_ns)
-                            if srv.conns.remove(conn_id) is .Some(c2) {
-                                c2.ws_session_id = sess
-                                srv.conns.insert(conn_id, move c2)
-                            }
+                            register_bridge(mut srv, mut poller, conn_id, sess, now_ns)
                             let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
                             process_ws_inbox(mut srv, mut poller, conn_id, now_ns)
                             return
                         }
                     }
-                } else if role == .Wda {
-                    srv.conns.insert(conn_id, move c)
-                    handle_wda_request(mut srv, mut poller, conn_id, req, now_ns)
-                    return
                 } else {
                     srv.conns.insert(conn_id, move c)
                     handle_ctl_request(mut srv, mut poller, conn_id, req, now_ns)
@@ -1104,8 +1186,12 @@ priv fn process_ws_inbox(
             .Error { why } => {
                 let sess = c.ws_session_id
                 std.sys.Stdio.eprintln("bridge session=${sess} ws error: ${why}")
+                t3_bridge_gateway.http_wire.write_ws_close(mut c.outbox, 1002u16, why)
+                c.close_after_flush = true
+                c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
                 srv.conns.insert(conn_id, move c)
-                close_conn_now(mut srv, mut poller, conn_id, "read_error", now_ns)
+                let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+                close_conn_now(mut srv, mut poller, conn_id, "protocol_error", now_ns)
                 return
             }
             .Msg { msg, consumed } => {
@@ -1182,13 +1268,60 @@ priv fn process_ws_inbox(
     }
 }
 
+priv fn evict_slowloris_public_if_full(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let keys = srv.conns.keys_view()
+    let pub_http_count: u64 = 0u64
+    let oldest_stalled: Option<u64> = .None
+    let oldest_stalled_ts: u64 = std.u64.MAX
+    let oldest_any: Option<u64> = .None
+    let oldest_any_ts: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < keys.len {
+        let cid = keys[i]
+        if srv.conns.get_view(cid) is .Some(c) {
+            if c.role == .Public && c.mode == .Http {
+                pub_http_count = pub_http_count + 1u64
+                if c.last_rx_ns <= oldest_any_ts {
+                    oldest_any_ts = c.last_rx_ns
+                    oldest_any = .Some(cid)
+                }
+                if !c.inbox.is_empty() || c.requests_completed == 0u64 {
+                    if c.req_started_ns <= oldest_stalled_ts {
+                        oldest_stalled_ts = c.req_started_ns
+                        oldest_stalled = .Some(cid)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if pub_http_count < MAX_PUBLIC_HTTP_CONNS {
+        return true
+    }
+    let victim: Option<u64> = match oldest_stalled {
+        .Some(v) => .Some(v),
+        .None => oldest_any,
+    }
+    match victim {
+        .Some(vid) => {
+            close_conn_now(mut srv, mut poller, vid, "public_conn_limit", now_ns)
+            true
+        }
+        .None => false,
+    }
+}
+
 priv fn accept_all(
     mut srv: GatewayServer,
     mut poller: std.sys.Poller,
     listen_fd: i32,
     role: ListenerRole,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     while true {
         let lf = std.os.from_raw(listen_fd)
         let accepted: Option<std.os.Fd> = try {
@@ -1199,6 +1332,12 @@ priv fn accept_all(
         let _ = std.os.into_raw(move lf)
         let .Some(cfd) = accepted else { break }
         let raw_fd = std.os.into_raw(move cfd)
+        if role == .Public {
+            if !evict_slowloris_public_if_full(mut srv, mut poller, now_ns) {
+                close_raw(raw_fd)
+                continue
+            }
+        }
         let cid = srv.next_conn_id
         srv.next_conn_id = cid + 1u64
         if watch_fd(mut poller, raw_fd, cid, std.sys.Interest.of(.Readable)) {
@@ -1207,6 +1346,37 @@ priv fn accept_all(
             close_raw(raw_fd)
         }
     }
+}
+
+priv fn conn_has_pending_request(srv: GatewayServer, cid: u64) -> bool {
+    let i: u64 = 0u64
+    while i < srv.state.waiting_wda.len() {
+        if srv.state.waiting_wda[i].client_conn_id == cid {
+            return true
+        }
+        i = i + 1u64
+    }
+    let wkeys = srv.state.in_flight_wda.keys_view()
+    let wi: u64 = 0u64
+    while wi < wkeys.len {
+        if srv.state.in_flight_wda.get_view(wkeys[wi]) is .Some(r) {
+            if r.client_conn_id == cid {
+                return true
+            }
+        }
+        wi = wi + 1u64
+    }
+    let hkeys = srv.state.in_flight_heal.keys_view()
+    let hi: u64 = 0u64
+    while hi < hkeys.len {
+        if srv.state.in_flight_heal.get_view(hkeys[hi]) is .Some(h) {
+            if h.client_conn_id == cid {
+                return true
+            }
+        }
+        hi = hi + 1u64
+    }
+    false
 }
 
 priv fn tick_timers(
@@ -1304,15 +1474,38 @@ priv fn tick_timers(
 
     let ckeys = srv.conns.keys_view()
     let sse_due: Vec<u64> = Vec.new()
+    let timed_out_conns: Vec<u64> = Vec.new()
     let ci: u64 = 0u64
     while ci < ckeys.len {
         let cid = ckeys[ci]
         if srv.conns.get_view(cid) is .Some(c) {
-            if c.mode == .SseStream && now_ns >= c.sse_next_ping_ns {
+            if c.close_after_flush {
+                if c.close_deadline_ns is .Some(dl) {
+                    if now_ns >= dl {
+                        timed_out_conns.push(cid)
+                    }
+                }
+            } else if c.mode == .Http {
+                let waiting_for_headers = !c.inbox.is_empty() || c.requests_completed == 0u64
+                if waiting_for_headers {
+                    if now_ns >= c.req_started_ns && (now_ns - c.req_started_ns) >= HTTP_HEADER_TIMEOUT_NS {
+                        timed_out_conns.push(cid)
+                    }
+                } else if !conn_has_pending_request(srv, cid) {
+                    if now_ns >= c.last_rx_ns && (now_ns - c.last_rx_ns) >= HTTP_IDLE_TIMEOUT_NS {
+                        timed_out_conns.push(cid)
+                    }
+                }
+            } else if c.mode == .SseStream && now_ns >= c.sse_next_ping_ns {
                 sse_due.push(cid)
             }
         }
         ci = ci + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < timed_out_conns.len() {
+        close_conn_now(mut srv, mut poller, timed_out_conns[ti], "idle_timeout", now_ns)
+        ti = ti + 1u64
     }
     let cj: u64 = 0u64
     while cj < sse_due.len() {
@@ -1446,11 +1639,21 @@ pub fn GatewayServer.run(
                     }
                     if alive && (ev.readable || ev.hangup) {
                         if srv.conns.remove(tok) is .Some(c) {
+                            let was_empty = c.inbox.is_empty()
                             let step = read_some(c.fd, mut c.inbox)
                             match step {
                                 .Moved { .. } => {
+                                    c.last_rx_ns = ev_now
+                                    if was_empty && c.mode == .Http {
+                                        c.req_started_ns = ev_now
+                                    }
                                     let mode = c.mode
-                                    if mode == .WsBridge && c.inbox.len() > t3_bridge_gateway.http_wire.MAX_WS_MESSAGE_BYTES + 1024u64 {
+                                    if mode == .SseStream || mode == .MjpgStream {
+                                        // Unidirectional server-push stream: never accumulate client writes!
+                                        c.inbox.clear()
+                                        srv.conns.insert(tok, move c)
+                                        close_conn_now(mut srv, mut poller, tok, "unexpected_stream_input", ev_now)
+                                    } else if mode == .WsBridge && c.inbox.len() > t3_bridge_gateway.http_wire.MAX_WS_MESSAGE_BYTES + 1024u64 {
                                         srv.conns.insert(tok, move c)
                                         close_conn_now(mut srv, mut poller, tok, "read_error", ev_now)
                                     } else {
