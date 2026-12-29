@@ -238,6 +238,7 @@ priv fn wait_backoff_interruptible(
     session: Shared<Mutex<SessionShared>>,
     wait_ms: u64,
     start_net_gen: u64,
+    start_jwt_gen: u64,
 ) -> bool needs { std.sys.Poll, std.sys.Clock, PipeSys } {
     let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
     let poller_opt: Option<std.sys.Poller> = try {
@@ -256,13 +257,13 @@ priv fn wait_backoff_interruptible(
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     let woken_by_net = false
     while true {
-        let (cancelled, cur_net) = Shared.with_mutex(session) { mut s =>
-            (s.cancelled, s.net_gen)
+        let (cancelled, cur_net, cur_jwt) = Shared.with_mutex(session) { mut s =>
+            (s.cancelled, s.net_gen, s.jwt_gen)
         }
         if cancelled {
             break
         }
-        if cur_net != start_net_gen {
+        if cur_net != start_net_gen || cur_jwt != start_jwt_gen {
             woken_by_net = true
             break
         }
@@ -301,6 +302,11 @@ pub fn session_main_thread(move args: SessionThreadArgs)
         m.state = "connecting"
         m.last_error = ""
         m.auth_expired = false
+        m.reconnect_count = 0u64
+        m.last_disconnect_reason = ""
+        m.last_wake_reason = ""
+        m.last_wake_recovery_ms = 0u64
+        m.last_disconnect_ns = .None
         m.started_at_ns = .Some(start_ns)
     }
     notify_status_changed()
@@ -388,8 +394,8 @@ pub fn session_main_thread(move args: SessionThreadArgs)
         }
 
         let now_after = std.sys.Clock.now()
-        let latest_net_gen = Shared.with_mutex(session) { mut s => s.net_gen }
-        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen)
+        let (latest_net_gen, latest_jwt_gen) = Shared.with_mutex(session) { mut s => (s.net_gen, s.jwt_gen) }
+        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen) || (latest_jwt_gen != cur_jwt_gen)
         if saw_net_change {
             attempt = 0u32
         } else if now_after > conn_start_ns && (now_after - conn_start_ns) > 10_000_000_000u64 {
@@ -400,20 +406,28 @@ pub fn session_main_thread(move args: SessionThreadArgs)
 
         Shared.with_mutex(metrics) { mut m =>
             m.reconnect_count = m.reconnect_count + 1u64
+            if saw_net_change {
+                m.last_wake_reason = if !outcome.reason.is_empty() { outcome.reason.clone() } else { "net_switch" }
+            } else if !outcome.reason.is_empty() {
+                m.last_wake_reason = outcome.reason.clone()
+            }
             m.state = "reconnecting"
         }
         notify_status_changed()
 
         if saw_net_change {
-            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff or JWT refresh
+            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff, wake/unlock, or JWT refresh
             continue
         }
 
         let wait_ms = backoff_with_jitter_ms(attempt, std.sys.Clock.now())
         if wait_ms > 0u64 {
-            let woken = wait_backoff_interruptible(ws_wake.rd, session, wait_ms, latest_net_gen)
+            let woken = wait_backoff_interruptible(ws_wake.rd, session, wait_ms, latest_net_gen, latest_jwt_gen)
             if woken {
                 attempt = 0u32
+                Shared.with_mutex(metrics) { mut m =>
+                    m.last_wake_reason = "wake_interrupt"
+                }
             }
         }
     }

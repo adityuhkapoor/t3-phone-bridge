@@ -66,6 +66,26 @@ void t3bridge_tune_ws_socket(int32_t fd) {
 #ifdef SO_NOSIGPIPE
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
 #endif
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, (socklen_t)sizeof(one));
+#ifdef TCP_KEEPALIVE
+    int keep_idle = 20;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keep_idle, (socklen_t)sizeof(keep_idle));
+#elif defined(TCP_KEEPIDLE)
+    int keep_idle = 20;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, (socklen_t)sizeof(keep_idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int keep_intvl = 5;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, (socklen_t)sizeof(keep_intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int keep_cnt = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, (socklen_t)sizeof(keep_cnt));
+#endif
+#ifdef TCP_CONNECTIONTIMEOUT
+    int conn_timeout = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_timeout, (socklen_t)sizeof(conn_timeout));
+#endif
     int sndbuf = 32768;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, (socklen_t)sizeof(sndbuf));
 #ifdef TCP_NOTSENT_LOWAT

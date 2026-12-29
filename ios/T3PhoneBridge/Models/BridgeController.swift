@@ -92,6 +92,7 @@ final class BridgeController: ObservableObject {
     private var refreshTask: Task<StoredAuthSession, Error>?
     private var lastRefreshAttempt = Date.distantPast
     private var lastAuthRefreshCompletedAt: Date?
+    private var lastWakeProbeAt = Date.distantPast
     private var refreshFailures = 0
     private var refreshRefused = false
     /// The gateway ended our sign-in, as opposed to never having signed in.
@@ -667,6 +668,25 @@ final class BridgeController: ObservableObject {
             if away < 0 || away >= Self.briefLock { isPaused = true }
         }
         syncGate()
+        handleWakeOrForeground(reason: "unlock")
+    }
+
+    private func handleWakeOrForeground(reason _: String) {
+        guard isSessionActive else { return }
+        audioKeepAlive.ensureRunning()
+        // Clear retry backoffs on wake/unlock/foreground so auth refresh and UI settle run immediately.
+        lastRefreshAttempt = .distantPast
+        refreshFailures = 0
+        settleAttempt = 0
+        if authPausedAt == nil {
+            let now = Date()
+            if now.timeIntervalSince(lastWakeProbeAt) >= 0.75 {
+                lastWakeProbeAt = now
+                // Triggers an eager 0ms reconnect if backed off, or a non-destructive 450ms probe
+                // if the socket claims connected (catches half-open zombies after screen lock).
+                core.notifyNetworkChange()
+            }
+        }
         refresh()
     }
 
@@ -680,10 +700,13 @@ final class BridgeController: ObservableObject {
     private func observeLifecycle() {
         observe(UIApplication.protectedDataWillBecomeUnavailableNotification) { $0.deviceDidLock() }
         observe(UIApplication.protectedDataDidBecomeAvailableNotification) { $0.deviceDidUnlock() }
+        observe(UIApplication.willEnterForegroundNotification) { controller in
+            controller.handleWakeOrForeground(reason: "foreground")
+        }
         observe(UIApplication.didBecomeActiveNotification) { controller in
             // On screen and still marked asleep means an unlock went missing.
             if UIApplication.shared.isProtectedDataAvailable { controller.deviceDidUnlock() }
-            controller.refresh()
+            controller.handleWakeOrForeground(reason: "active")
         }
         observe(UIApplication.didEnterBackgroundNotification) { $0.updateIdleTimer() }
         observe(UIScreen.capturedDidChangeNotification) { controller in
@@ -819,6 +842,7 @@ final class BridgeController: ObservableObject {
         reconnectingSince = nil
         refreshFailures = 0
         lastRefreshAttempt = .distantPast
+        lastWakeProbeAt = .distantPast
         lastControlAuthError = nil
         broadcastLive = false
         isPaused = false

@@ -1519,3 +1519,114 @@ test "chaos hardening: chunked overflow smuggling unmasked ws challenge cap and 
         let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     }
 }
+
+test "hello decodes optional reconnectCount and wakeReason" {
+    let legacy = t3_bridge_gateway.protocol.decode_phone_msg(
+        "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"transport\":\"inproc_wda\"}"
+    )
+    assert legacy is .Some(.Hello { reconnect_count: .None, wake_reason: .None, .. })
+
+    let with_meta = t3_bridge_gateway.protocol.decode_phone_msg(
+        "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"transport\":\"inproc_wda\",\"reconnectCount\":4,\"wakeReason\":\"read_eof\"}"
+    )
+    match with_meta {
+        .Some(.Hello { reconnect_count, wake_reason, .. }) => {
+            assert reconnect_count == .Some(4u64)
+            assert wake_reason == .Some("read_eof")
+        }
+        _ => { assert false }
+    }
+}
+
+test "e2e status reports reconnect counts gap and wake recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-wake-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, _wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("7777"), 1500u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"7777\"}")
+            let pin_d = parse_json_doc(test_body_str(pin_r))
+            let jwt = node_field_str(pin_d.root(), "jwt")
+
+            // 1. Initial connection
+            let ws1 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws1, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\"}")
+            std.time.sleep(std.time.millis(30i64))
+            let s1 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_u64(s1.root(), "wsConnects") == 1u64
+            assert node_field_u64(s1.root(), "wsReconnects") == 0u64
+            assert node_field_u64(s1.root(), "lastReportedReconnects") == 0u64
+            if s1.root().get("lastWakeRecoveryReason") is .Some(v) {
+                assert v.is_null()
+            } else {
+                assert false
+            }
+
+            // 2. Abrupt EOF drop simulates screen lock / NAT timeout
+            ws_close_fd(ws1)
+            std.time.sleep(std.time.millis(60i64))
+            let s_drop = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_u64(s_drop.root(), "wsDisconnects") == 1u64
+            assert node_field_str(s_drop.root(), "lastDisconnectReason") == "read_eof"
+
+            // 3. Reconnect with wake metadata
+            let ws2 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws2, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"reconnectCount\":1,\"wakeReason\":\"read_eof\"}")
+            std.time.sleep(std.time.millis(30i64))
+            let s2 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_u64(s2.root(), "wsConnects") == 2u64
+            assert node_field_u64(s2.root(), "wsReconnects") == 1u64
+            assert node_field_u64(s2.root(), "lastReportedReconnects") == 1u64
+            assert node_field_str(s2.root(), "lastWakeRecoveryReason") == "read_eof"
+            if s2.root().get("lastReconnectGapMs") is .Some(g) {
+                assert g.as_u64().is_some()
+            } else {
+                assert false
+            }
+            if s2.root().get("lastWakeRecoveryAgeMs") is .Some(a) {
+                assert a.as_u64().is_some()
+            } else {
+                assert false
+            }
+
+            // 4. ReplaceClose handover reports gap=0 and reason="replaced"
+            let ws3 = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            std.time.sleep(std.time.millis(30i64))
+            let s3 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_u64(s3.root(), "wsConnects") == 3u64
+            assert node_field_u64(s3.root(), "wsReconnects") == 2u64
+            assert node_field_u64(s3.root(), "wsReplacements") == 1u64
+            assert node_field_u64(s3.root(), "lastReconnectGapMs") == 0u64
+            assert node_field_str(s3.root(), "lastWakeRecoveryReason") == "replaced"
+
+            ws_close_fd(ws2)
+            ws_close_fd(ws3)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}

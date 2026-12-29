@@ -518,6 +518,10 @@ pub fn write_ws_binary(mut out: std.bytes.Bytes, data: [u8]) {
     write_ws_frame(mut out, WS_OP_BIN, data)
 }
 
+pub fn write_ws_ping(mut out: std.bytes.Bytes, payload: [u8]) {
+    write_ws_frame(mut out, WS_OP_PING, payload)
+}
+
 pub fn write_ws_pong(mut out: std.bytes.Bytes, payload: [u8]) {
     write_ws_frame(mut out, WS_OP_PONG, payload)
 }
