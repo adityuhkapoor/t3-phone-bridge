@@ -91,7 +91,37 @@ async fn stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "stopSent": sent }))
 }
 
-async fn heal(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize, Default)]
+struct HealQuery {
+    interactive: Option<u8>,
+}
+
+fn heal_timeout(interactive: bool) -> Duration {
+    if interactive {
+        Duration::from_secs(65)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+fn is_heal_verified_ok(status: u16, decoded: &serde_json::Value) -> bool {
+    if status >= 400 {
+        return false;
+    }
+    let payload = decoded.get("value").unwrap_or(decoded);
+    let healed = payload
+        .get("healed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let authorized = payload
+        .get("authorized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    healed && authorized
+}
+
+async fn heal(State(state): State<Arc<AppState>>, Query(q): Query<HealQuery>) -> Response {
+    let interactive = q.interactive == Some(1);
     let bridge = state.bridge.read().await.as_ref().map(|b| b.tx.clone());
     let Some(tx) = bridge else {
         return (
@@ -108,10 +138,15 @@ async fn heal(State(state): State<Arc<AppState>>) -> Response {
     let req_id = state.alloc_req_id();
     let (resp_tx, resp_rx) = oneshot::channel();
     state.pending.lock().await.insert(req_id.clone(), resp_tx);
+    let path = if interactive {
+        "/wda/heal?interactive=1".to_string()
+    } else {
+        "/wda/heal".to_string()
+    };
     let cmd = SocketCommand::Send(GatewayToPhone::HttpReq {
         id: req_id.clone(),
         method: "POST".to_string(),
-        path: "/wda/heal".to_string(),
+        path,
         headers: vec![("content-type".to_string(), "application/json".to_string())],
         body_b64: BASE64_STD.encode(b"{}"),
     });
@@ -128,18 +163,20 @@ async fn heal(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     }
 
-    match tokio::time::timeout(Duration::from_secs(12), resp_rx).await {
+    match tokio::time::timeout(heal_timeout(interactive), resp_rx).await {
         Ok(Ok(resp)) => {
             let decoded = BASE64_STD
                 .decode(&resp.body_b64)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .unwrap_or(serde_json::Value::Null);
+            let healed_ok = is_heal_verified_ok(resp.status, &decoded);
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "ok": resp.status < 400,
+                    "ok": resp.status < 400 && healed_ok,
                     "httpStatus": resp.status,
+                    "interactive": interactive,
                     "heal": decoded,
                     "status": state.status_json().await,
                 })),
@@ -390,3 +427,53 @@ document.getElementById("logBtn").onclick = () => {
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::{heal_timeout, is_heal_verified_ok};
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn heal_verification_requires_http_ok_healed_and_authorized() {
+        // 200 + healed + authorized (WDA envelope and flat JSON)
+        assert!(is_heal_verified_ok(
+            200,
+            &json!({"value": {"healed": true, "authorized": true}})
+        ));
+        assert!(is_heal_verified_ok(
+            200,
+            &json!({"healed": true, "authorized": true})
+        ));
+
+        // 503 unauthorized -> false
+        assert!(!is_heal_verified_ok(
+            503,
+            &json!({"healed": false, "authorized": false, "error": "LAErrorNotInteractive"})
+        ));
+        assert!(!is_heal_verified_ok(
+            503,
+            &json!({"value": {"healed": true, "authorized": true}})
+        ));
+
+        // 200 with authorized: false -> MUST be false (never lie!)
+        assert!(!is_heal_verified_ok(
+            200,
+            &json!({"value": {"healed": true, "authorized": false}})
+        ));
+        assert!(!is_heal_verified_ok(
+            200,
+            &json!({"healed": true, "authorized": false})
+        ));
+
+        // 200 with missing fields or null -> false
+        assert!(!is_heal_verified_ok(200, &json!({"value": {"healed": true}})));
+        assert!(!is_heal_verified_ok(200, &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn heal_timeout_supports_interactive_and_default_modes() {
+        assert_eq!(heal_timeout(false), Duration::from_secs(15));
+        assert_eq!(heal_timeout(true), Duration::from_secs(65));
+    }
+}

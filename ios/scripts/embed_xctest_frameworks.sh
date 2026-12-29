@@ -15,24 +15,60 @@ mkdir -p "$DST"
 # Clean any previously embedded duplicate frameworks.
 rm -rf "$DST/XCTAutomationSupport.framework" "$DST/XCTestSupport.framework"
 
+# Thin fat/universal Mach-O binaries in-place to arm64 so the IPA drops unused
+# arm64e slices (~40-50% smaller) and avoids fat-binary re-signing quirks in SideSign/zsign.
+thin_arm64() {
+  BIN="$1"
+  if [ ! -f "$BIN" ]; then
+    return 0
+  fi
+  ARCHS="$(/usr/bin/lipo -archs "$BIN" 2>/dev/null || true)"
+  case " $ARCHS " in
+    *" arm64 "*)
+      if [ "$ARCHS" != "arm64" ]; then
+        /usr/bin/lipo -thin arm64 "$BIN" -output "${BIN}.arm64"
+        mv -f "${BIN}.arm64" "$BIN"
+      fi
+      ;;
+  esac
+}
+
 copy_and_sign_fw() {
   SRC="$1"
   NAME="$(basename "$SRC")"
-  rm -rf "$DST/$NAME"
-  ditto "$SRC" "$DST/$NAME"
-  rm -rf "$DST/$NAME/Headers" "$DST/$NAME/PrivateHeaders" "$DST/$NAME/Modules"
+  FW_DST="$DST/$NAME"
+  rm -rf "$FW_DST"
+  ditto "$SRC" "$FW_DST"
+  rm -rf "$FW_DST/Headers" "$FW_DST/PrivateHeaders" "$FW_DST/Modules"
+
+  EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$FW_DST/Info.plist" 2>/dev/null || echo "${NAME%.framework}")"
+  BIN="$FW_DST/$EXEC_NAME"
+  thin_arm64 "$BIN"
+
   if [ "${CODE_SIGNING_ALLOWED:-NO}" = "YES" ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
-    /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none --preserve-metadata=identifier,entitlements "$DST/$NAME"
+    /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none --preserve-metadata=identifier,entitlements "$FW_DST"
+  else
+    # Unsigned (CI IPA) build: strip stale Apple _CodeSignature and embedded signature
+    # so SideStore/SideSign signs every embedded Mach-O cleanly from scratch.
+    rm -rf "$FW_DST/_CodeSignature"
+    if [ -f "$BIN" ]; then
+      /usr/bin/codesign --remove-signature "$BIN" 2>/dev/null || true
+    fi
   fi
 }
 
 copy_and_sign_dylib() {
   SRC="$1"
   NAME="$(basename "$SRC")"
-  rm -f "$DST/$NAME"
-  cp -f "$SRC" "$DST/$NAME"
+  DYLIB_DST="$DST/$NAME"
+  rm -f "$DYLIB_DST"
+  cp -f "$SRC" "$DYLIB_DST"
+  thin_arm64 "$DYLIB_DST"
+
   if [ "${CODE_SIGNING_ALLOWED:-NO}" = "YES" ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
-    /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$DST/$NAME"
+    /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$DYLIB_DST"
+  else
+    /usr/bin/codesign --remove-signature "$DYLIB_DST" 2>/dev/null || true
   fi
 }
 

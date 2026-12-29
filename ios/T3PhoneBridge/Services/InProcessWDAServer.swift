@@ -10,14 +10,19 @@ struct InProcessWDAError: LocalizedError {
 /// Clean-room protocol backing the in-process WDA HTTP/1.1 server on 127.0.0.1:8100.
 protocol InProcessAutomationDriverProtocol: AnyObject {
     var isReady: Bool { get }
+    var isSessionInvalidated: Bool { get }
     var isAuthorized: Bool { get }
     var hasProbedAuthorization: Bool { get }
     var lastAuthError: String { get }
+    var lastAuthErrorDomain: String { get }
+    var lastAuthErrorCode: Int { get }
+    var automationModeEnabled: Bool? { get }
+    var automationModeRequiresAuth: Bool? { get }
     var currentPID: Int { get }
     var lastStatusDetail: String { get }
     var sessionUUID: String { get }
     func ensureSession() async throws
-    func authorizeAutomationMode() async throws -> String
+    func authorizeAutomationMode(timeout: TimeInterval) async throws -> String
     func verifyAuthorization() async throws -> String
     func windowSizePoints() -> (width: Double, height: Double)
     func screenshotBase64PNG() async throws -> String
@@ -31,6 +36,29 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func pageSourceXML() async throws -> String
 }
 
+extension InProcessAutomationDriverProtocol {
+    func authorizeAutomationMode() async throws -> String {
+        try await authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+    }
+}
+
+private actor InProcessHealCoordinator {
+    private var inFlight: Task<(Int, [String: Any]), Never>?
+
+    func run(_ operation: @escaping () async -> (Int, [String: Any])) async -> (Int, [String: Any]) {
+        if let existing = inFlight {
+            return await existing.value
+        }
+        let task = Task {
+            await operation()
+        }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        return result
+    }
+}
+
 /// Lightweight HTTP/1.1 WDA-compatible server listening strictly on 127.0.0.1:8100.
 /// `libt3bridge_core.a` attaches via L0 (`existing_wda`) with 0 ms latency and proxies
 /// gateway HTTP requests straight to this server — zero Clash Mi, zero VPN, zero separate WDA app!
@@ -41,7 +69,9 @@ final class InProcessWDAServer {
     private var listener: NWListener?
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
-    var onHeal: (() -> Void)?
+    private let healCoordinator = InProcessHealCoordinator()
+    var onPrepareHeal: (@Sendable () async -> Void)?
+    var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
 
     init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol) {
         self.port = port
@@ -127,12 +157,14 @@ final class InProcessWDAServer {
                     let parts = requestLine.split(separator: " ")
                     let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
                     let rawTarget = parts.count > 1 ? String(parts[1]) : "/"
-                    let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+                    let targetComps = rawTarget.split(separator: "?", maxSplits: 1)
+                    let path = targetComps.first.map(String.init) ?? rawTarget
+                    let query = targetComps.count > 1 ? String(targetComps[1]) : ""
                     let connHeader = headers["connection"]?.lowercased() ?? ""
                     let keepAlive = !isComplete && connHeader.contains("keep-alive")
 
                     Task {
-                        let (statusCode, jsonObject) = await self.route(method: method, path: path, body: body)
+                        let (statusCode, jsonObject) = await self.route(method: method, path: path, query: query, body: body)
                         self.sendJSON(
                             connection: connection,
                             status: statusCode,
@@ -167,6 +199,7 @@ final class InProcessWDAServer {
         case 400: reason = "Bad Request"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 503: reason = "Service Unavailable"
         default: reason = "Internal Server Error"
         }
         let header = [
@@ -214,7 +247,43 @@ final class InProcessWDAServer {
         return obj
     }
 
-    private func route(method: String, path: String, body: Data) async -> (Int, [String: Any]) {
+    private func isInteractiveQuery(_ query: String) -> Bool {
+        guard !query.isEmpty else { return false }
+        for item in query.split(separator: "&") {
+            let kv = item.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && kv[0].lowercased() == "interactive" {
+                let v = kv[1].lowercased()
+                if v == "1" || v == "true" || v == "yes" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func diagnosticFields() -> [String: Any] {
+        var fields: [String: Any] = [
+            "authError": driver.lastAuthError,
+            "lastAuthError": driver.lastAuthError,
+            "sessionInvalidated": driver.isSessionInvalidated,
+            "pid": driver.currentPID,
+            "sessionUUID": driver.sessionUUID,
+            "detail": driver.lastStatusDetail
+        ]
+        if !driver.lastAuthErrorDomain.isEmpty {
+            fields["lastAuthErrorDomain"] = driver.lastAuthErrorDomain
+            fields["lastAuthErrorCode"] = driver.lastAuthErrorCode
+        }
+        if let enabled = driver.automationModeEnabled {
+            fields["automationModeEnabled"] = enabled
+        }
+        if let reqAuth = driver.automationModeRequiresAuth {
+            fields["automationModeRequiresAuth"] = reqAuth
+        }
+        return fields
+    }
+
+    private func route(method: String, path: String, query: String, body: Data) async -> (Int, [String: Any]) {
         // Strip optional /session/<id> prefix so both bare and session-scoped WDA routes work cleanly.
         let normalizedPath: String
         if path.hasPrefix("/session/") {
@@ -241,24 +310,20 @@ final class InProcessWDAServer {
                 let authorized = driver.isAuthorized
                 let ready = driver.isReady && authorized
                 let stateStr = ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready")
-                return ok([
-                    "ready": ready,
-                    "inProcess": true,
-                    "driverReady": driver.isReady,
-                    "authorized": authorized,
-                    "authProbed": driver.hasProbedAuthorization,
-                    "authError": driver.lastAuthError,
-                    "pid": driver.currentPID,
-                    "sessionUUID": driver.sessionUUID,
-                    "detail": driver.lastStatusDetail,
-                    "state": stateStr,
-                    "os": [
-                        "name": "iOS",
-                        "version": UIDevice.current.systemVersion
-                    ],
-                    "device": UIDevice.current.model,
-                    "windowSize": ["width": size.width, "height": size.height]
-                ], sessionId: sid)
+                var statusPayload = diagnosticFields()
+                statusPayload["ready"] = ready
+                statusPayload["inProcess"] = true
+                statusPayload["driverReady"] = driver.isReady
+                statusPayload["authorized"] = authorized
+                statusPayload["authProbed"] = driver.hasProbedAuthorization
+                statusPayload["state"] = stateStr
+                statusPayload["os"] = [
+                    "name": "iOS",
+                    "version": UIDevice.current.systemVersion
+                ]
+                statusPayload["device"] = UIDevice.current.model
+                statusPayload["windowSize"] = ["width": size.width, "height": size.height]
+                return ok(statusPayload, sessionId: sid)
 
             case ("POST", "/session"):
                 try await driver.ensureSession()
@@ -366,27 +431,101 @@ final class InProcessWDAServer {
 
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
-                let result = try await driver.authorizeAutomationMode()
-                return ok([
-                    "result": result,
-                    "authorized": driver.isAuthorized,
-                    "authError": driver.lastAuthError,
-                    "pid": driver.currentPID,
-                    "sessionUUID": driver.sessionUUID
-                ], sessionId: sid)
+                let result = try await driver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+                var payload = diagnosticFields()
+                payload["result"] = result
+                payload["authorized"] = driver.isAuthorized
+                return ok(payload, sessionId: sid)
 
             case ("POST", "/wda/heal"):
-                onHeal?()
-                try await driver.ensureSession()
-                let result = (try? await driver.authorizeAutomationMode()) ?? driver.lastStatusDetail
-                return ok([
-                    "healed": true,
-                    "result": result,
-                    "authorized": driver.isAuthorized,
-                    "authError": driver.lastAuthError,
-                    "pid": driver.currentPID,
-                    "sessionUUID": driver.sessionUUID
-                ], sessionId: sid)
+                let interactive = isInteractiveQuery(query)
+                let authTimeout: TimeInterval = interactive ? T3InProcessAutomationDriver.interactiveAuthTimeout : 12.0
+                return await healCoordinator.run { [weak self] in
+                    guard let self else {
+                        return (503, [
+                            "healed": false,
+                            "authorized": false,
+                            "error": "WDA server deallocated"
+                        ])
+                    }
+                    await self.onPrepareHeal?()
+
+                    var healResult = self.driver.lastStatusDetail
+                    var caughtError: Error?
+                    do {
+                        try await self.driver.ensureSession()
+                        healResult = try await self.driver.authorizeAutomationMode(timeout: authTimeout)
+                    } catch {
+                        caughtError = error
+                    }
+
+                    let authorized = caughtError == nil && self.driver.isAuthorized
+                    if authorized {
+                        await self.onHealComplete?(true, nil)
+                        var payload = self.diagnosticFields()
+                        payload["healed"] = true
+                        payload["authorized"] = true
+                        payload["interactive"] = interactive
+                        payload["result"] = healResult
+                        var topLevel: [String: Any] = [
+                            "sessionId": sid,
+                            "healed": true,
+                            "authorized": true,
+                            "lastAuthError": self.driver.lastAuthError,
+                            "value": payload
+                        ]
+                        if let enabled = self.driver.automationModeEnabled {
+                            topLevel["automationModeEnabled"] = enabled
+                        }
+                        if let reqAuth = self.driver.automationModeRequiresAuth {
+                            topLevel["automationModeRequiresAuth"] = reqAuth
+                        }
+                        return (200, topLevel)
+                    }
+
+                    let errMsg: String
+                    if let nsErr = caughtError as NSError? {
+                        errMsg = "\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription)"
+                    } else if !self.driver.lastAuthError.isEmpty {
+                        errMsg = self.driver.lastAuthError
+                    } else {
+                        errMsg = "Automation authorization verification failed"
+                    }
+
+                    await self.onHealComplete?(false, errMsg)
+
+                    var payload = self.diagnosticFields()
+                    payload["healed"] = false
+                    payload["authorized"] = false
+                    payload["interactive"] = interactive
+                    payload["error"] = errMsg
+                    payload["result"] = healResult
+                    if payload["authError"] as? String == "" {
+                        payload["authError"] = errMsg
+                    }
+                    if payload["lastAuthError"] as? String == "" {
+                        payload["lastAuthError"] = errMsg
+                    }
+                    if let nsErr = caughtError as NSError? {
+                        payload["errorDomain"] = nsErr.domain
+                        payload["errorCode"] = nsErr.code
+                    }
+                    var topLevel: [String: Any] = [
+                        "sessionId": sid,
+                        "healed": false,
+                        "authorized": false,
+                        "error": errMsg,
+                        "lastAuthError": payload["lastAuthError"] as? String ?? errMsg,
+                        "value": payload
+                    ]
+                    if let enabled = self.driver.automationModeEnabled {
+                        topLevel["automationModeEnabled"] = enabled
+                    }
+                    if let reqAuth = self.driver.automationModeRequiresAuth {
+                        topLevel["automationModeRequiresAuth"] = reqAuth
+                    }
+                    return (503, topLevel)
+                }
 
             case ("GET", "/wda/locked"):
                 return ok(false, sessionId: sid)

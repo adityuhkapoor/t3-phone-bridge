@@ -26,7 +26,8 @@ Remote live screen + full UI automation for a **stock, non-jailbroken iPhone (iO
 | **Core Library** | `core/` | Rust (`libt3bridge_core.a` + `t3bridge_core.h`) | `TCP_NODELAY` HTTP/1.1 keep-alive WDA client, local ReplayKit ingest (`127.0.0.1:18101`) with adaptive backpressure headers (`X-Bridge-*`), instant-handoff WSS client, live `agent_state` receiver, and 401 auth pause. |
 | **Gateway Daemon** | `gateway/` | Rust (`t3-bridge-gateway` / `.exe`) | ES256 WebAuthn Passkey auth + 7-day sliding refresh (`/auth/passkey`, `/auth/refresh`, `/auth/setup`), 6s zero-drop WDA proxy (`127.0.0.1:8100`), live viewer/vision/syslog/agent-state/heal (`127.0.0.1:8101`), automatic WDA activity inference, and `install-service` / `uninstall-service`. |
 | **iOS App + Extensions** | `ios/` | SwiftUI + ObjC + `ActivityKit` + `ReplayKit` | `T3PhoneBridge.app` (`InProcessWDAServer`, `T3InProcessAutomation`, `FeedbackCoordinator`, route/reset-resilient `SilentAudioKeepAlive`, Keychain 7-day refresh) + `T3ScreenBroadcast.appex` + `T3BridgeLiveActivity.appex`. |
-| **Zero-Mac Cloud OTA** | `.github/workflows/build-release.yml` | GitHub Actions (`macos-15` + `windows-latest`) | Compiles `T3PhoneBridge.ipa`, SideStore/AltStore `apps.json` feed, and macOS/Windows gateway binaries automatically on every push to `main` — update directly on-device over 5G with SideStore without needing a Mac. |
+| **Zero-Mac Cloud OTA** | `.github/workflows/build-release.yml` | GitHub Actions (`macos-15` + `windows-latest`) | Compiles thinned arm64 `T3PhoneBridge.ipa`, `icon.png`, AltStore/SideStore v2 `apps.json` feed, and macOS/Windows gateway binaries automatically on every push to `main`. |
+| **Cross-Subnet Relay** | `scripts/coredevice-subnet-relay.sh` | macOS `zsh` + Swift (`dns-sd`, `log`) | Bridges Wi-Fi CoreDevice (`devicectl` / Xcode) across separate L3 subnets/VLANs via unicast mDNS, local Bonjour proxy, and dynamic tunnel TCP forwarding. |
 
 ## Setup & Build
 
@@ -56,9 +57,15 @@ cargo test --lib
 IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build --release --lib --target aarch64-apple-ios
 ```
 
-### 3. iOS App (`ios/`) — Local Xcode OR Zero-Mac SideStore OTA
-* **Zero-Mac OTA (SideStore):** Add `https://github.com/<owner>/<repo>/releases/download/latest/apps.json` as a SideStore source once for 1-tap on-device updates and automatic 7-day re-signing over 5G/Wi-Fi.
-* **Local Xcode:**
+### 3. iOS App (`ios/`) — Local Xcode OR SideStore OTA
+
+#### Option A — SideStore OTA (No Mac Needed After Initial Setup)
+1. **One-time pairing file (Mac or Windows PC):** SideStore requires a one-time `.mobiledevicepairing` file generated over USB from any Mac or Windows PC (via `idevice_pair` / SideServer). Once imported into SideStore, no computer is needed for future updates or 7-day refreshes.
+2. **Add the source feed:** In SideStore, add `https://github.com/<owner>/<repo>/releases/download/latest/apps.json` (AltStore/SideStore v2 schema with `iconURL`, `buildVersion`, and `sha256`).
+3. **Install & refresh with `StosVPN`:** Enable **StosVPN** (local loopback VPN) whenever installing an update or running SideStore's 7-day re-sign refresh. Turn StosVPN off afterward — T3 Bridge itself streams and automates directly over 5G/LTE/Wi-Fi with **zero VPN**.
+4. **Optional pure-5G refresh:** SideStore refreshes over Wi-Fi by default; for unattended refreshes on pure cellular/5G, you can optionally wire up an iOS Shortcuts automation such as **CellularRefreshManager** to toggle StosVPN and trigger SideStore refresh automatically.
+
+#### Option B — Local Xcode Build
 ```sh
 cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
 # Edit ios/Config/Local.xcconfig with your DEVELOPMENT_TEAM, APP_BUNDLE_PREFIX,
@@ -73,6 +80,13 @@ xcodebuild -project T3PhoneBridge.xcodeproj \
   -allowProvisioningUpdates \
   build
 ```
+
+#### Cross-Subnet Wi-Fi `devicectl` / Xcode Deploy (Multi-Subnet Home Networks)
+If your Mac and iPhone are on different L3 subnets or VLANs (for example, Mac on Ethernet and iPhone on a separate Wi-Fi subnet/mesh), mDNS multicast (`224.0.0.251:5353`) cannot cross the router and `xcrun devicectl list devices` will not discover the iPhone. Run the zero-dependency macOS relay script with your iPhone's Wi-Fi IP:
+```sh
+./scripts/coredevice-subnet-relay.sh <iphone-ip> --iface en0
+```
+In another terminal, run `xcrun devicectl list devices` (or deploy from Xcode). The script queries `<iphone-ip>:5353` via unicast mDNS for `_remotepairing._tcp`, registers a local Bonjour proxy (`dns-sd -P`) on your Mac's interface IP to satisfy `CUNetLinkManager`'s on-link ARP check, relays the control port (`49152`), and watches `remotepairingd` logs (`Got tunnel endpoint`) to forward dynamic data tunnel ports automatically.
 
 ## Control & Live Feedback Endpoints (`127.0.0.1:8101` & `:8100`)
 

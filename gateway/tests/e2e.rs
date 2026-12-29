@@ -921,3 +921,112 @@ async fn congested_socket_eventually_receives_latest_activity() {
         matches!(latest, Some(SocketCommand::Send(GatewayToPhone::AgentState { state, .. })) if state == "needs_user")
     );
 }
+
+#[tokio::test]
+async fn heal_endpoint_reports_truthful_authorization_and_supports_interactive_query() {
+    let (_, _, ctl, app) = spawn_gateway(None).await;
+    let client = reqwest::Client::new();
+    let ws = format!(
+        "{}?token={}",
+        app.config.gateway_wss_url,
+        app.auth.mint_jwt("test").unwrap()
+    );
+    let (phone, _) = tokio_tungstenite::connect_async(&ws).await.unwrap();
+    let (mut ws_tx, mut ws_rx) = phone.split();
+
+    let scenarios: Vec<(&str, &str, u16, Value, bool, bool)> = vec![
+        (
+            "/heal",
+            "/wda/heal",
+            200,
+            json!({
+                "healed": true,
+                "authorized": true,
+                "value": { "healed": true, "authorized": true, "automationModeEnabled": true }
+            }),
+            true,
+            false,
+        ),
+        (
+            "/heal",
+            "/wda/heal",
+            503,
+            json!({
+                "healed": false,
+                "authorized": false,
+                "error": "com.apple.LocalAuthentication(-1004): User interaction is required.",
+                "value": {
+                    "healed": false,
+                    "authorized": false,
+                    "error": "com.apple.LocalAuthentication(-1004): User interaction is required."
+                }
+            }),
+            false,
+            false,
+        ),
+        (
+            "/heal",
+            "/wda/heal",
+            200,
+            json!({
+                "value": { "healed": true, "authorized": false, "authError": "XCTDaemonErrorDomain(41)" }
+            }),
+            false,
+            false,
+        ),
+        (
+            "/heal?interactive=1",
+            "/wda/heal?interactive=1",
+            200,
+            json!({
+                "healed": true,
+                "authorized": true,
+                "value": { "healed": true, "authorized": true, "interactive": true }
+            }),
+            true,
+            true,
+        ),
+    ];
+
+    for (ctl_path, expected_wda_path, status_code, body, expected_ok, expected_interactive) in
+        scenarios
+    {
+        let client_c = client.clone();
+        let url = format!("http://{ctl}{ctl_path}");
+        let req_task = tokio::spawn(async move {
+            client_c
+                .post(&url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+
+        let phone_req = next_json(&mut ws_rx).await;
+        assert_eq!(phone_req["type"], "http_req");
+        assert_eq!(phone_req["method"], "POST");
+        assert_eq!(phone_req["path"], expected_wda_path);
+
+        let resp = PhoneToGateway::HttpResp {
+            id: phone_req["id"].as_str().unwrap().to_string(),
+            status: status_code,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body_b64: BASE64_STD.encode(serde_json::to_vec(&body).unwrap()),
+        };
+        ws_tx
+            .send(Message::Text(serde_json::to_string(&resp).unwrap().into()))
+            .await
+            .unwrap();
+
+        let ctl_json = tokio::time::timeout(Duration::from_secs(2), req_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctl_json["ok"], expected_ok);
+        assert_eq!(ctl_json["httpStatus"], status_code);
+        assert_eq!(ctl_json["interactive"], expected_interactive);
+        assert_eq!(ctl_json["heal"], body);
+    }
+}

@@ -67,6 +67,7 @@ final class BridgeController: ObservableObject {
     /// The gateway ended our sign-in, as opposed to never having signed in.
     private var authLapsed = false
     private var authPausedAt: Date?
+    private var lastControlAuthError: String?
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -104,10 +105,11 @@ final class BridgeController: ObservableObject {
                 self?.broadcastLive = false
             }
         }
-        inProcessWDA.onHeal = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.healSession()
-            }
+        inProcessWDA.onPrepareHeal = { [weak self] in
+            await self?.prepareForRemoteHeal()
+        }
+        inProcessWDA.onHealComplete = { [weak self] authorized, errorMessage in
+            await self?.finishRemoteHeal(authorized: authorized, errorMessage: errorMessage)
         }
 
         importDroppedPairingIfPresent()
@@ -235,19 +237,61 @@ final class BridgeController: ObservableObject {
         return configuredHosts.contains(candidateHost)
     }
 
+    private static func formatAuthError(_ error: Error) -> String {
+        let nsErr = error as NSError
+        if nsErr.domain == "com.apple.LocalAuthentication" && nsErr.code == -1004 {
+            return "Unlock iPhone and tap Authorize (\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription))"
+        }
+        if nsErr.domain == "com.apple.LocalAuthentication" && nsErr.code == -2 {
+            return "Authentication cancelled (\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription))"
+        }
+        return "\(nsErr.domain)(\(nsErr.code)): \(nsErr.localizedDescription)"
+    }
+
+    /// Runs before `POST /wda/heal` authorizes in-process WDA.
+    /// Deliberately does NOT call `core.notifyNetworkChange()` so the live WSS stays intact
+    /// until the HTTP response is delivered back to the gateway.
+    func prepareForRemoteHeal() async {
+        audioKeepAlive.ensureRunning()
+        if isSessionActive, let current = authSession, current.isExpired() || current.needsRefresh() {
+            if let updated = try? await refreshAuth() {
+                resume(with: updated)
+            }
+        }
+    }
+
+    func finishRemoteHeal(authorized: Bool, errorMessage: String?) {
+        if authorized {
+            if bannerMessage == lastControlAuthError {
+                bannerMessage = nil
+            }
+            lastControlAuthError = nil
+        } else if let errorMessage, !errorMessage.isEmpty {
+            lastControlAuthError = errorMessage
+            bannerMessage = errorMessage
+        }
+        status = core.statusSnapshot()
+        updatePresentation()
+    }
+
     func healSession() {
         audioKeepAlive.ensureRunning()
-        core.notifyNetworkChange()
-        if isSessionActive {
-            Task {
-                _ = try? await inProcessDriver.verifyAuthorization()
-                if let current = authSession, current.isExpired() || current.needsRefresh() {
-                    if let updated = try? await refreshAuth() {
-                        resume(with: updated)
-                    }
+        guard isSessionActive else { return }
+        Task {
+            if let current = authSession, current.isExpired() || current.needsRefresh() {
+                if let updated = try? await refreshAuth() {
+                    resume(with: updated)
                 }
-                status = core.statusSnapshot()
-                updatePresentation()
+            }
+            do {
+                try await inProcessDriver.ensureSession()
+                _ = try await inProcessDriver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+                finishRemoteHeal(authorized: inProcessDriver.isAuthorized, errorMessage: nil)
+            } catch {
+                finishRemoteHeal(authorized: false, errorMessage: Self.formatAuthError(error))
+            }
+            if !status.wsConnected {
+                core.notifyNetworkChange()
             }
         }
     }
@@ -531,9 +575,14 @@ final class BridgeController: ObservableObject {
             }
 
             // Start in-process WDA server on 127.0.0.1:8100 and probe actual UI testing auth
-            // so /status reports truthful ready/authorized state (never masking error 41).
-            try? await inProcessDriver.ensureSession()
-            _ = try? await inProcessDriver.verifyAuthorization()
+            // so /status reports truthful ready/authorized state (never masking error 41 or timeouts).
+            do {
+                try await inProcessDriver.ensureSession()
+                _ = try await inProcessDriver.verifyAuthorization()
+                lastControlAuthError = nil
+            } catch {
+                lastControlAuthError = Self.formatAuthError(error)
+            }
             try? inProcessWDA.start()
 
             // Start silent audio keepalive ONLY during active debug sessions -> 0% idle drain.
@@ -588,6 +637,7 @@ final class BridgeController: ObservableObject {
         reconnectingSince = nil
         refreshFailures = 0
         lastRefreshAttempt = .distantPast
+        lastControlAuthError = nil
         broadcastLive = false
 
         _ = core.stopSession()
@@ -600,18 +650,23 @@ final class BridgeController: ObservableObject {
         updatePresentation()
     }
 
-    /// One-tap recovery from error 41: iOS asks for the passcode, then control turns on in place.
+    /// One-tap recovery from error 41: iOS asks for Face ID / passcode, then control turns on in place.
     func authorizeControl() async {
         guard !isAuthorizing else { return }
         isAuthorizing = true
         defer { isAuthorizing = false }
         do {
-            _ = try await inProcessDriver.authorizeAutomationMode()
-            bannerMessage = nil
-            core.notifyNetworkChange()
+            _ = try await inProcessDriver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+            if bannerMessage == lastControlAuthError {
+                bannerMessage = nil
+            }
+            lastControlAuthError = nil
         } catch {
-            bannerMessage = "Turn on Enable UI Automation in Settings, Developer"
+            let msg = Self.formatAuthError(error)
+            lastControlAuthError = msg
+            bannerMessage = msg
         }
+        status = core.statusSnapshot()
         updatePresentation()
     }
 
@@ -736,6 +791,18 @@ final class BridgeController: ObservableObject {
         if nextPhase != phase { phase = nextPhase }
         let nextControl = resolveControl()
         if nextControl != control { control = nextControl }
+        if nextControl == .ready {
+            if bannerMessage == lastControlAuthError {
+                bannerMessage = nil
+            }
+            lastControlAuthError = nil
+        } else if nextControl == .needsAuthorization, bannerMessage == nil {
+            let driverErr = inProcessDriver.lastAuthError
+            let actionable = lastControlAuthError ?? (driverErr.isEmpty ? nil : driverErr)
+            if let actionable, !actionable.isEmpty {
+                bannerMessage = actionable
+            }
+        }
         let nextSummary = Self.tidy(agentLine(for: nextPhase))
         if nextSummary != summary { summary = nextSummary }
 
@@ -793,8 +860,12 @@ final class BridgeController: ObservableObject {
 
     private func resolveControl() -> ControlAccess {
         guard isSessionActive, authPausedAt == nil else { return .off }
-        if status.wdaReady && status.wdaAuthorized { return .ready }
-        if inProcessDriver.hasProbedAuthorization && !inProcessDriver.isAuthorized { return .needsAuthorization }
+        if (status.wdaReady && status.wdaAuthorized) || inProcessDriver.isAuthorized { return .ready }
+        if (inProcessDriver.hasProbedAuthorization && !inProcessDriver.isAuthorized)
+            || !inProcessDriver.lastAuthError.isEmpty
+            || lastControlAuthError != nil {
+            return .needsAuthorization
+        }
         return .waiting
     }
 

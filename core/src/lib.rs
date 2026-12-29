@@ -5,7 +5,7 @@ use idevice::provider::RsdProvider;
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
 use idevice::services::dvt::xctest::listener::XCUITestListener;
-use idevice::services::dvt::xctest::{AuthorizedPidGuard, TestConfig, XCUITestService};
+use idevice::services::dvt::xctest::{TestConfig, XCUITestService};
 use idevice::services::installation_proxy::InstallationProxyClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
 use idevice::services::rsd::RsdHandshake;
@@ -968,6 +968,7 @@ struct WdaHealth {
     ready: bool,
     authorized: bool,
     in_process: bool,
+    #[allow(dead_code)]
     pid: Option<u64>,
     auth_error: String,
 }
@@ -1000,6 +1001,8 @@ fn parse_wda_status_health(body: &[u8]) -> WdaHealth {
     let auth_error = v
         .get("authError")
         .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| v.get("lastAuthError").and_then(|x| x.as_str()))
         .unwrap_or("")
         .to_string();
     WdaHealth {
@@ -1009,6 +1012,16 @@ fn parse_wda_status_health(body: &[u8]) -> WdaHealth {
         in_process,
         pid,
         auth_error,
+    }
+}
+
+fn local_http_read_timeout(path: &str) -> Duration {
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.ends_with("/wda/heal") || path_only.ends_with("/wda/authorize") {
+        // Allow Apple's 60s interactive Face ID / passcode prompt + 10s headroom.
+        Duration::from_secs(70)
+    } else {
+        Duration::from_secs(20)
     }
 }
 
@@ -1100,6 +1113,7 @@ pub async fn forward_local_http(
     }
     req.push_str("\r\n");
 
+    let read_timeout = local_http_read_timeout(path);
     let pooled = local_http_pool().take(port);
     let mut tried_pooled = pooled.is_some();
     let mut stream = match pooled {
@@ -1108,7 +1122,7 @@ pub async fn forward_local_http(
     };
 
     loop {
-        let res = send_and_read_local_http(&mut stream, req.as_bytes(), body).await;
+        let res = send_and_read_local_http(&mut stream, req.as_bytes(), body, read_timeout).await;
         match res {
             Ok((status, resp_headers, resp_body, keep_alive)) => {
                 if keep_alive {
@@ -1131,6 +1145,7 @@ async fn send_and_read_local_http(
     stream: &mut TcpStream,
     req_head: &[u8],
     body: &[u8],
+    read_timeout: Duration,
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, bool), String> {
     stream
         .write_all(req_head)
@@ -1144,7 +1159,7 @@ async fn send_and_read_local_http(
     }
     stream.flush().await.ok();
 
-    tokio::time::timeout(Duration::from_secs(20), read_http_response(stream))
+    tokio::time::timeout(read_timeout, read_http_response(stream))
         .await
         .map_err(|_| "read timeout".to_string())?
 }
@@ -1758,7 +1773,6 @@ async fn run_local_plane(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut rsd_conn: Option<(AdapterHandle, RsdHandshake)> = None;
-    let mut pid_auth_guard: Option<(AdapterHandle, RsdHandshake, AuthorizedPidGuard)> = None;
     let mut wda_launched = false;
 
     loop {
@@ -1798,65 +1812,6 @@ async fn run_local_plane(
                     };
                     metrics.set_error(err_msg);
 
-                    // Hold a long-lived RSD testmanagerd ctrl channel authorizing this PID
-                    // via _IDE_authorizeTestSessionWithProcessID: whenever pairing is present.
-                    // Never drop AuthorizedPidGuard while the session runs (dropping revokes auth).
-                    if pid_auth_guard.is_none() {
-                        if let Some(ref pairing_path) = cfg.pairing_path {
-                            let target_pid =
-                                health.pid.unwrap_or_else(|| std::process::id() as u64);
-                            match connect_rppairing_tunnel(pairing_path, &metrics).await {
-                                Ok((mut handle, handshake, _transport)) => {
-                                    match XCUITestService::authorize_pid_rsd(
-                                        &mut handle,
-                                        &handshake,
-                                        18,
-                                        target_pid,
-                                    )
-                                    .await
-                                    {
-                                        Ok(guard) => {
-                                            pid_auth_guard = Some((handle, handshake, guard));
-                                            // Re-probe /wda/authorize immediately after PID auth.
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_secs(4),
-                                                forward_local_http(
-                                                    DEFAULT_WDA_PORT,
-                                                    "POST",
-                                                    "/wda/authorize",
-                                                    &[],
-                                                    b"{}",
-                                                ),
-                                            )
-                                            .await;
-                                            let recheck = check_wda_health(DEFAULT_WDA_PORT).await;
-                                            if recheck.ready && recheck.authorized {
-                                                metrics.wda_ready.store(true, Ordering::Relaxed);
-                                                metrics
-                                                    .wda_authorized
-                                                    .store(true, Ordering::Relaxed);
-                                                metrics.set_transport("inproc_wda");
-                                                metrics.set_error("");
-                                            }
-                                            let _ = promo_tx.send(now_ms());
-                                        }
-                                        Err(e) => {
-                                            metrics.set_error(format!(
-                                                "RSD authorize_pid({target_pid}) failed: {e}"
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    metrics.set_transport("inproc_unauth");
-                                    metrics.set_error(format!(
-                                        "inproc WDA unauthorized (41); RSD unavailable: {e}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
                     if prev_wda || prev_auth || prev_transport != "inproc_unauth" {
                         let _ = promo_tx.send(now_ms());
                     }
@@ -1890,7 +1845,6 @@ async fn run_local_plane(
         }
 
         // Legacy fallback ONLY when 127.0.0.1:8100 is NOT listening (external WDA runner over RSD)
-        pid_auth_guard = None;
         metrics.wda_ready.store(false, Ordering::Relaxed);
         metrics.wda_authorized.store(false, Ordering::Relaxed);
         if rsd_conn.is_none() {
@@ -2716,6 +2670,33 @@ mod tests {
         assert!(!h4.in_process);
         assert!(h4.ready);
         assert!(h4.authorized);
+
+        // Unauthorized in-process payload with lastAuthError fallback (e.g. LAErrorNotInteractive).
+        let locked = br#"{"value":{"ready":false,"inProcess":true,"authorized":false,"lastAuthError":"com.apple.LocalAuthentication(-1004): User interaction is required."}}"#;
+        let h5 = parse_wda_status_health(locked);
+        assert!(h5.listening);
+        assert!(h5.in_process);
+        assert!(!h5.ready);
+        assert!(!h5.authorized);
+        assert!(h5.auth_error.contains("-1004"));
+    }
+
+    #[test]
+    fn local_http_read_timeout_extends_for_interactive_heal_and_authorize() {
+        assert_eq!(local_http_read_timeout("/wda/heal"), Duration::from_secs(70));
+        assert_eq!(
+            local_http_read_timeout("/wda/heal?interactive=1"),
+            Duration::from_secs(70)
+        );
+        assert_eq!(
+            local_http_read_timeout("/session/abc/wda/authorize"),
+            Duration::from_secs(70)
+        );
+        assert_eq!(local_http_read_timeout("/status"), Duration::from_secs(20));
+        assert_eq!(
+            local_http_read_timeout("/screenshot"),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]

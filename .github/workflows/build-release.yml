@@ -83,8 +83,9 @@ jobs:
           mkdir -p dist/Payload
           cp -R ios/build/Release-iphoneos/T3PhoneBridge.app dist/Payload/
           (cd dist && zip -qry T3PhoneBridge.ipa Payload)
+          cp ios/icon.png dist/icon.png
           cp gateway/target/release/t3-bridge-gateway dist/t3-bridge-gateway-macos-arm64
-          ls -lh dist/T3PhoneBridge.ipa dist/t3-bridge-gateway-macos-arm64
+          ls -lh dist/T3PhoneBridge.ipa dist/icon.png dist/t3-bridge-gateway-macos-arm64
 
       - name: Upload macOS & iOS artifacts
         uses: actions/upload-artifact@v4
@@ -92,6 +93,7 @@ jobs:
           name: ios-and-macos-dist
           path: |
             dist/T3PhoneBridge.ipa
+            dist/icon.png
             dist/t3-bridge-gateway-macos-arm64
 
   build-windows-gateway:
@@ -139,16 +141,24 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           SHORT_SHA: ${{ github.sha }}
         run: |
+          test -s artifacts/icon.png
           VER="${INPUT_VER:-1.0.${RUN_NUMBER}}"
           DATE_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           IPA_SIZE="$(stat -c%s artifacts/T3PhoneBridge.ipa)"
+          IPA_SHA256="$(sha256sum artifacts/T3PhoneBridge.ipa | awk '{print $1}')"
           SHORT="${SHORT_SHA:0:7}"
           DOWNLOAD_URL="https://github.com/${GH_REPO}/releases/download/latest/T3PhoneBridge.ipa"
+          ICON_URL="https://github.com/${GH_REPO}/releases/download/latest/icon.png"
           cat > artifacts/apps.json <<EOF
           {
             "name": "T3 Phone Bridge",
             "identifier": "dev.t3bridge.source",
+            "subtitle": "Remote iOS screen streaming and UI automation",
+            "description": "Automated builds of T3 Phone Bridge for SideStore and AltStore.",
+            "iconURL": "${ICON_URL}",
             "sourceURL": "https://github.com/${GH_REPO}/releases/download/latest/apps.json",
+            "tintColor": "#38DE8F",
+            "version": 2,
             "apps": [
               {
                 "name": "T3 Bridge",
@@ -156,27 +166,47 @@ jobs:
                 "developerName": "T3 Phone Bridge Contributors",
                 "subtitle": "Remote iOS screen and UI automation over any network",
                 "localizedDescription": "Passkey-gated remote iOS screen streaming and in-process UI automation over 5G, LTE, or Wi-Fi with zero VPN and zero jailbreak.",
+                "iconURL": "${ICON_URL}",
+                "tintColor": "#38DE8F",
                 "versions": [
                   {
                     "version": "${VER}",
+                    "buildVersion": "${RUN_NUMBER}",
                     "date": "${DATE_ISO}",
                     "localizedDescription": "Automated macOS CI build (${SHORT})",
                     "downloadURL": "${DOWNLOAD_URL}",
                     "size": ${IPA_SIZE},
+                    "sha256": "${IPA_SHA256}",
                     "minOSVersion": "18.0"
                   }
                 ],
                 "appPermissions": {
                   "entitlements": [],
                   "privacy": {
-                    "NSFaceIDUsageDescription": "Unlock your pairing file and authorize remote debug sessions.",
-                    "NSLocalNetworkUsageDescription": "Receive local ReplayKit frames on 127.0.0.1."
+                    "NSFaceIDUsageDescription": "Unlock your device pairing file and authorize remote debug sessions.",
+                    "NSLocalNetworkUsageDescription": "Connect to local loopback pairing services (10.7.0.1 / bridge100) and receive ReplayKit frames on 127.0.0.1."
                   }
                 }
               }
-            ]
+            ],
+            "news": []
           }
           EOF
+          jq -e '
+            .version == 2 and
+            (.iconURL | type == "string" and length > 0) and
+            (.sourceURL | type == "string" and length > 0) and
+            (.apps | length >= 1) and
+            (.apps[0].iconURL | type == "string" and length > 0) and
+            (.apps[0].bundleIdentifier | type == "string" and length > 0) and
+            (.apps[0].versions | length >= 1) and
+            (.apps[0].versions[0].version | type == "string" and length > 0) and
+            (.apps[0].versions[0].buildVersion | type == "string" and length > 0) and
+            (.apps[0].versions[0].sha256 | test("^[0-9a-f]{64}$")) and
+            (.apps[0].versions[0].size | type == "number" and . > 0) and
+            (.apps[0].appPermissions.privacy.NSFaceIDUsageDescription == "Unlock your device pairing file and authorize remote debug sessions.") and
+            (.apps[0].appPermissions.privacy.NSLocalNetworkUsageDescription == "Connect to local loopback pairing services (10.7.0.1 / bridge100) and receive ReplayKit frames on 127.0.0.1.")
+          ' artifacts/apps.json >/dev/null
           cat artifacts/apps.json
 
       - name: Publish rolling latest GitHub Release
@@ -188,21 +218,23 @@ jobs:
           if gh release view latest -R "${GH_REPO}" >/dev/null 2>&1; then
             gh release upload latest \
               artifacts/T3PhoneBridge.ipa \
+              artifacts/icon.png \
               artifacts/apps.json \
               artifacts/t3-bridge-gateway-macos-arm64 \
               artifacts/t3-bridge-gateway-windows-x86_64.exe \
               --clobber -R "${GH_REPO}"
             gh release edit latest \
               --title "T3 Phone Bridge Latest (build #${RUN_NUMBER})" \
-              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required). Add \`apps.json\` as a SideStore source for 1-tap on-device updates over 5G/Wi-Fi." \
+              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required after 1-time pairing). Add \`apps.json\` as a SideStore source for 1-tap on-device updates." \
               -R "${GH_REPO}"
           else
             gh release create latest \
               artifacts/T3PhoneBridge.ipa \
+              artifacts/icon.png \
               artifacts/apps.json \
               artifacts/t3-bridge-gateway-macos-arm64 \
               artifacts/t3-bridge-gateway-windows-x86_64.exe \
               --title "T3 Phone Bridge Latest (build #${RUN_NUMBER})" \
-              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required). Add \`apps.json\` as a SideStore source for 1-tap on-device updates over 5G/Wi-Fi." \
+              --notes "Automated cloud build for SideStore/AltStore OTA updates (no Mac required after 1-time pairing). Add \`apps.json\` as a SideStore source for 1-tap on-device updates." \
               -R "${GH_REPO}"
           fi
