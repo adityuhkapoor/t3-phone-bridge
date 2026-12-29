@@ -24,7 +24,7 @@ pub fn infer_action(path: str) -> Option<str> {
     while i > 0u64 {
         i = i - 1u64
         let seg = segs[i]
-        if seg == "screenshot" || seg == "screenshot.jpg" {
+        if seg == "screenshot" || seg == "screenshot.jpg" || seg == "observe" {
             return .Some("screenshot")
         }
         if seg == "source" || seg == "elements" || seg == "screen" {
