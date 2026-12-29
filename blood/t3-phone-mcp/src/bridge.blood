@@ -194,11 +194,23 @@ pub fn map_ios_pt_to_mirror(
     win_w: f64,
     win_h: f64,
 ) -> (f64, f64) {
-    let pw = if pts_w <= 0.0 { 402.0 } else { pts_w }
-    let ph = if pts_h <= 0.0 { 874.0 } else { pts_h }
+    let pw = if pts_w > 0.0 { pts_w } else { 402.0 }
+    let ph = if pts_h > 0.0 { pts_h } else { 874.0 }
     let cx = if x < 0.0 { 0.0 } else if x > pw { pw } else { x }
     let cy = if y < 0.0 { 0.0 } else if y > ph { ph } else { y }
-    (round_tenths((cx / pw) * win_w), round_tenths((cy / ph) * win_h))
+    let rx = (cx / pw) * win_w
+    let ry = (cy / ph) * win_h
+    if win_w > 40.0 && win_h > 80.0 && win_h > win_w && ph > pw {
+        let bezel = 7.0
+        let content_w = win_w - 2.0 * bezel
+        let content_h = content_w * (ph / pw)
+        let top_bar = win_h - content_h - bezel
+        if top_bar >= 12.0 && top_bar <= win_h * 0.20 {
+            rx = bezel + (cx / pw) * content_w
+            ry = top_bar + (cy / ph) * content_h
+        }
+    }
+    (round_tenths(rx), round_tenths(ry))
 }
 
 pub fn is_hybrid_mirror_op(op: str) -> bool {
@@ -580,6 +592,64 @@ priv fn probe_connected_mirror_window(bgcua_bin: str) -> Option<MirrorWindow>
     }
 }
 
+pub enum ShieldStatus {
+    Unlocked
+    Locked { code: str, message: str }
+    Unknown
+}
+
+pub fn parse_ctl_shield_status(http_status: u16, status_json: str) -> ShieldStatus {
+    if http_status == 423u16 {
+        let parsed_opt: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(status_json)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        let code = match parsed_opt {
+            .Some(p) => jstr(p, "error") ?? "locked",
+            .None => "locked",
+        }
+        let msg = match parsed_opt {
+            .Some(p) => jstr(p, "message") ?? "Phone is paused or locked.",
+            .None => "Phone is paused or locked.",
+        }
+        return .Locked { code: code, message: msg }
+    }
+    if http_status != 200u16 {
+        return .Unknown
+    }
+    let parsed = try {
+        std.json.Value.parse(status_json)?
+    } catch {
+        std.json.Bad { .. } => { return .Unknown }
+    }
+    let bridge_ok = jbool(parsed, "bridgeConnected") ?? false
+    if !bridge_ok {
+        return .Unknown
+    }
+    let paused = match jbool(parsed, "paused") {
+        .Some(v) => v,
+        .None => { return .Unknown }
+    }
+    let locked = match jbool(parsed, "locked") {
+        .Some(v) => v,
+        .None => { return .Unknown }
+    }
+    if paused {
+        return .Locked {
+            code: "paused_by_user",
+            message: "The user paused the session. Wait until they resume.",
+        }
+    }
+    if locked {
+        return .Locked {
+            code: "locked",
+            message: "Phone is paused or locked.",
+        }
+    }
+    .Unlocked
+}
+
 pub fn parse_ctl_shield_lock(status_json: str) -> Option<(str, str)> {
     let parsed = try {
         std.json.Value.parse(status_json)?
@@ -597,6 +667,248 @@ pub fn parse_ctl_shield_lock(status_json: str) -> Option<(str, str)> {
         return .Some(("locked", "Phone is paused or locked."))
     }
     .None
+}
+
+pub fn parse_bgcua_capture_path(stdout: str) -> Option<str> {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if !(jbool(parsed, "ok") ?? false) {
+        return .None
+    }
+    let .Some(cap) = parsed.get_view("capture") else {
+        return .None
+    }
+    match jstr(cap, "path") {
+        .Some(p) if !p.is_empty() => .Some(p),
+        _ => .None,
+    }
+}
+
+priv fn capture_mirror_jpeg_b64(
+    bgcua_bin: str,
+    wid: i64,
+    max_dim: i64,
+    quality: f64,
+) -> Option<str>
+    needs { std.sys.Process }
+{
+    let dim = if max_dim <= 0i64 { 480i64 } else { clamp_i64(max_dim, 240i64, 1280i64) }
+    let q = if quality < 0.1 { 0.1 } else if quality > 1.0 { 1.0 } else { quality }
+    let pct = clamp_i64(round_i64(q * 100.0), 10i64, 100i64)
+    let cap_arg = "{\"wid\":${wid},\"maxWidth\":${dim}}"
+    let .Some(out_str) = run_bgcua_cmd(bgcua_bin, "capture", .Some(cap_arg), 3000u64) else {
+        return .None
+    }
+    let .Some(png_path) = parse_bgcua_capture_path(out_str) else {
+        return .None
+    }
+    if !png_path.starts_with("/") {
+        return .None
+    }
+    let script = r#"PNG="$1"; TMPBASE=""; JPG=""; trap 'rm -f -- ${PNG:+"$PNG"} ${TMPBASE:+"$TMPBASE"} ${JPG:+"$JPG"}' EXIT; TMPBASE="$(/usr/bin/mktemp /tmp/t3-mirror-XXXXXX)" || exit 1; JPG="${TMPBASE}.jpg"; /usr/bin/sips -s format jpeg -s formatOptions "$3" -Z "$2" "$PNG" --out "$JPG" >/dev/null 2>&1 && B64="$(/usr/bin/base64 -i "$JPG" 2>/dev/null)" && printf '%s' "$B64" | /usr/bin/tr -d '\r\n'"#
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, png_path)
+    std.sys.arg(mut cmd, "${dim}")
+    std.sys.arg(mut cmd, "${pct}")
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } if code == 0u8 => {
+                let b64 = o.stdout.trim().clone()
+                if b64.is_empty() { .None } else { .Some(b64) }
+            }
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn observe_with_hybrid_mirror(
+    mut b: BridgeClient,
+    bgcua_bin: str,
+    mw: MirrorWindow,
+    mode: str,
+    max_dim: i64,
+    quality: f64,
+    extra_prefix_kv: str,
+    is_mutation: bool,
+    min_ts_ms: i64,
+    t0: std.time.Timer,
+) -> Option<Observation>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let is_pixel_only = mode == "vision" || mode == "jpeg" || mode == "jpg"
+    let is_both = mode == "auto" || mode == "both"
+    if !is_pixel_only && !is_both {
+        return .None
+    }
+
+    if is_pixel_only {
+        match verify_hybrid_unlocked_for_vision(mut b, t0) {
+            .Unlocked => {}
+            .Locked { obs } => { return .Some(obs) }
+            .Unknown => { return .None }
+        }
+        let .Some(jb64) = capture_mirror_jpeg_b64(bgcua_bin, mw.wid, max_dim, quality) else {
+            return .None
+        }
+        return .Some(build_obs_result(
+            mut b,
+            false,
+            .Some(jb64),
+            "image/jpeg",
+            "hybrid_mirror",
+            t0.elapsed_ms(),
+            extra_prefix_kv,
+            is_mutation,
+        ))
+    }
+
+    // mode == "auto" || mode == "both":
+    // Fetch compact elements from WDA (preserves 423 + updates pts/cache/stuck detector),
+    // and capture live color JPEG from the iPhone Mirroring window.
+    let got_elems = false
+    if b.has_observe_endpoint {
+        match wda_req(mut b, "GET", "/observe?mode=elements", "", 8000u64) {
+            .Some(resp) if resp.status == 423u16 => {
+                return .Some(Observation {
+                    text_json: format_locked_json(resp, t0.elapsed_ms()),
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                })
+            }
+            .Some(resp) if resp.status == 200u16 => {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if parsed_opt is .Some(val) {
+                    update_pts_from_field(mut b, val)
+                    got_elems = parse_elements_cache(mut b, val)
+                } else {
+                    return .None
+                }
+            }
+            .Some(resp) if resp.status == 404u16 => {
+                b.has_observe_endpoint = false
+                ensure_pts(mut b)
+                match fetch_elements(mut b) {
+                    .Ok => { got_elems = true }
+                    .Locked { json } => {
+                        return .Some(Observation {
+                            text_json: json,
+                            image_b64: .None,
+                            image_mime: "image/jpeg",
+                        })
+                    }
+                    .Failed => { return .None }
+                }
+            }
+            .Some(_) => {
+                return .None
+            }
+            .None => {
+                return .None
+            }
+        }
+    } else {
+        ensure_pts(mut b)
+        match fetch_elements(mut b) {
+            .Ok => { got_elems = true }
+            .Locked { json } => {
+                return .Some(Observation {
+                    text_json: json,
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                })
+            }
+            .Failed => { return .None }
+        }
+    }
+
+    if capture_mirror_jpeg_b64(bgcua_bin, mw.wid, max_dim, quality) is .Some(jb64) {
+        return .Some(build_obs_result(
+            mut b,
+            got_elems,
+            .Some(jb64),
+            "image/jpeg",
+            "hybrid_mirror",
+            t0.elapsed_ms(),
+            extra_prefix_kv,
+            is_mutation,
+        ))
+    }
+
+    // bgcua capture failed: fall back to WDA screenshot without re-fetching elements.
+    match fetch_image(mut b, max_dim, quality, min_ts_ms) {
+        .Ok { b64, mime, src } => .Some(build_obs_result(
+            mut b,
+            got_elems,
+            .Some(b64),
+            mime,
+            src,
+            t0.elapsed_ms(),
+            extra_prefix_kv,
+            is_mutation,
+        )),
+        .Locked { json } => .Some(Observation {
+            text_json: json,
+            image_b64: .None,
+            image_mime: "image/jpeg",
+        }),
+        .None => .Some(build_obs_result(
+            mut b,
+            got_elems,
+            .None,
+            "image/jpeg",
+            "none",
+            t0.elapsed_ms(),
+            extra_prefix_kv,
+            is_mutation,
+        )),
+    }
+}
+
+priv enum VisionShieldCheck {
+    Unlocked
+    Locked { obs: Observation }
+    Unknown
+}
+
+priv fn verify_hybrid_unlocked_for_vision(mut b: BridgeClient, t0: std.time.Timer) -> VisionShieldCheck
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let .Some(sr) = ctl_req(mut b, "GET", "/status", "", 1500u64) else {
+        return .Unknown
+    }
+    let body_str = try { sr.body.to_str()? } catch { std.Malformed { .. } => "" }
+    match parse_ctl_shield_status(sr.status, body_str) {
+        .Unlocked => .Unlocked,
+        .Locked { code, message } => {
+            let ms = t0.elapsed_ms()
+            .Locked {
+                obs: Observation {
+                    text_json: "{\"ok\":false,\"httpStatus\":423,\"error\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"ms\":${ms}}",
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                },
+            }
+        }
+        .Unknown => .Unknown,
+    }
 }
 
 priv fn precheck_hybrid_privacy_shield(mut b: BridgeClient, t0: std.time.Timer) -> Option<Observation>
@@ -740,7 +1052,13 @@ priv fn exec_hybrid_mirror_steps(
         }, executed_count)
     }
 
-    let post_obs = observe_with_min_ts_inner(mut b, obs_mode, max_dim, quality, prefix_kv, 0i64, is_mutation)
+    let want_pixels = obs_mode != "elements" && obs_mode != "none"
+    if want_pixels {
+        if observe_with_hybrid_mirror(mut b, bgcua_bin, mw, obs_mode, max_dim, quality, prefix_kv, is_mutation, 0i64, t0) is .Some(post_obs) {
+            return (post_obs, executed_count)
+        }
+    }
+    let post_obs = observe_with_min_ts_wda(mut b, obs_mode, max_dim, quality, prefix_kv, 0i64, is_mutation, t0)
     (post_obs, executed_count)
 }
 
@@ -1714,6 +2032,33 @@ priv fn observe_with_min_ts_inner(
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let t0 = std.time.Timer.start()
+    let want_pixels = mode != "elements" && mode != "none"
+    if b.allow_hybrid_mirror && want_pixels {
+        if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+            if probe_connected_mirror_window(bgcua_bin) is .Some(mw) {
+                if observe_with_hybrid_mirror(
+                    mut b, bgcua_bin, mw, mode, max_dim, quality, extra_prefix_kv, is_mutation, min_ts_ms, t0,
+                ) is .Some(obs) {
+                    return obs
+                }
+            }
+        }
+    }
+    observe_with_min_ts_wda(mut b, mode, max_dim, quality, extra_prefix_kv, min_ts_ms, is_mutation, t0)
+}
+
+priv fn observe_with_min_ts_wda(
+    mut b: BridgeClient,
+    mode: str,
+    max_dim: i64,
+    quality: f64,
+    extra_prefix_kv: str,
+    min_ts_ms: i64,
+    is_mutation: bool,
+    t0: std.time.Timer,
+) -> Observation
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
 
     // 1. Single-RTT fused GET /observe on v6.1 iOS (skip ensure_pts: /observe already returns pts!)
     if b.has_observe_endpoint {
