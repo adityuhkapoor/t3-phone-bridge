@@ -105,6 +105,10 @@ struct SettingsView: View {
 
     private var controlSection: some View {
         Section("Control") {
+            Toggle("Auto-Start on Launch", isOn: $controller.autoStartOnLaunch)
+                .tint(T3Palette.emerald)
+            Toggle("Auto-Resume on Unlock", isOn: $controller.autoResumeOnUnlock)
+                .tint(T3Palette.emerald)
             Picker("Auto-Off When Locked", selection: $controller.lockAutoOff) {
                 ForEach(LockAutoOff.allCases) { Text($0.label).tag($0) }
             }
