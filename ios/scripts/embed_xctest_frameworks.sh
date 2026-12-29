@@ -36,7 +36,12 @@ copy_and_sign_dylib() {
   fi
 }
 
-copy_and_sign_dylib "$DEV_USR_LIB/lib_TestingInterop.dylib"
-copy_and_sign_fw "$DEV_LIB/Frameworks/Testing.framework"
+# Xcode 26+ splits Swift Testing interop into lib_TestingInterop.dylib; Xcode 16.x does not ship it.
+if [ -f "$DEV_USR_LIB/lib_TestingInterop.dylib" ]; then
+  copy_and_sign_dylib "$DEV_USR_LIB/lib_TestingInterop.dylib"
+fi
+if [ -d "$DEV_LIB/Frameworks/Testing.framework" ]; then
+  copy_and_sign_fw "$DEV_LIB/Frameworks/Testing.framework"
+fi
 copy_and_sign_fw "$DEV_LIB/PrivateFrameworks/XCTestCore.framework"
 copy_and_sign_fw "$DEV_LIB/Frameworks/XCUIAutomation.framework"

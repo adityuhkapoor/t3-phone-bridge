@@ -58,7 +58,11 @@ jobs:
           EOF
 
       - name: Build unsigned T3PhoneBridge.app (verifies Swift + ObjC + extensions)
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
+          VER="${INPUT_VER:-1.0.${RUN_NUMBER}}"
           cd ios
           xcodebuild \
             -project T3PhoneBridge.xcodeproj \
@@ -70,6 +74,8 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${VER}" \
+            CURRENT_PROJECT_VERSION="${RUN_NUMBER}" \
             clean build
 
       - name: Package T3PhoneBridge.ipa (SideStore / AltStore compatible)
