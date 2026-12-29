@@ -1667,3 +1667,501 @@ test "v7_is_locked_observation_exact_prefix_no_false_positive" {
         assert(status_hits.load(.Acquire) == 0u64)
     }
 }
+
+priv fn serve_v8_lock_and_stealth(listen_fd: i32, total_reqs: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: act(lock) -> POST /wda/batch with button:"lock", no observe/waitSettled
+    // 1: act(button="lock") -> POST /wda/batch with button:"lock", no observe/waitSettled
+    // 2: act(stealth, enabled omitted) -> POST /wda/batch with enabled:true, no observe/waitSettled
+    // 3: act(stealth, enabled:false) -> POST /wda/batch with enabled:false, no observe/waitSettled
+    // 4: act(lock) -> POST /wda/batch -> 404 (triggers fallback!)
+    // 5: fallback POST /wda/pressButton {"name":"lock"} -> 200
+    // 6: fallback act(stealth, enabled:true) -> POST /wda/screen/stealth {"enabled":true} -> 200
+    // 7: fallback act(stealth, enabled:false) -> POST /wda/screen/stealth {"enabled":false} -> 200
+    while served < 8u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        let _ = total_reqs.fetch_add(1u64, .AcqRel)
+
+        if served == 0u64 {
+            assert(req.starts_with("POST /wda/batch "))
+            assert(body_in == "{\"steps\":[{\"op\":\"button\",\"button\":\"lock\",\"name\":\"lock\"}]}")
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if served == 1u64 {
+            assert(req.starts_with("POST /wda/batch "))
+            assert(body_in == "{\"steps\":[{\"op\":\"button\",\"button\":\"lock\",\"name\":\"lock\"}]}")
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if served == 2u64 {
+            assert(req.starts_with("POST /wda/batch "))
+            assert(body_in == "{\"steps\":[{\"op\":\"stealth\",\"enabled\":true}]}")
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"stealth\":true}")
+        } else if served == 3u64 {
+            assert(req.starts_with("POST /wda/batch "))
+            assert(body_in == "{\"steps\":[{\"op\":\"stealth\",\"enabled\":false}]}")
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"results\":[{\"op\":\"stealth\",\"ok\":true,\"stealth\":false}]}")
+        } else if served == 4u64 {
+            assert(req.starts_with("POST /wda/batch "))
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"not found\"}")
+        } else if served == 5u64 {
+            assert(req.starts_with("POST /wda/pressButton "))
+            assert(body_in == "{\"name\":\"lock\"}")
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if served == 6u64 {
+            assert(req.starts_with("POST /wda/screen/stealth "))
+            assert(body_in == "{\"enabled\":true}")
+            send_json_resp(cfd, "200 OK", "{\"value\":{\"stealth\":true},\"sessionId\":\"s1\"}")
+        } else {
+            assert(req.starts_with("POST /wda/screen/stealth "))
+            assert(body_in == "{\"enabled\":false}")
+            send_json_resp(cfd, "200 OK", "{\"value\":{\"stealth\":false},\"sessionId\":\"s1\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v8_lock_and_stealth_default_observe_none_and_404_fallback" {
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("lock"))
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("stealth"))
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let total_reqs = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v8_lock_and_stealth(raw_lf, total_reqs)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. op="lock" defaults to observe="none" and emits button:"lock"
+            let l1_args = try { std.json.Value.parse("{\"op\":\"lock\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let l1 = t3_phone_mcp.bridge.act(mut client, l1_args)
+            assert(l1.image_b64.is_none())
+            assert(l1.text_json.contains("\"ok\":true"))
+            assert(l1.text_json.contains("\"locked\":true"))
+
+            // 2. op="button", button="lock" also defaults to observe="none"
+            let l2_args = try { std.json.Value.parse("{\"op\":\"button\",\"button\":\"lock\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let l2 = t3_phone_mcp.bridge.act(mut client, l2_args)
+            assert(l2.image_b64.is_none())
+            assert(l2.text_json.contains("\"ok\":true"))
+            assert(l2.text_json.contains("\"locked\":true"))
+
+            // 3. op="stealth" defaults to enabled:true and observe="none"
+            let s1_args = try { std.json.Value.parse("{\"op\":\"stealth\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let s1 = t3_phone_mcp.bridge.act(mut client, s1_args)
+            assert(s1.image_b64.is_none())
+            assert(s1.text_json.contains("\"ok\":true"))
+            assert(s1.text_json.contains("\"stealth\":true"))
+
+            // 4. op="stealth", enabled:false surfaces stealth:false from results array
+            let s2_args = try { std.json.Value.parse("{\"op\":\"stealth\",\"enabled\":false}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let s2 = t3_phone_mcp.bridge.act(mut client, s2_args)
+            assert(s2.image_b64.is_none())
+            assert(s2.text_json.contains("\"ok\":true"))
+            assert(s2.text_json.contains("\"stealth\":false"))
+
+            // 5. 404 fallback: lock -> POST /wda/pressButton {"name":"lock"}
+            let l3 = t3_phone_mcp.bridge.act(mut client, l1_args)
+            assert(!client.has_batch_endpoint)
+            assert(l3.image_b64.is_none())
+            assert(l3.text_json.contains("\"ok\":true"))
+            assert(l3.text_json.contains("\"locked\":true"))
+
+            // 6. 404 fallback: stealth true -> POST /wda/screen/stealth {"enabled":true}
+            let s3_args = try { std.json.Value.parse("{\"op\":\"stealth\",\"enabled\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let s3 = t3_phone_mcp.bridge.act(mut client, s3_args)
+            assert(s3.image_b64.is_none())
+            assert(s3.text_json.contains("\"ok\":true"))
+            assert(s3.text_json.contains("\"stealth\":true"))
+
+            // 7. 404 fallback: stealth false -> POST /wda/screen/stealth {"enabled":false}
+            let s4 = t3_phone_mcp.bridge.act(mut client, s2_args)
+            assert(s4.image_b64.is_none())
+            assert(s4.text_json.contains("\"ok\":true"))
+            assert(s4.text_json.contains("\"stealth\":false"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(total_reqs.load(.Acquire) == 8u64)
+    }
+}
+
+priv fn serve_v8_auto_heal_and_423_guard(
+    listen_fd: i32,
+    heal_hits: std.sync.Atomic<u64>,
+    obs_hits: std.sync.Atomic<u64>,
+    batch_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: GET /observe -> 500 "Automation mode not authorized"
+    // 1: POST /heal -> 200 {"authorized":true}
+    // 2: GET /observe -> 200 OK
+    // 3: POST /wda/batch (act) -> 500 "Automation mode not authorized"
+    // 4: POST /heal -> 200 {"healed":true}
+    // 5: POST /wda/batch (act) -> 200 OK
+    // 6: POST /wda/batch (batch) -> 500 "XCTDaemon not authorized"
+    // 7: POST /heal -> 200 {"authorized":false,"healed":false} (no retry!)
+    // 8: GET /observe -> 423 Locked (must NOT call /heal!)
+    // 9: POST /wda/batch (act) -> 423 Locked (must NOT call /heal!)
+    // 10: POST /wda/batch (batch) -> 423 Locked (must NOT call /heal!)
+    while served < 11u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if req.starts_with("POST /heal ") {
+            let h = heal_hits.fetch_add(1u64, .AcqRel)
+            if h == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"authorized\":true}")
+            } else if h == 1u64 {
+                send_json_resp(cfd, "200 OK", "{\"healed\":true}")
+            } else {
+                send_json_resp(cfd, "200 OK", "{\"authorized\":false,\"healed\":false}")
+            }
+        } else if req.starts_with("GET /observe") {
+            let o = obs_hits.fetch_add(1u64, .AcqRel)
+            if o == 0u64 {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Automation mode not authorized\"}")
+            } else if o == 1u64 {
+                send_json_resp(cfd, "200 OK", "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Ready\",\"c\":[100,200]}],\"jpeg_b64\":\"/9j/obs\"}")
+            } else {
+                send_json_resp(cfd, "423 Locked", "{\"error\":\"device_locked\",\"message\":\"Locked.\"}")
+            }
+        } else if req.starts_with("POST /wda/batch ") {
+            let b = batch_hits.fetch_add(1u64, .AcqRel)
+            if b == 0u64 {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"Automation mode not authorized\"}")
+            } else if b == 1u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Tapped\",\"c\":[100,200]}],\"jpeg_b64\":\"/9j/act\"}")
+            } else if b == 2u64 {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"XCTDaemon session error\"}")
+            } else {
+                send_json_resp(cfd, "423 Locked", "{\"error\":\"device_locked\",\"message\":\"Locked.\"}")
+            }
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v8_silent_one_shot_auto_heal_on_unauthorized_and_never_on_423" {
+    let locked_obs = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"httpStatus\":423,\"error\":\"not authorized\"}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(!t3_phone_mcp.bridge.is_unauthorized_wda_observation(locked_obs))
+
+    let ok_obs = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":true,\"ui\":\"automation mode not authorized\"}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(!t3_phone_mcp.bridge.is_unauthorized_wda_observation(ok_obs))
+
+    let img_obs = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"error\":\"not authorized\"}",
+        image_b64: .Some("/9j/abc"),
+        image_mime: "image/jpeg",
+    }
+    assert(!t3_phone_mcp.bridge.is_unauthorized_wda_observation(img_obs))
+
+    let unauth_obs = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"httpStatus\":500,\"error\":\"Automation mode not authorized\"}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(t3_phone_mcp.bridge.is_unauthorized_wda_observation(unauth_obs))
+
+    let wda_auth_false = t3_phone_mcp.bridge.Observation {
+        text_json: "{\"ok\":false,\"httpStatus\":500,\"wdaAuthorized\":false,\"error\":\"http 500\"}",
+        image_b64: .None,
+        image_mime: "image/jpeg",
+    }
+    assert(t3_phone_mcp.bridge.is_unauthorized_wda_observation(wda_auth_false))
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let heal_hits = std.sync.Atomic.new(0u64)
+        let obs_hits = std.sync.Atomic.new(0u64)
+        let batch_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v8_auto_heal_and_423_guard(raw_lf, heal_hits, obs_hits, batch_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. observe_with_wait heals once and retries
+            let o1 = t3_phone_mcp.bridge.observe_with_wait(mut client, "auto", 480i64, 0.55, "", 0i64)
+            assert(o1.image_b64 is .Some(b1) && b1 == "/9j/obs")
+            assert(o1.text_json.contains("Ready"))
+
+            // 2. act heals once (healed:true) and retries
+            let a_args = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":10,\"y\":20}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let a1 = t3_phone_mcp.bridge.act(mut client, a_args)
+            assert(a1.image_b64 is .Some(b2) && b2 == "/9j/act")
+            assert(a1.text_json.contains("Tapped"))
+
+            // 3. batch tries heal once, heal returns false -> NO retry, returns original error
+            let b_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let br1 = t3_phone_mcp.bridge.batch(mut client, b_args)
+            assert(br1.image_b64.is_none())
+            assert(br1.text_json.contains("XCTDaemon"))
+
+            // 4. 423 Locked NEVER calls /heal in observe, act, or batch
+            let o2 = t3_phone_mcp.bridge.observe_with_wait(mut client, "auto", 480i64, 0.55, "", 0i64)
+            assert(o2.text_json.contains("\"httpStatus\":423"))
+            let a2 = t3_phone_mcp.bridge.act(mut client, a_args)
+            assert(a2.text_json.contains("\"httpStatus\":423"))
+            let br2 = t3_phone_mcp.bridge.batch(mut client, b_args)
+            assert(br2.text_json.contains("\"httpStatus\":423"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(heal_hits.load(.Acquire) == 3u64)
+        assert(obs_hits.load(.Acquire) == 3u64)
+        assert(batch_hits.load(.Acquire) == 5u64)
+    }
+}
+
+test "v8_build_mirroring_doctor_json_states" {
+    let ready = t3_phone_mcp.bridge.build_mirroring_doctor_json(true, false, true)
+    assert(ready == "{\"ready\":true,\"awdlActive\":true,\"stealthMode\":false,\"appRunning\":true}")
+
+    let stealth_only = t3_phone_mcp.bridge.build_mirroring_doctor_json(true, true, false)
+    assert(stealth_only.contains("\"ready\":false"))
+    assert(stealth_only.contains("\"awdlActive\":true"))
+    assert(stealth_only.contains("\"stealthMode\":true"))
+    assert(stealth_only.contains("\"appRunning\":false"))
+    assert(stealth_only.contains("Stealth Mode"))
+    assert(stealth_only.contains("scripts/t3-phone-doctor.sh --fix"))
+
+    let awdl_down = t3_phone_mcp.bridge.build_mirroring_doctor_json(false, false, false)
+    assert(awdl_down.contains("\"ready\":false"))
+    assert(awdl_down.contains("\"awdlActive\":false"))
+    assert(awdl_down.contains("\"stealthMode\":false"))
+    assert(awdl_down.contains("awdl0"))
+    assert(awdl_down.contains("scripts/t3-phone-doctor.sh --fix"))
+
+    let both_bad = t3_phone_mcp.bridge.build_mirroring_doctor_json(false, true, true)
+    assert(both_bad.contains("\"ready\":false"))
+    assert(both_bad.contains("Stealth Mode"))
+    assert(both_bad.contains("awdl0"))
+    assert(both_bad.contains("scripts/t3-phone-doctor.sh --fix"))
+}
+
+test "v8_tools_schema_exposes_lock_stealth_and_enabled" {
+    let s = t3_phone_mcp.mcp.compact_tools_schema()
+    let parsed = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(parsed.is_array() && parsed.len() == 5u64)
+    assert(t3_phone_mcp.mcp.SERVER_VERSION == "5.0.0")
+
+    let saw_lock = false
+    let saw_stealth = false
+    let saw_enabled = false
+    let saw_button_lock = false
+    let saw_batch_ops = false
+
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        if parsed.at_view(i) is .Some(tool) {
+            let name = t3_phone_mcp.bridge.jstr(tool, "name") ?? ""
+            if tool.get_view("inputSchema") is .Some(schema) {
+                if schema.get_view("properties") is .Some(props) {
+                    if name == "phone_act" {
+                        if props.get_view("op") is .Some(op_prop) {
+                            let op_json = op_prop.encode()
+                            saw_lock = op_json.contains("\"lock\"")
+                            saw_stealth = op_json.contains("\"stealth\"")
+                        }
+                        saw_enabled = props.get_view("enabled").is_some()
+                        if props.get_view("button") is .Some(btn_prop) {
+                            let desc = t3_phone_mcp.bridge.jstr(btn_prop, "description") ?? ""
+                            saw_button_lock = desc.contains("lock")
+                        }
+                    } else if name == "phone_batch" {
+                        if props.get_view("steps") is .Some(st_prop) {
+                            let desc = t3_phone_mcp.bridge.jstr(st_prop, "description") ?? ""
+                            saw_batch_ops = desc.contains("lock") && desc.contains("stealth") && desc.contains("enabled")
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    assert(saw_lock)
+    assert(saw_stealth)
+    assert(saw_enabled)
+    assert(saw_button_lock)
+    assert(saw_batch_ops)
+}
+
+priv fn serve_v8_batch_partial_no_retry_and_wda_auth_fallback(
+    listen_fd: i32,
+    heal_hits: std.sync.Atomic<u64>,
+    batch_hits: std.sync.Atomic<u64>,
+    tap_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: POST /wda/batch -> 200 results[0].ok=true, results[1].ok=false (unauth) -> NO heal/retry
+    // 1: POST /wda/batch -> 200 executed:1 (unauth) -> NO heal/retry
+    // 2: POST /wda/batch -> 200 results[0].ok=false (unauth) -> heal + retry
+    // 3: POST /heal -> 200 {"authorized":true}
+    // 4: POST /wda/batch -> 200 OK
+    // 5: POST /wda/batch -> 404 (triggers sequential fallback)
+    // 6: POST /wda/tap/0 (step 0) -> 200 OK
+    // 7: POST /wda/tap/0 (step 1) -> 500 wdaAuthorized:false (unauth) -> NO heal/retry
+    // 8: POST /wda/tap/0 (step 0) -> 500 {"ok":false,"wdaAuthorized":false,"error":"session failed"} -> heal + retry
+    // 9: POST /heal -> 200 {"authorized":true}
+    // 10: POST /wda/tap/0 (retry step 0) -> 200 OK
+    // 11: POST /wda/tap/0 (act fallback) -> 500 {"ok":false,"wdaAuthorized":false,"error":"session failed"}
+    // 12: POST /heal -> 200 {"authorized":false,"healed":false} (returns original error with wdaAuthorized:false)
+    while served < 13u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if req.starts_with("POST /heal ") {
+            let h = heal_hits.fetch_add(1u64, .AcqRel)
+            if h < 2u64 {
+                send_json_resp(cfd, "200 OK", "{\"authorized\":true}")
+            } else {
+                send_json_resp(cfd, "200 OK", "{\"authorized\":false,\"healed\":false}")
+            }
+        } else if req.starts_with("POST /wda/batch ") {
+            let b = batch_hits.fetch_add(1u64, .AcqRel)
+            if b == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":false,\"results\":[{\"ok\":true,\"op\":\"tap\"},{\"ok\":false,\"error\":\"Automation mode not authorized\"}]}")
+            } else if b == 1u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":false,\"executed\":1,\"error\":\"Automation mode not authorized\"}")
+            } else if b == 2u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":false,\"results\":[{\"ok\":false,\"error\":\"Automation mode not authorized\"}]}")
+            } else if b == 3u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+            } else {
+                send_json_resp(cfd, "404 Not Found", "{\"error\":\"not found\"}")
+            }
+        } else if req.starts_with("POST /wda/tap/0 ") {
+            let t = tap_hits.fetch_add(1u64, .AcqRel)
+            if t == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+            } else if t == 1u64 {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"wdaAuthorized\":false,\"error\":\"Automation mode not authorized\"}")
+            } else if t == 2u64 {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"wdaAuthorized\":false,\"error\":\"session failed\"}")
+            } else if t == 3u64 {
+                send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+            } else {
+                send_json_resp(cfd, "500 Internal Server Error", "{\"ok\":false,\"wdaAuthorized\":false,\"error\":\"session failed\"}")
+            }
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "v8_batch_partial_failure_does_not_auto_heal_or_reexecute" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let heal_hits = std.sync.Atomic.new(0u64)
+        let batch_hits = std.sync.Atomic.new(0u64)
+        let tap_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_v8_batch_partial_no_retry_and_wda_auth_fallback(raw_lf, heal_hits, batch_hits, tap_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            let two_steps = try { std.json.Value.parse("{\"observe\":\"none\",\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20},{\"op\":\"tap\",\"x\":30,\"y\":40}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let one_step = try { std.json.Value.parse("{\"observe\":\"none\",\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let act_tap = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":10,\"y\":20,\"observe\":\"none\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+
+            // 1. Fused: step 0 ok:true, step 1 unauth -> MUST NOT call /heal or retry
+            let r1 = t3_phone_mcp.bridge.batch(mut client, two_steps)
+            assert(r1.text_json.contains("\"ok\":false"))
+            assert(r1.text_json.contains("\"executed\":1"))
+            assert(r1.text_json.contains("Automation mode not authorized"))
+            assert(heal_hits.load(.Acquire) == 0u64)
+            assert(batch_hits.load(.Acquire) == 1u64)
+
+            // 2. Fused: top-level executed:1, unauth -> MUST NOT call /heal or retry
+            let r2 = t3_phone_mcp.bridge.batch(mut client, two_steps)
+            assert(r2.text_json.contains("\"ok\":false"))
+            assert(r2.text_json.contains("\"executed\":1"))
+            assert(heal_hits.load(.Acquire) == 0u64)
+            assert(batch_hits.load(.Acquire) == 2u64)
+
+            // 3. Fused: step 0 failed with unauth -> heals once and retries
+            let r3 = t3_phone_mcp.bridge.batch(mut client, two_steps)
+            assert(r3.text_json.contains("\"ok\":true"))
+            assert(heal_hits.load(.Acquire) == 1u64)
+            assert(batch_hits.load(.Acquire) == 4u64)
+
+            // 4. Sequential 404 fallback: step 0 ok, step 1 fails unauth -> NO heal, NO re-execute step 0, preserves wdaAuthorized:false
+            let r4 = t3_phone_mcp.bridge.batch(mut client, two_steps)
+            assert(!client.has_batch_endpoint)
+            assert(r4.text_json.contains("\"ok\":false"))
+            assert(r4.text_json.contains("\"step\":1"))
+            assert(r4.text_json.contains("\"executed\":1"))
+            assert(r4.text_json.contains("\"wdaAuthorized\":false"))
+            assert(heal_hits.load(.Acquire) == 1u64)
+            assert(tap_hits.load(.Acquire) == 2u64)
+
+            // 5. Sequential 404 fallback: step 0 fails with wdaAuthorized:false only -> preserves it, heals once, retries
+            let r5 = t3_phone_mcp.bridge.batch(mut client, one_step)
+            assert(r5.text_json.contains("\"ok\":true"))
+            assert(heal_hits.load(.Acquire) == 2u64)
+            assert(tap_hits.load(.Acquire) == 4u64)
+
+            // 6. act fallback: heal returns false -> returned error JSON still preserves "wdaAuthorized":false
+            let r6 = t3_phone_mcp.bridge.act(mut client, act_tap)
+            assert(r6.text_json.contains("\"ok\":false"))
+            assert(r6.text_json.contains("\"wdaAuthorized\":false"))
+            assert(heal_hits.load(.Acquire) == 3u64)
+            assert(tap_hits.load(.Acquire) == 5u64)
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(heal_hits.load(.Acquire) == 3u64)
+        assert(batch_hits.load(.Acquire) == 5u64)
+        assert(tap_hits.load(.Acquire) == 5u64)
+    }
+}
