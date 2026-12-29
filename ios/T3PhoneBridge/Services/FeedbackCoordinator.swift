@@ -4,10 +4,11 @@ import UIKit
 import UserNotifications
 
 /// Tells the person what the agent is doing while another app is on screen: Live Activity for
-/// ongoing state, a banner when it is their turn, haptics for each action.
+/// ongoing state, a banner when it is their turn, one light tick when the agent starts.
 ///
-/// The controller calls `sync` on every status tick. This type decides what is worth surfacing, so
-/// an unchanged state costs nothing. Everything is session-scoped: `end()` leaves nothing running.
+/// The controller calls `sync` whenever something may have changed. This type decides what is worth
+/// surfacing, so an unchanged state costs nothing, and asks for `onRecheck` when it is deliberately
+/// holding something back. Everything is session-scoped: `end()` leaves nothing running.
 @MainActor
 final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     typealias ContentState = T3BridgeActivityAttributes.ContentState
@@ -52,8 +53,11 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
     @Published private(set) var bannersBlocked = false
     @Published private(set) var liveActivityBlocked = false
 
-    private let impact = UIImpactFeedbackGenerator(style: .light)
-    private let notice = UINotificationFeedbackGenerator()
+    /// Asks the controller for one fresh `sync` after this many seconds.
+    var onRecheck: ((TimeInterval) -> Void)?
+
+    private lazy var impact = UIImpactFeedbackGenerator(style: .light)
+    private lazy var notice = UINotificationFeedbackGenerator()
 
     private var activity: Activity<T3BridgeActivityAttributes>?
     private var activityWork: Task<Void, Never>?
@@ -62,7 +66,7 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
     private var lastRequestAt = Date.distantPast
     private var activityDismissed = false
 
-    private var lastActionEvent: UInt64 = 0
+    private var agentWasActive = false
     private var candidate: (key: String, since: Date)?
     private var handledKey = ""
     private var lastHandback: (phase: BridgePhase, summary: String, at: Date)?
@@ -87,8 +91,8 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
 
     // MARK: Session lifecycle
 
-    func begin(event: UInt64) {
-        lastActionEvent = event
+    func begin() {
+        agentWasActive = false
         candidate = nil
         handledKey = ""
         lastHandback = nil
@@ -99,10 +103,17 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
         if bannersEnabled { requestBannerPermission() }
     }
 
-    func sync(_ state: ContentState, event: UInt64) {
+    /// `agentPhase` is what the agent itself reports, which `state` hides while the phone is paused
+    /// or asleep. Being asked for something is worth a banner either way.
+    func sync(_ state: ContentState, agentPhase: BridgePhase, agentSummary: String, event: UInt64) {
         syncActivity(state)
-        syncActionHaptic(state, event: event)
-        syncAttention(state, event: event)
+        syncHeadsUp(state)
+        syncAttention(agentPhase, summary: agentSummary, event: event)
+    }
+
+    /// Waits until everything queued so far has reached the Live Activity.
+    func flush() async {
+        await activityWork?.value
     }
 
     func end() {
@@ -156,9 +167,13 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
         let now = Date()
         let sinceLast = now.timeIntervalSince(lastPushAt)
         let changed = lastPushed.map { !Self.looksSame($0, state) } ?? true
-        let urgent = lastPushed?.phase != state.phase && state.phase.wantsPerson
+        // Pausing must answer the finger that did it, and so must leaving a pause.
+        let urgent = lastPushed.map {
+            $0.phase != state.phase && (state.phase.wantsPerson || state.phase.isHeld || $0.phase.isHeld)
+        } ?? true
         guard sinceLast >= Timing.activityHeartbeat
                 || (changed && (urgent || sinceLast >= Timing.activityMinInterval)) else {
+            if changed { onRecheck?(Timing.activityMinInterval - sinceLast) }
             return
         }
         lastPushed = state
@@ -214,12 +229,12 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
         )
     }
 
-    /// RTT jitters constantly and the end date slides by fractions; neither deserves an update alone.
+    /// The end date slides by fractions, which does not deserve an update alone.
     private static func looksSame(_ a: ContentState, _ b: ContentState) -> Bool {
         let endsMatch: Bool
-        switch (a.sessionEndsAt, b.sessionEndsAt) {
+        switch (a.countdown, b.countdown) {
         case (nil, nil): endsMatch = true
-        case let (x?, y?): endsMatch = abs(x.timeIntervalSince(y)) < 2
+        case let (x?, y?): endsMatch = abs(x.upperBound.timeIntervalSince(y.upperBound)) < 2
         default: endsMatch = false
         }
         return a.phase == b.phase && a.summary == b.summary && a.action == b.action
@@ -246,8 +261,8 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
 
     // MARK: Attention
 
-    private func syncAttention(_ state: ContentState, event: UInt64) {
-        switch state.phase {
+    private func syncAttention(_ phase: BridgePhase, summary: String, event: UInt64) {
+        switch phase {
         case .authExpired:
             announceAuthExpired()
             candidate = nil
@@ -257,7 +272,7 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
         default:
             candidate = nil
             // Agent moved on, so an unread "your turn" is now false.
-            if state.phase == .cooking || state.phase == .acting, !handledKey.isEmpty {
+            if phase == .cooking || phase == .acting, !handledKey.isEmpty {
                 handledKey = ""
                 lastHandback = nil
                 removeBanner(Self.handbackID)
@@ -265,36 +280,41 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
             return
         }
 
-        let key = "\(state.phase.rawValue)#\(event)"
+        let key = "\(phase.rawValue)#\(event)"
         guard key != handledKey else { return }
         let now = Date()
         guard let candidate, candidate.key == key else {
             candidate = (key, now)
+            onRecheck?(Timing.attentionHold)
             return
         }
-        guard now.timeIntervalSince(candidate.since) >= Timing.attentionHold else { return }
+        let held = now.timeIntervalSince(candidate.since)
+        guard held >= Timing.attentionHold else {
+            onRecheck?(Timing.attentionHold - held)
+            return
+        }
 
         self.candidate = nil
         handledKey = key
-        if let last = lastHandback, last.phase == state.phase, last.summary == state.summary,
+        if let last = lastHandback, last.phase == phase, last.summary == summary,
            now.timeIntervalSince(last.at) < Timing.repeatWindow {
             return
         }
-        lastHandback = (state.phase, state.summary, now)
+        lastHandback = (phase, summary, now)
 
-        if state.phase == .needsUser {
+        if phase == .needsUser {
             buzz(.warning)
             postBanner(
                 id: Self.handbackID,
                 title: "T3 needs you",
-                body: state.summary.isEmpty ? "Check T3 Code" : state.summary
+                body: summary.isEmpty ? "Check T3 Code" : summary
             )
         } else {
             buzz(.success)
             postBanner(
                 id: Self.handbackID,
                 title: "Your turn",
-                body: state.summary.isEmpty ? "Ready in T3 Code" : state.summary
+                body: summary.isEmpty ? "Ready in T3 Code" : summary
             )
         }
     }
@@ -343,12 +363,12 @@ final class FeedbackCoordinator: NSObject, ObservableObject, UNUserNotificationC
 
     // MARK: Haptics (iOS plays these only while T3 Bridge is on screen)
 
-    private func syncActionHaptic(_ state: ContentState, event: UInt64) {
-        guard event != lastActionEvent else { return }
-        lastActionEvent = event
-        guard state.phase == .acting, canBuzz else { return }
+    /// One light tick when a quiet agent starts touching the phone, not one per action.
+    private func syncHeadsUp(_ state: ContentState) {
+        let active = state.phase == .acting || state.phase == .cooking
+        defer { agentWasActive = active }
+        guard state.phase == .acting, !agentWasActive, hapticsEnabled else { return }
         impact.impactOccurred()
-        impact.prepare()
     }
 
     private func buzz(_ type: UINotificationFeedbackGenerator.FeedbackType) {

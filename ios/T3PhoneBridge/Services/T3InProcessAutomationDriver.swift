@@ -6,7 +6,15 @@ import UIKit
 final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     static let interactiveAuthTimeout: TimeInterval = 65.0
 
+    /// Every synthesized event passes through here last, so a pause also stops a multi-step
+    /// request that was already running when the person took over.
+    private let gate: AgentGate
+
     private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
+
+    init(gate: AgentGate) {
+        self.gate = gate
+    }
 
     var isReady: Bool {
         T3InProcessAutomation.isSessionOpen()
@@ -188,6 +196,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func tap(x: Double, y: Double, duration: Double) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.synthesizeTap(at: CGPoint(x: x, y: y), duration: duration) { error in
                 if let error {
@@ -200,6 +209,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.synthesizeSwipe(
                 from: CGPoint(x: fromX, y: fromY),
@@ -274,6 +284,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func pressButton(name: String) async throws {
+        try gate.check()
         let lower = name.lowercased()
         let page: UInt = 0x0C
         let usage: UInt
@@ -297,7 +308,18 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         }
     }
 
+    /// testmanagerd cannot be interrupted mid-string, so long text goes out in one-second pieces.
     func typeText(_ text: String, frequency: Int) async throws {
+        var rest = Substring(text)
+        repeat {
+            try gate.check()
+            let piece = rest.prefix(max(20, frequency))
+            rest = rest.dropFirst(piece.count)
+            try await sendText(String(piece), frequency: frequency)
+        } while !rest.isEmpty
+    }
+
+    private func sendText(_ text: String, frequency: Int) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.sendText(text, maximumFrequency: UInt(max(1, frequency))) { error in
                 if let error {
@@ -310,6 +332,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func launchApp(bundleID: String) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.launchApp(withBundleID: bundleID) { error in
                 if let error {
@@ -322,6 +345,7 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func activateApp(bundleID: String) async throws {
+        try gate.check()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.activateApp(withBundleID: bundleID) { error in
                 if let error {

@@ -343,15 +343,14 @@ struct StoredAuthSession: Codable, Equatable {
         return now.addingTimeInterval(leeway) >= exp
     }
 
-    func needsRefresh(at now: Date = Date(), fraction: Double = 0.75) -> Bool {
-        let ttl: TimeInterval
-        if let exp = expirationDate {
-            ttl = exp.timeIntervalSince(issuedAt)
-        } else {
-            ttl = BridgeDefaults.sessionDurationSeconds
-        }
-        guard ttl > 60 else { return true }
-        return now.timeIntervalSince(issuedAt) >= ttl * fraction
+    /// When the lease is old enough to renew proactively.
+    var refreshDueDate: Date {
+        let ttl = expirationDate?.timeIntervalSince(issuedAt) ?? BridgeDefaults.sessionDurationSeconds
+        return ttl > 60 ? issuedAt.addingTimeInterval(ttl * 0.75) : issuedAt
+    }
+
+    func needsRefresh(at now: Date = Date()) -> Bool {
+        now >= refreshDueDate
     }
 }
 
@@ -362,4 +361,86 @@ enum ControlAccess: Equatable {
     /// testmanagerd refused this process (error 41). One tap fixes it.
     case needsAuthorization
     case ready
+}
+
+/// Why the agent may not touch the phone right now. Reading the screen stays allowed.
+enum AgentHold: Error, Equatable {
+    /// "My Turn": the person paused the session.
+    case paused
+    /// The phone is locked.
+    case locked
+
+    var code: String {
+        switch self {
+        case .paused: return "paused_by_user"
+        case .locked: return "device_locked"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .paused: return "The user paused control. Wait until they resume."
+        case .locked: return "The phone is locked. Wait until the user unlocks it."
+        }
+    }
+
+    /// `state` in `GET /status` and `GET /wda/locked`.
+    var state: String {
+        switch self {
+        case .paused: return "paused"
+        case .locked: return "sleeping"
+        }
+    }
+}
+
+/// The one place that decides whether agent input may reach the phone. Written on the main actor
+/// and read from the WDA queue immediately before every synthesized event.
+final class AgentGate: @unchecked Sendable {
+    struct Snapshot: Equatable {
+        var isPaused = false
+        var isLocked = false
+
+        /// Unlocking comes first, so a phone that is both reports locked.
+        var hold: AgentHold? {
+            if isLocked { return .locked }
+            return isPaused ? .paused : nil
+        }
+    }
+
+    private let lock = NSLock()
+    private var current = Snapshot()
+
+    var snapshot: Snapshot {
+        lock.withLock { current }
+    }
+
+    /// Both flags change together, so waking into Paused never opens a gap for the agent.
+    func set(isPaused: Bool, isLocked: Bool) {
+        lock.withLock { current = Snapshot(isPaused: isPaused, isLocked: isLocked) }
+    }
+
+    func check() throws {
+        if let hold = snapshot.hold { throw hold }
+    }
+}
+
+/// How long a locked phone keeps its session before turning itself off.
+enum LockAutoOff: Int, CaseIterable, Identifiable {
+    case fiveMinutes = 300
+    case tenMinutes = 600
+    case off = 0
+
+    var id: Int { rawValue }
+
+    var interval: TimeInterval? {
+        self == .off ? nil : TimeInterval(rawValue)
+    }
+
+    var label: String {
+        switch self {
+        case .fiveMinutes: return "5 min"
+        case .tenMinutes: return "10 min"
+        case .off: return "Off"
+        }
+    }
 }

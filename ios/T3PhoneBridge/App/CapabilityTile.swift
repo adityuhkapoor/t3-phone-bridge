@@ -67,27 +67,28 @@ enum T3Surface {
     static let tile = RoundedRectangle(cornerRadius: 24, style: .continuous)
 }
 
-/// Full-width pill. Filled white invites; tinted stays quiet until wanted.
+/// Full-width pill. Filled white invites; a tint stays quiet until wanted.
 struct PrimaryPill: View {
     let title: String
     let symbol: String
-    var quiet = false
+    var tint: Color?
     var busy = false
 
     var body: some View {
         HStack(spacing: 9) {
             if busy {
-                ProgressView().tint(quiet ? .white : .black)
+                ProgressView().tint(tint ?? .black)
             } else {
                 Image(systemName: symbol)
+                    .contentTransition(.symbolEffect(.replace))
             }
             Text(title)
         }
         .font(.headline)
-        .foregroundStyle(quiet ? T3Palette.coral : .black)
+        .foregroundStyle(tint ?? .black)
         .frame(maxWidth: .infinity)
         .frame(height: 58)
-        .background(quiet ? AnyShapeStyle(T3Palette.coral.opacity(0.16)) : AnyShapeStyle(.white), in: Capsule())
+        .background(tint?.opacity(0.16) ?? .white, in: Capsule())
         .contentShape(Capsule())
     }
 }

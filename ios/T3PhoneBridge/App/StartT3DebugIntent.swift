@@ -37,6 +37,15 @@ struct T3BridgeShortcutsProvider: AppShortcutsProvider {
             systemImageName: "antenna.radiowaves.left.and.right"
         )
         AppShortcut(
+            intent: TogglePauseBridgeIntent(),
+            phrases: [
+                "Pause \(.applicationName)",
+                "Resume \(.applicationName)"
+            ],
+            shortTitle: "Pause or Resume",
+            systemImageName: "playpause.fill"
+        )
+        AppShortcut(
             intent: StopT3DebugIntent(),
             phrases: [
                 "Stop T3 Debug with \(.applicationName)",

@@ -61,6 +61,13 @@ private actor InProcessHealCoordinator {
     }
 }
 
+enum WDAActivity {
+    /// The core's own periodic `/status` check.
+    case heartbeat
+    case requestBegan
+    case requestFinished
+}
+
 private enum WDAResponse {
     case json(Int, [String: Any])
     case binary(Int, String, Data)
@@ -79,8 +86,11 @@ private struct CachedElementRef {
 final class InProcessWDAServer {
     private let port: UInt16
     private let driver: InProcessAutomationDriverProtocol
+    private let gate: AgentGate
     private let queue = DispatchQueue(label: "dev.t3bridge.inprocess-wda", qos: .userInteractive)
     private var listener: NWListener?
+    /// Touched only on `queue`. Cancelling a listener leaves its accepted connections open.
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var activeSessionID = "t3-inproc-1"
     private let sessionLock = NSLock()
     private let elementsLock = NSLock()
@@ -89,10 +99,15 @@ final class InProcessWDAServer {
     private let healCoordinator = InProcessHealCoordinator()
     var onPrepareHeal: (@Sendable () async -> Void)?
     var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
+    /// Called on arbitrary threads for every request, which is how the app learns that something
+    /// happened without polling: the core checks `/status` every few seconds, and every agent action
+    /// arrives here right after the gateway announced it.
+    var onActivity: (@Sendable (WDAActivity) -> Void)?
 
-    init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol) {
+    init(port: UInt16 = BridgeDefaults.wdaPort, driver: InProcessAutomationDriverProtocol, gate: AgentGate) {
         self.port = port
         self.driver = driver
+        self.gate = gate
     }
 
     var isListening: Bool {
@@ -131,6 +146,11 @@ final class InProcessWDAServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        // Off means off: a kept-alive connection must not reach the phone after the session.
+        queue.async { [self] in
+            connections.values.forEach { $0.cancel() }
+            connections = [:]
+        }
     }
 
     private func currentSessionID() -> String {
@@ -140,6 +160,14 @@ final class InProcessWDAServer {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        connections[id] = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed: self?.connections[id] = nil
+            default: break
+            }
+        }
         connection.start(queue: queue)
         readRequest(connection: connection, buffer: Data())
     }
@@ -183,7 +211,10 @@ final class InProcessWDAServer {
                     let keepAlive = !isComplete && (isHTTP10 ? connHeader.contains("keep-alive") : !connHeader.contains("close"))
 
                     Task {
+                        let isHeartbeat = method == "GET" && path == "/status"
+                        if !isHeartbeat { self.onActivity?(.requestBegan) }
                         let response = await self.route(method: method, path: path, query: query, body: body)
+                        self.onActivity?(isHeartbeat ? .heartbeat : .requestFinished)
                         self.sendResponse(
                             connection: connection,
                             response: response,
@@ -229,6 +260,7 @@ final class InProcessWDAServer {
         case 400: reason = "Bad Request"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 423: reason = "Locked"
         case 503: reason = "Service Unavailable"
         default: reason = "Internal Server Error"
         }
@@ -268,6 +300,24 @@ final class InProcessWDAServer {
                 "message": message
             ]
         ])
+    }
+
+    private func held(_ hold: AgentHold) -> WDAResponse {
+        .json(423, ["error": hold.code, "message": hold.message])
+    }
+
+    /// Requests that would move something on screen. `/wda/batch` decides step by step.
+    private static func isMutating(method: String, path: String) -> Bool {
+        guard method == "POST" else { return false }
+        return path == "/actions"
+            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/"]
+                .contains(where: path.hasPrefix)
+    }
+
+    private static let passiveBatchOps: Set<String> = ["wait", "wait_settled"]
+
+    private static func batchOp(_ step: [String: Any]) -> String {
+        ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
     }
 
     private func decodeJSON(_ data: Data) -> [String: Any] {
@@ -484,13 +534,21 @@ final class InProcessWDAServer {
         let json = decodeJSON(body)
         let qParams = parseQuery(query)
 
+        // Answer before any driver work. The driver checks again right before each event.
+        if Self.isMutating(method: method, path: normalizedPath), let hold = gate.snapshot.hold {
+            return held(hold)
+        }
+
         do {
             switch (method, normalizedPath) {
             case ("GET", "/status"):
                 let size = driver.windowSizePoints()
                 let authorized = driver.isAuthorized
                 let ready = driver.isReady && authorized
-                let stateStr = ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready")
+                let gateState = gate.snapshot
+                // `ready` keeps describing the driver, so a pause never looks like something to heal.
+                let stateStr = gateState.hold?.state
+                    ?? (ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready"))
                 var statusPayload = diagnosticFields()
                 statusPayload["ready"] = ready
                 statusPayload["inProcess"] = true
@@ -498,6 +556,8 @@ final class InProcessWDAServer {
                 statusPayload["authorized"] = authorized
                 statusPayload["authProbed"] = driver.hasProbedAuthorization
                 statusPayload["state"] = stateStr
+                statusPayload["paused"] = gateState.isPaused
+                statusPayload["locked"] = gateState.isLocked
                 statusPayload["os"] = [
                     "name": "iOS",
                     "version": UIDevice.current.systemVersion
@@ -651,8 +711,13 @@ final class InProcessWDAServer {
                 return ok(NSNull(), sessionId: sid)
 
             case ("POST", "/wda/batch"):
+                let steps = (json["steps"] as? [[String: Any]]) ?? []
+                if let hold = gate.snapshot.hold,
+                   steps.contains(where: { !Self.passiveBatchOps.contains(Self.batchOp($0)) }) {
+                    return held(hold)
+                }
                 try await driver.ensureSession()
-                return await handleBatch(json: json)
+                return await handleBatch(json: json, steps: steps)
 
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
@@ -754,11 +819,20 @@ final class InProcessWDAServer {
                 return .json(code, obj)
 
             case ("GET", "/wda/locked"):
-                return ok(false, sessionId: sid)
+                let gateState = gate.snapshot
+                return .json(200, [
+                    "sessionId": sid,
+                    "value": gateState.isLocked,
+                    "locked": gateState.isLocked,
+                    "paused": gateState.isPaused,
+                    "state": gateState.hold?.state ?? "success"
+                ])
 
             default:
                 return fail(404, error: "unknown command", message: "\(method) \(path)")
             }
+        } catch let hold as AgentHold {
+            return held(hold)
         } catch {
             let nsErr = error as NSError
             if nsErr.domain == "XCTDaemonErrorDomain" && nsErr.code == 41 {
@@ -776,9 +850,8 @@ final class InProcessWDAServer {
         }
     }
 
-    private func handleBatch(json: [String: Any]) async -> WDAResponse {
+    private func handleBatch(json: [String: Any], steps: [[String: Any]]) async -> WDAResponse {
         let batchStart = CFAbsoluteTimeGetCurrent()
-        let steps = (json["steps"] as? [[String: Any]]) ?? []
         let continueOnError = (json["continueOnError"] as? Bool) ?? false
 
         var results: [[String: Any]] = []
@@ -787,7 +860,7 @@ final class InProcessWDAServer {
 
         for (idx, step) in steps.enumerated() {
             let stepStart = CFAbsoluteTimeGetCurrent()
-            let op = ((step["op"] as? String) ?? (step["action"] as? String) ?? (step["type"] as? String) ?? "").lowercased()
+            let op = Self.batchOp(step)
             var stepEntry: [String: Any] = ["i": idx, "op": op]
 
             do {
@@ -897,6 +970,12 @@ final class InProcessWDAServer {
                 default:
                     throw InProcessWDAError(message: "Unsupported batch op '\(op)'")
                 }
+            } catch let hold as AgentHold {
+                // Taken over mid-batch: `continueOnError` must not talk past the person.
+                stepEntry["ok"] = false
+                stepEntry["error"] = hold.code
+                results.append(stepEntry)
+                return .json(423, ["error": hold.code, "message": hold.message, "results": results])
             } catch {
                 allOK = false
                 stepEntry["ok"] = false

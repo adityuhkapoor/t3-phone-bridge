@@ -27,6 +27,13 @@ final class BridgeController: ObservableObject {
     @Published private(set) var summary = ""
     @Published private(set) var control: ControlAccess = .off
     @Published private(set) var leaseEndsAt: Date?
+    /// "My Turn": the session stays connected but the agent cannot touch anything.
+    @Published private(set) var isPaused = false
+    /// "Sleeping": the phone is locked. Wakes by itself or turns off, see `deviceDidUnlock`.
+    @Published private(set) var isDeviceLocked = false
+    @Published var lockAutoOff: LockAutoOff {
+        didSet { UserDefaults.standard.set(lockAutoOff.rawValue, forKey: Self.lockAutoOffKey) }
+    }
     @Published private(set) var isAuthorizing = false
     @Published private(set) var bannerMessage: String?
     @Published private(set) var ddiPresent = false
@@ -39,20 +46,43 @@ final class BridgeController: ObservableObject {
     private static let gatewayURLKey = "t3bridge.gatewayBaseURL"
     private static let runnerIDKey = "t3bridge.runnerBundleID"
     private static let profilesKey = "t3bridge.gatewayProfiles"
+    private static let lockAutoOffKey = "t3bridge.lockAutoOff"
     /// How long a session waits for a Passkey before it shuts itself down.
     private static let authPauseLimit: TimeInterval = 10 * 60
+    /// A shorter lock is a dimmed screen or a stray button press. Anything longer means the person
+    /// may come back to do something of their own, so the agent waits for an explicit Resume.
+    private static let briefLock: TimeInterval = 60
+    /// The core checks in every 5 s. Longer silence means it stopped on its own.
+    private static let coreSilenceLimit: TimeInterval = 12
+    /// Follows a connection change closely, then leaves the rest to the core's own check-ins.
+    private static let settleDelays: [TimeInterval] = [0.25, 0.5, 0.75, 1, 2]
 
     private let authManager = PasskeyAuthManager()
     private let pairingStore = KeychainPairingStore()
     private let audioKeepAlive = SilentAudioKeepAlive()
     private let ingestServer = FrameIngestServer()
-    private let inProcessDriver = T3InProcessAutomationDriver()
-    private lazy var inProcessWDA = InProcessWDAServer(port: BridgeDefaults.wdaPort, driver: inProcessDriver)
+    private let gate = AgentGate()
+    private let inProcessDriver: T3InProcessAutomationDriver
+    private let inProcessWDA: InProcessWDAServer
     private let core: BridgeCoreProtocol
 
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "dev.t3bridge.nwpath", qos: .userInitiated)
-    private var statusTimer: Timer?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private let inbox = ActivityInbox()
+
+    /// Moments at which something will have changed without anyone telling us. One timer serves all
+    /// of them, armed for the earliest and otherwise silent.
+    private enum Wake { case settle, followUp, feedback, auth, coreSilence }
+    private var wakes: [Wake: Date] = [:]
+    private var wakeTimer: DispatchSourceTimer?
+    private var settleAttempt = 0
+
+    private var lockedAt: Date?
+    private var autoOffAt: Date?
+    private var autoOffWork: DispatchWorkItem?
+    /// `phase` before a pause or lock covers it.
+    private var agentPhase: BridgePhase = .offline
     private var expiryDate: Date?
     private var sessionStartedAt: Date?
     private var reconnectingSince: Date?
@@ -72,6 +102,11 @@ final class BridgeController: ObservableObject {
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
         self.usesRealRustCore = core.usesRealRustCore
+        let driver = T3InProcessAutomationDriver(gate: gate)
+        self.inProcessDriver = driver
+        self.inProcessWDA = InProcessWDAServer(port: BridgeDefaults.wdaPort, driver: driver, gate: gate)
+        self.lockAutoOff = (UserDefaults.standard.object(forKey: Self.lockAutoOffKey) as? Int)
+            .flatMap(LockAutoOff.init) ?? .tenMinutes
 
         let savedGateway = UserDefaults.standard.string(forKey: Self.gatewayURLKey) ?? ""
         self.gatewayBaseURL = savedGateway.isEmpty ? BridgeDefaults.defaultGatewayHTTPS : savedGateway
@@ -97,7 +132,7 @@ final class BridgeController: ObservableObject {
                 tsMs: event.tsMs
             )
             Task { @MainActor in
-                self.broadcastLive = true
+                if !self.broadcastLive { self.broadcastLive = true }
             }
         }
         ingestServer.onBroadcastStopped = { [weak self] in
@@ -111,6 +146,19 @@ final class BridgeController: ObservableObject {
         inProcessWDA.onHealComplete = { [weak self] authorized, errorMessage in
             await self?.finishRemoteHeal(authorized: authorized, errorMessage: errorMessage)
         }
+        inProcessWDA.onActivity = { [weak self, inbox] activity in
+            guard inbox.post(activity) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.handleActivity() }
+            }
+        }
+        feedback.onRecheck = { [weak self] delay in
+            guard let self else { return }
+            // Two things can be held back at once; the later one asks again.
+            let due = Date().addingTimeInterval(max(0.05, delay))
+            self.wake(.feedback, at: self.wakes[.feedback].map { min($0, due) } ?? due)
+        }
+        observeLifecycle()
 
         importDroppedPairingIfPresent()
         hasPairingFile = pairingStore.hasStoredPairing()
@@ -547,6 +595,109 @@ final class BridgeController: ObservableObject {
             .contains(where: lower.contains)
     }
 
+    // MARK: Pause, lock, and Auto-Off
+
+    /// Returns false when there is no session to pause.
+    @discardableResult
+    func togglePause() -> Bool {
+        guard isSessionActive else { return false }
+        isPaused.toggle()
+        syncGate()
+        refresh()
+        return true
+    }
+
+    /// The gate changes before any UI does, so the agent is stopped by the time anyone sees it.
+    private func syncGate() {
+        gate.set(isPaused: isPaused, isLocked: isDeviceLocked)
+    }
+
+    private func deviceDidLock() {
+        guard !isDeviceLocked else { return }
+        isDeviceLocked = true
+        syncGate()
+        beginSleep()
+        refresh()
+    }
+
+    private func beginSleep() {
+        guard isSessionActive else { return }
+        let now = Date()
+        lockedAt = now
+        guard let limit = lockAutoOff.interval else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isDeviceLocked else { return }
+                self.stopSession()
+            }
+        }
+        autoOffWork = work
+        autoOffAt = now.addingTimeInterval(limit)
+        // Wall clock, so time the CPU spends asleep counts too.
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + limit, execute: work)
+    }
+
+    private func deviceDidUnlock() {
+        guard isDeviceLocked else { return }
+        let away = lockedAt.map { Date().timeIntervalSince($0) } ?? 0
+        cancelAutoOff()
+        isDeviceLocked = false
+        if isSessionActive {
+            if let limit = lockAutoOff.interval, away >= limit {
+                // Unlocked in the same instant Auto-Off was due.
+                stopSession()
+                return
+            }
+            // A clock that moved backwards tells us nothing, so take the careful branch.
+            if away < 0 || away >= Self.briefLock { isPaused = true }
+        }
+        syncGate()
+        refresh()
+    }
+
+    private func cancelAutoOff() {
+        autoOffWork?.cancel()
+        autoOffWork = nil
+        autoOffAt = nil
+        lockedAt = nil
+    }
+
+    private func observeLifecycle() {
+        observe(UIApplication.protectedDataWillBecomeUnavailableNotification) { $0.deviceDidLock() }
+        observe(UIApplication.protectedDataDidBecomeAvailableNotification) { $0.deviceDidUnlock() }
+        observe(UIApplication.didBecomeActiveNotification) { controller in
+            // On screen and still marked asleep means an unlock went missing.
+            if UIApplication.shared.isProtectedDataAvailable { controller.deviceDidUnlock() }
+            controller.refresh()
+        }
+        observe(UIApplication.didEnterBackgroundNotification) { $0.updateIdleTimer() }
+        observe(UIScreen.capturedDidChangeNotification) { controller in
+            controller.refresh()
+            // Frames still in flight can outlive the capture by a moment.
+            controller.wake(.followUp, after: 3.2)
+        }
+    }
+
+    private func observe(_ name: Notification.Name, _ handler: @escaping @MainActor (BridgeController) -> Void) {
+        lifecycleObservers.append(
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    handler(self)
+                }
+            }
+        )
+    }
+
+    /// Only a foreground app may hold the screen on, and only while the agent may use the phone.
+    private func updateIdleTimer() {
+        let keepAwake = isSessionActive && authPausedAt == nil && gate.snapshot.hold == nil
+            && UIApplication.shared.applicationState != .background
+        if UIApplication.shared.isIdleTimerDisabled != keepAwake {
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+    }
+
     // MARK: Session
 
     func startSession() async {
@@ -573,6 +724,9 @@ final class BridgeController: ObservableObject {
                 let pairingURL = try await pairingStore.unlockAndMaterializePairing()
                 pairingPath = pairingURL.path
             }
+
+            isDeviceLocked = !UIApplication.shared.isProtectedDataAvailable
+            syncGate()
 
             // Start in-process WDA server on 127.0.0.1:8100 and authorize UI testing up front.
             // testmanagerd clears automation-enabled on app exit, so a fresh session starts
@@ -629,10 +783,9 @@ final class BridgeController: ObservableObject {
             sessionStartedAt = Date()
             setLease(validAuth)
             startPathMonitor()
-            status = core.statusSnapshot()
-            feedback.begin(event: status.agentEventID)
-            updatePresentation()
-            startPolling()
+            feedback.begin()
+            if isDeviceLocked { beginSleep() }
+            refresh()
         } catch PasskeyAuthError.cancelled {
             stopSession()
         } catch {
@@ -642,8 +795,7 @@ final class BridgeController: ObservableObject {
     }
 
     func stopSession() {
-        statusTimer?.invalidate()
-        statusTimer = nil
+        cancelWakes()
         stopPathMonitor()
         expiryDate = nil
         leaseEndsAt = nil
@@ -654,6 +806,9 @@ final class BridgeController: ObservableObject {
         lastRefreshAttempt = .distantPast
         lastControlAuthError = nil
         broadcastLive = false
+        isPaused = false
+        cancelAutoOff()
+        syncGate()
 
         _ = core.stopSession()
         inProcessWDA.stop()
@@ -722,7 +877,9 @@ final class BridgeController: ObservableObject {
                 if cameBack {
                     self?.lastRefreshAttempt = .distantPast
                     self?.refreshFailures = 0
+                    self?.settleAttempt = 0
                 }
+                self?.refresh()
             }
         }
         monitor.start(queue: pathQueue)
@@ -744,19 +901,90 @@ final class BridgeController: ObservableObject {
         return parts.isEmpty ? "Online" : parts.joined(separator: " ")
     }
 
-    private func startPolling() {
-        statusTimer?.invalidate()
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.tick()
+    // MARK: Events
+
+    /// Drains whatever the WDA server saw since the last visit.
+    private func handleActivity() {
+        let sawFinishedRequest = inbox.drain()
+        guard isSessionActive else { return }
+        refresh()
+        // The gateway reports what follows an action only after it has our response.
+        if sawFinishedRequest { wake(.followUp, after: 1) }
+    }
+
+    private func wake(_ kind: Wake, after delay: TimeInterval) {
+        wake(kind, at: Date().addingTimeInterval(max(0.05, delay)))
+    }
+
+    private func wake(_ kind: Wake, at date: Date?) {
+        guard isSessionActive else { return }
+        wakes[kind] = date
+        armWakeTimer()
+    }
+
+    private func armWakeTimer() {
+        guard let next = wakes.values.min() else { return }
+        let timer: DispatchSourceTimer
+        if let wakeTimer {
+            timer = wakeTimer
+        } else {
+            timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.wakeTimerFired() }
             }
+            timer.activate()
+            wakeTimer = timer
+        }
+        timer.schedule(wallDeadline: .now() + max(0.05, next.timeIntervalSinceNow), leeway: .milliseconds(50))
+    }
+
+    private func wakeTimerFired() {
+        // Within the timer's leeway counts as due.
+        let now = Date().addingTimeInterval(0.05)
+        wakes = wakes.filter { $0.value > now }
+        refresh()
+        armWakeTimer()
+    }
+
+    private func cancelWakes() {
+        wakeTimer?.cancel()
+        wakeTimer = nil
+        wakes = [:]
+        settleAttempt = 0
+    }
+
+    /// Schedules the next look, for the few things that change without an event.
+    private func planWakes() {
+        guard isSessionActive else { return }
+        wake(.coreSilence, after: Self.coreSilenceLimit)
+
+        if let authPausedAt {
+            wake(.auth, at: authPausedAt.addingTimeInterval(Self.authPauseLimit + 0.5))
+        } else {
+            // Once overdue, retries ride on the core's check-ins.
+            wake(.auth, at: authSession.map(\.refreshDueDate).flatMap { $0 > Date() ? $0 : nil })
+        }
+
+        switch status.parsedState {
+        case .connecting, .mountingDDI, .launchingWDA, .idle, .reconnecting, .authExpired:
+            guard wakes[.settle] == nil, settleAttempt < Self.settleDelays.count else { return }
+            wake(.settle, after: Self.settleDelays[settleAttempt])
+            settleAttempt += 1
+        default:
+            wake(.settle, at: nil)
+            settleAttempt = 0
         }
     }
 
-    private func tick() {
+    /// Reads the core once and brings everything in line with it. Runs only when something happened.
+    private func refresh() {
         guard isSessionActive else { return }
+        // Stopping mid-way clears every wake, and `planWakes` then has nothing to do.
+        defer { planWakes() }
         audioKeepAlive.ensureRunning()
-        let next = core.statusSnapshot()
+        var next = core.statusSnapshot()
+        // Nothing shows uptime, so its ticking must not redraw the UI.
+        next.uptimeSec = status.uptimeSec
         if next != status { status = next }
         trackBroadcast()
 
@@ -802,7 +1030,10 @@ final class BridgeController: ObservableObject {
     // MARK: Presentation
 
     private func updatePresentation() {
-        let nextPhase = resolvePhase()
+        updateIdleTimer()
+        agentPhase = resolveAgentPhase()
+        let agentSummary = Self.tidy(agentLine(for: agentPhase))
+        let nextPhase = covered(agentPhase)
         if nextPhase != phase { phase = nextPhase }
         let nextControl = resolveControl()
         if nextControl != control { control = nextControl }
@@ -818,7 +1049,7 @@ final class BridgeController: ObservableObject {
                 bannerMessage = actionable
             }
         }
-        let nextSummary = Self.tidy(agentLine(for: nextPhase))
+        let nextSummary = nextPhase == agentPhase ? agentSummary : ""
         if nextSummary != summary { summary = nextSummary }
 
         guard isSessionActive else { return }
@@ -828,14 +1059,37 @@ final class BridgeController: ObservableObject {
                 summary: summary,
                 action: phase == .acting ? status.agentAction : "",
                 wdaReady: control == .ready,
-                rttMs: status.wsConnected ? status.rttMs : nil,
-                sessionEndsAt: leaseEndsAt.flatMap { $0 > Date() ? $0 : nil }
+                countdown: countdown(for: phase)
             ),
+            agentPhase: agentPhase,
+            agentSummary: agentSummary,
             event: status.agentEventID
         )
     }
 
-    private func resolvePhase() -> BridgePhase {
+    /// Whatever ends the session first: Auto-Off while asleep, the sign-in lease otherwise.
+    private func countdown(for phase: BridgePhase) -> ClosedRange<Date>? {
+        if phase == .sleeping, let lockedAt, let autoOffAt, autoOffAt > Date() {
+            return lockedAt...autoOffAt
+        }
+        guard let leaseEndsAt, leaseEndsAt > Date() else { return nil }
+        return leaseEndsAt.addingTimeInterval(-leaseDuration)...leaseEndsAt
+    }
+
+    /// A pause or lock outranks anything the agent reports, but not a session that needs sign-in.
+    private func covered(_ phase: BridgePhase) -> BridgePhase {
+        switch phase {
+        case .offline, .authExpired: return phase
+        default:
+            switch gate.snapshot.hold {
+            case .locked: return .sleeping
+            case .paused: return .paused
+            case nil: return phase
+            }
+        }
+    }
+
+    private func resolveAgentPhase() -> BridgePhase {
         if authPausedAt != nil { return .authExpired }
         guard isSessionActive else { return authLapsed ? .authExpired : .offline }
 
@@ -845,7 +1099,7 @@ final class BridgeController: ObservableObject {
             let since = reconnectingSince ?? Date()
             reconnectingSince = since
             if Date().timeIntervalSince(since) >= 1 { return .reconnecting }
-            return phase == .offline ? .connecting : phase
+            return agentPhase == .offline ? .connecting : agentPhase
         case .connecting, .mountingDDI, .launchingWDA, .idle:
             reconnectingSince = nil
             return .connecting
@@ -901,5 +1155,32 @@ final class BridgeController: ObservableObject {
             return String(format: "%.0f KB", Double(bytes) / 1024.0)
         }
         return "\(bytes) B"
+    }
+}
+
+/// Collapses a burst of WDA requests into one main-thread visit.
+private final class ActivityInbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    private var sawFinishedRequest = false
+
+    /// Returns true when the caller has to schedule the visit.
+    func post(_ activity: WDAActivity) -> Bool {
+        lock.withLock {
+            if activity == .requestFinished { sawFinishedRequest = true }
+            defer { pending = true }
+            return !pending
+        }
+    }
+
+    /// Returns whether an agent request finished since the last visit.
+    func drain() -> Bool {
+        lock.withLock {
+            defer {
+                pending = false
+                sawFinishedRequest = false
+            }
+            return sawFinishedRequest
+        }
     }
 }
