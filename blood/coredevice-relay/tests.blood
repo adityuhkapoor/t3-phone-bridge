@@ -1,0 +1,25 @@
+namespace t3_coredevice_relay.tests
+
+test "dns_name_roundtrip_and_query" {
+    let pkt = t3_coredevice_relay.mdns.build_query(0x1234u16, "_remotepairing._tcp.local", 12u16)
+    let v = pkt.view_of()
+    assert(v.len > 12u64)
+    assert(v[0u64] == 0x12u8)
+    assert(v[1u64] == 0x34u8)
+    let dec = t3_coredevice_relay.mdns.decode_dns_name(v, 12u64)
+    assert(dec.is_some())
+    if dec is .Some((name, _)) {
+        assert(name == "_remotepairing._tcp.local")
+    }
+}
+
+test "extract_tunnel_port_formats" {
+    let p1 = t3_coredevice_relay.relay.extract_tunnel_port("2026-12-29 remotepairingd: Got tunnel endpoint 192.0.2.42:51234")
+    assert(p1 is .Some(51234u16))
+
+    let p2 = t3_coredevice_relay.relay.extract_tunnel_port("remotepairingd: Got tunnel endpoint host=foo port=54321 ok")
+    assert(p2 is .Some(54321u16))
+
+    let p3 = t3_coredevice_relay.relay.extract_tunnel_port("unrelated log line 192.0.2.42:51234")
+    assert(p3.is_none())
+}

@@ -1,0 +1,404 @@
+namespace t3_coredevice_relay
+
+pub const VERSION: str = "5.0.0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("t3-coredevice-relay ${VERSION} — pure-Blood cross-subnet CoreDevice Wi-Fi relay for macOS")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  t3-coredevice-relay <device-ip> [options]")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Options:")
+    std.sys.Stdio.eprintln("  --iface <ifname>        Local macOS network interface (default: active route iface or en0)")
+    std.sys.Stdio.eprintln("  --bind-ip <ipv4>        Explicit local IPv4 to bind & advertise (default: ipconfig getifaddr <iface>)")
+    std.sys.Stdio.eprintln("  --control-port <port>   Override control TCP port (default: discovered SRV, fallback 49152)")
+    std.sys.Stdio.eprintln("  --timeout <seconds>     Unicast mDNS discovery timeout in seconds (default: 5)")
+    std.sys.Stdio.eprintln("  --discover-only         Run unicast mDNS discovery, print JSON result, and exit cleanly")
+    std.sys.Stdio.eprintln("  --verbose               Log relay connections and discovered endpoints")
+    std.sys.Stdio.eprintln("  -V, --version           Print version and exit")
+    std.sys.Stdio.eprintln("  -h, --help              Show this help message")
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv fn detect_default_iface() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/sbin/route")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "get")
+    std.sys.arg(mut cmd, "default")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out_opt: Option<str> = try {
+        let o = std.sys.Process.run_status(cmd)?
+        .Some(o.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if out_opt is .Some(txt) {
+        let lines = txt.lines()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed.starts_with("interface:") {
+                let val = trimmed[10u64..trimmed.len()].trim()
+                if !val.is_empty() {
+                    return val
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    "en0"
+}
+
+priv fn detect_iface_ip(iface: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/ipconfig")
+    std.sys.arg(mut cmd, "getifaddr")
+    std.sys.arg(mut cmd, iface)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        let ip = o.stdout.trim()
+        if ip.is_empty() { .None } else { .Some(ip) }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    try {
+        let _ = std.sys.Ipv4Addr.parse(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+
+        let device_ip = ""
+        let iface = ""
+        let bind_ip = ""
+        let control_port_override: u16 = 0u16
+        let timeout_sec: u64 = 5u64
+        let discover_only = false
+        let verbose = false
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                print_usage()
+                return 0u8
+            } else if a == "-V" || a == "--version" {
+                write_stdout_line("t3-coredevice-relay ${VERSION}")
+                return 0u8
+            } else if a == "--discover-only" {
+                discover_only = true
+                i = i + 1u64
+            } else if a == "--verbose" {
+                verbose = true
+                i = i + 1u64
+            } else if a == "--iface" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --iface requires a value")
+                    return 2u8
+                }
+                iface = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if a == "--bind-ip" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --bind-ip requires a value")
+                    return 2u8
+                }
+                bind_ip = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if a == "--control-port" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --control-port requires a value")
+                    return 2u8
+                }
+                let p_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1u64])?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                let .Some(p) = p_opt else {
+                    std.sys.Stdio.eprintln("error: invalid --control-port")
+                    return 2u8
+                }
+                if p == 0u64 || p > 65535u64 {
+                    std.sys.Stdio.eprintln("error: --control-port out of range")
+                    return 2u8
+                }
+                control_port_override = p.to_u16()
+                i = i + 2u64
+            } else if a == "--timeout" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("error: --timeout requires a value")
+                    return 2u8
+                }
+                let t_opt: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1u64])?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                let .Some(t) = t_opt else {
+                    std.sys.Stdio.eprintln("error: invalid --timeout")
+                    return 2u8
+                }
+                timeout_sec = if t < 1u64 { 1u64 } else { t }
+                i = i + 2u64
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("error: unknown option: ${a}")
+                print_usage()
+                return 2u8
+            } else {
+                if device_ip.is_empty() {
+                    device_ip = a.clone()
+                    i = i + 1u64
+                } else {
+                    std.sys.Stdio.eprintln("error: unexpected argument: ${a}")
+                    return 2u8
+                }
+            }
+        }
+
+        if device_ip.is_empty() {
+            std.sys.Stdio.eprintln("error: missing required <device-ip> argument")
+            print_usage()
+            return 2u8
+        }
+        if !is_valid_ipv4(device_ip) {
+            std.sys.Stdio.eprintln("error: <device-ip> must be an IPv4 address (got '${device_ip}')")
+            return 2u8
+        }
+
+        std.sys.Stdio.eprintln("[mdns] querying unicast ${device_ip}:5353 for _remotepairing._tcp.local (timeout=${timeout_sec}s)...")
+        let t0 = std.time.Timer.start()
+        let svc_opt = t3_coredevice_relay.mdns.discover_remotepairing(device_ip, timeout_sec)
+        let disc_ms = t0.elapsed_ms()
+
+        let .Some(svc) = svc_opt else {
+            if discover_only {
+                write_stdout_line("{\"found\":false,\"deviceIp\":${std.json.encode(device_ip)},\"ms\":${disc_ms}}")
+                return 1u8
+            }
+            std.sys.Stdio.eprintln("error: no _remotepairing._tcp response from ${device_ip}:5353 within ${timeout_sec}s")
+            std.sys.Stdio.eprintln("hint: ensure iPhone screen is unlocked, Wi-Fi is connected, and router allows UDP/5353 + TCP/49152 between subnets.")
+            return 1u8
+        }
+
+        let control_port = if control_port_override > 0u16 { control_port_override } else { svc.port }
+
+        if discover_only {
+            let txt_json = std.bytes.Bytes.with_capacity(64u64)
+            txt_json.push_byte(91u8)
+            let ti: u64 = 0u64
+            while ti < svc.txt_records.len() {
+                if ti > 0u64 { txt_json.push_byte(44u8) }
+                txt_json.push_str(std.json.encode(svc.txt_records[ti]))
+                ti = ti + 1u64
+            }
+            txt_json.push_byte(93u8)
+            let txt_str = try { txt_json.to_str()? } catch { std.Malformed { .. } => "[]" }
+            write_stdout_line("{\"found\":true,\"deviceIp\":${std.json.encode(device_ip)},\"instance\":${std.json.encode(svc.instance_name)},\"port\":${control_port},\"target\":${std.json.encode(svc.target_host)},\"txt\":${txt_str},\"ms\":${disc_ms}}")
+            return 0u8
+        }
+
+        if iface.is_empty() {
+            iface = detect_default_iface()
+        }
+        if bind_ip.is_empty() {
+            let .Some(ip) = detect_iface_ip(iface) else {
+                std.sys.Stdio.eprintln("error: could not determine IPv4 address for interface '${iface}'. Pass --iface or --bind-ip.")
+                return 1u8
+            }
+            bind_ip = ip
+        }
+        if !is_valid_ipv4(bind_ip) {
+            std.sys.Stdio.eprintln("error: invalid --bind-ip '${bind_ip}'")
+            return 2u8
+        }
+        if bind_ip == device_ip {
+            std.sys.Stdio.eprintln("error: <device-ip> (${device_ip}) matches local interface IP (${bind_ip})")
+            return 2u8
+        }
+
+        std.sys.Stdio.eprintln("[mdns] discovered '${svc.instance_name}' port=${control_port} txt=${svc.txt_records.len()} (${disc_ms}ms)")
+        std.sys.Stdio.eprintln("[relay] bridging device=${device_ip} via ${iface} (${bind_ip})")
+
+        let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(poller) = poller_opt else {
+            std.sys.Stdio.eprintln("error: failed to open kqueue poller")
+            return 1u8
+        }
+
+        let relay = t3_coredevice_relay.relay.TcpRelay.new(bind_ip, device_ip, verbose)
+        if !relay.ensure_forwarding(mut poller, control_port, "control") {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return 1u8
+        }
+
+        // Start Bonjour proxy via /usr/bin/dns-sd -P
+        let dnssd_cmd = std.sys.command("/usr/bin/dns-sd")
+        std.sys.arg(mut dnssd_cmd, "-P")
+        std.sys.arg(mut dnssd_cmd, svc.instance_name)
+        std.sys.arg(mut dnssd_cmd, "_remotepairing._tcp")
+        std.sys.arg(mut dnssd_cmd, "local")
+        std.sys.arg(mut dnssd_cmd, "${control_port}")
+        std.sys.arg(mut dnssd_cmd, "t3-coredevice-relay.local")
+        std.sys.arg(mut dnssd_cmd, bind_ip)
+        let ti: u64 = 0u64
+        while ti < svc.txt_records.len() {
+            std.sys.arg(mut dnssd_cmd, svc.txt_records[ti])
+            ti = ti + 1u64
+        }
+        let dnssd_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let dnssd_child_opt: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(dnssd_cmd, dnssd_opts)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to start dns-sd: ${kind.message()}")
+                .None
+            }
+        }
+        let .Some(dnssd_child) = dnssd_child_opt else {
+            relay.stop_all()
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("[bonjour] advertising '${svc.instance_name}' -> ${bind_ip}:${control_port} via dns-sd -P")
+
+        // Stream remotepairingd logs for dynamic tunnel ports
+        let log_cmd = std.sys.command("/usr/bin/log")
+        std.sys.arg(mut log_cmd, "stream")
+        std.sys.arg(mut log_cmd, "--info")
+        std.sys.arg(mut log_cmd, "--debug")
+        std.sys.arg(mut log_cmd, "--style")
+        std.sys.arg(mut log_cmd, "compact")
+        std.sys.arg(mut log_cmd, "--predicate")
+        std.sys.arg(mut log_cmd, "process == \"remotepairingd\"")
+        let log_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let log_child_opt: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(log_cmd, log_opts)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to start log stream: ${kind.message()}")
+                .None
+            }
+        }
+        let .Some(log_child) = log_child_opt else {
+            dnssd_child.abort()
+            relay.stop_all()
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("[watch] streaming remotepairingd logs for dynamic tunnel endpoints (ready for `xcrun devicectl list devices`)")
+
+        let sig_opt: Option<std.sys.SignalWatcher> = try {
+            .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+        let log_pending = std.bytes.Bytes.with_capacity(4096u64)
+        let log_chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let running = true
+
+        while running {
+            if sig_opt is .Some(sw) {
+                let got_sig: Option<std.sys.Signal> = try {
+                    std.sys.Signals.try_recv(sw)?
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got_sig.is_some() {
+                    running = false
+                    break
+                }
+            }
+
+            events.clear()
+            let n_ev = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(40_000_000u64))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            let ei: u64 = 0u64
+            while ei < n_ev {
+                relay.handle_event(mut poller, events[ei])
+                ei = ei + 1u64
+            }
+
+            // Drain any available remotepairingd log lines (1ms non-blocking poll)
+            log_chunk.clear()
+            let ln = try {
+                log_child.read_stdout_within(mut log_chunk, 1_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if ln > 0u64 {
+                log_pending.push_bytes(log_chunk.view_of())
+                while true {
+                    let nl_pos: Option<u64> = .None
+                    let pv = log_pending.view_of()
+                    let k: u64 = 0u64
+                    while k < pv.len {
+                        if pv[k] == 10u8 {
+                            nl_pos = .Some(k)
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    let .Some(pos) = nl_pos else { break }
+                    let lb = std.bytes.Bytes.with_capacity(pos)
+                    if pos > 0u64 {
+                        lb.push_bytes(pv[0u64..pos])
+                    }
+                    log_pending.consume(pos + 1u64)
+                    let line_str = try { lb.to_str()? } catch { std.Malformed { .. } => "" }
+                    if t3_coredevice_relay.relay.extract_tunnel_port(line_str) is .Some(dyn_port) {
+                        if verbose {
+                            std.sys.Stdio.eprintln("[watch] remotepairingd tunnel endpoint port=${dyn_port}")
+                        }
+                        let _ = relay.ensure_forwarding(mut poller, dyn_port, "tunnel")
+                    }
+                }
+            }
+        }
+
+        std.sys.Stdio.eprintln("[relay] shutting down and unregistering Bonjour proxy...")
+        match move sig_opt {
+            .Some(sw) => {
+                let _ = try { std.sys.Signals.close(move sw)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            }
+            .None => ()
+        }
+        log_child.abort()
+        dnssd_child.abort()
+        relay.stop_all()
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        0u8
+    }
+}

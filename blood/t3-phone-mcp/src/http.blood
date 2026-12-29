@@ -1,0 +1,546 @@
+namespace t3_phone_mcp.http
+
+pub struct Endpoint {
+    host: str,
+    port: u16,
+}
+
+pub struct HttpResponse {
+    status: u16,
+    content_type: str,
+    frame_ts_ms: i64,
+    frame_w: u64,
+    frame_h: u64,
+    keep_alive: bool,
+    body: std.bytes.Bytes,
+}
+
+pub struct Conn {
+    ep: Endpoint,
+    raw_fd: i32,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_endpoint(raw: str, default_port: u16) -> Option<Endpoint> {
+    let s0 = raw.trim()
+    if s0.is_empty() {
+        return .None
+    }
+    let s1 = if s0.starts_with("http://") {
+        s0[7u64..s0.len()].clone()
+    } else if s0.starts_with("https://") {
+        s0[8u64..s0.len()].clone()
+    } else {
+        s0.clone()
+    }
+    let slash_idx: Option<u64> = try { .Some(s1.find("/")?) } catch { std.NotFound { .. } => .None }
+    let s2 = match slash_idx {
+        .Some(idx) => s1[0u64..idx].clone(),
+        .None => s1,
+    }
+    if s2.is_empty() {
+        return .None
+    }
+    let colon_idx: Option<u64> = try { .Some(s2.find(":")?) } catch { std.NotFound { .. } => .None }
+    match colon_idx {
+        .Some(colon) => {
+            let host = s2[0u64..colon].clone()
+            let port_str = s2[(colon + 1u64)..s2.len()].clone()
+            let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+                std.Malformed { .. } => { return .None }
+                std.Overflow { .. } => { return .None }
+            }
+            if port_u64 == 0u64 || port_u64 > 65535u64 {
+                return .None
+            }
+            let norm_host = if host == "localhost" { "127.0.0.1" } else { host }
+            .Some(Endpoint { host: norm_host, port: port_u64.to_u16() })
+        }
+        .None => {
+            let norm_host = if s2 == "localhost" { "127.0.0.1" } else { s2 }
+            .Some(Endpoint { host: norm_host, port: default_port })
+        }
+    }
+}
+
+pub fn endpoint_url(ep: Endpoint) -> str {
+    "http://${ep.host}:${ep.port}"
+}
+
+pub fn Conn.new(ep: Endpoint) -> Conn {
+    Conn { ep: ep.clone(), raw_fd: -1i32 }
+}
+
+pub fn Conn.close(mut c: Conn) needs { std.sys.Net } {
+    if c.raw_fd >= 0i32 {
+        let f = std.os.from_raw(c.raw_fd)
+        std.sys.Net.close_quiet(move f)
+        c.raw_fd = -1i32
+    }
+}
+
+priv fn resolve_sockaddr(ep: Endpoint) -> Option<std.sys.SocketAddr> {
+    let host = if ep.host == "localhost" { "127.0.0.1" } else { ep.host }
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(host, ep.port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn probe_tcp(ep: Endpoint, timeout_ms: i64) -> bool needs { std.sys.Net } {
+    let .Some(addr) = resolve_sockaddr(ep) else { return false }
+    let ts = std.os.Timespec {
+        sec: timeout_ms / 1000i64,
+        nsec: (timeout_ms % 1000i64) * 1_000_000i64,
+    }
+    try {
+        let fd = std.sys.Net.connect(addr, .Some(ts))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ensure_connected(mut c: Conn, connect_timeout_ms: i64) -> bool needs { std.sys.Net } {
+    if c.raw_fd >= 0i32 {
+        return true
+    }
+    let .Some(addr) = resolve_sockaddr(c.ep) else { return false }
+    let ts = std.os.Timespec {
+        sec: connect_timeout_ms / 1000i64,
+        nsec: (connect_timeout_ms % 1000i64) * 1_000_000i64,
+    }
+    try {
+        // std.sys.Net.connect automatically sets TCP_NODELAY (and SO_NOSIGPIPE on macOS) via std.os.stream_options
+        let fd = std.sys.Net.connect(addr, .Some(ts))?
+        c.raw_fd = std.os.into_raw(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn wait_readable(raw_fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !reg_ok {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return false
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn send_all(raw_fd: i32, data: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    let ok = try {
+        std.sys.Net.send(f, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn recv_chunk_with_timeout(
+    raw_fd: i32,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return -2i64
+    }
+    let rem_ms = (deadline_ns - now) / 1_000_000u64 + 1u64
+    if !wait_readable(raw_fd, rem_ms) {
+        return -2i64
+    }
+    let f = std.os.from_raw(raw_fd)
+    let got: i64 = try {
+        let n = std.sys.Net.recv_upto(f, mut buf, 65536u64)?
+        n.to_i64()
+    } catch {
+        std.sys.IoError { .. } => -1i64
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn find_crlf_crlf(v: [u8]) -> Option<u64> {
+    if v.len < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit = v.len - 3u64
+    while i < limit {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_crlf_from(v: [u8], start: u64) -> Option<u64> {
+    if v.len < 2u64 || start + 1u64 >= v.len {
+        return .None
+    }
+    let i = start
+    let limit = v.len - 1u64
+    while i < limit {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let any = false
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 59u8 {
+            break
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        any = true
+        i = i + 1u64
+    }
+    if any { .Some(acc) } else { .None }
+}
+
+priv fn parse_status_code(status_line: str) -> u16 {
+    let parts = status_line.trim().split(" ")
+    if parts.len() < 2u64 {
+        return 0u16
+    }
+    try {
+        let n = std.num.parse_u64(parts[1u64])?
+        if n <= 999u64 { n.to_u16() } else { 0u16 }
+    } catch {
+        std.Malformed { .. } => 0u16
+        std.Overflow { .. } => 0u16
+    }
+}
+
+priv fn try_decode_chunked(buf: [u8]) -> Option<(std.bytes.Bytes, u64)> {
+    let out = std.bytes.Bytes.with_capacity(buf.len)
+    let pos: u64 = 0u64
+    while true {
+        let .Some(line_end) = find_crlf_from(buf, pos) else {
+            return .None
+        }
+        let sz_bytes = std.bytes.Bytes.with_capacity(line_end - pos)
+        if line_end > pos {
+            sz_bytes.push_bytes(buf[pos..line_end])
+        }
+        let sz_str = try { sz_bytes.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        let .Some(chunk_len) = parse_hex_u64(sz_str) else {
+            return .None
+        }
+        let data_start = line_end + 2u64
+        if chunk_len == 0u64 {
+            if data_start + 2u64 > buf.len {
+                return .None
+            }
+            return .Some((out, data_start + 2u64))
+        }
+        if data_start + chunk_len + 2u64 > buf.len {
+            return .None
+        }
+        out.push_bytes(buf[data_start..(data_start + chunk_len)])
+        pos = data_start + chunk_len + 2u64
+    }
+    .None
+}
+
+priv fn do_request_once(
+    mut c: Conn,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ensure_connected(mut c, 2500i64) {
+        return .None
+    }
+
+    let req = std.bytes.Bytes.with_capacity(256u64 + path.len() + body.len())
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(c.ep.host)
+    req.push_str(":")
+    req.push_u64(c.ep.port.to_u64())
+    req.push_str("\r\nConnection: keep-alive\r\nAccept: */*\r\n")
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n\r\n")
+        req.push_str(body)
+    } else if method == "POST" || method == "PUT" {
+        req.push_str("Content-Length: 0\r\n\r\n")
+    } else {
+        req.push_str("\r\n")
+    }
+
+    if !send_all(c.raw_fd, req.view_of()) {
+        c.close()
+        return .None
+    }
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let hdr_end_opt: Option<u64> = .None
+
+    while hdr_end_opt.is_none() {
+        let got = recv_chunk_with_timeout(c.raw_fd, mut rx, deadline_ns)
+        if got <= 0i64 {
+            c.close()
+            return .None
+        }
+        hdr_end_opt = find_crlf_crlf(rx.view_of())
+        if rx.len() > 131072u64 && hdr_end_opt.is_none() {
+            c.close()
+            return .None
+        }
+    }
+
+    let .Some(hdr_end) = hdr_end_opt else {
+        c.close()
+        return .None
+    }
+    let body_start = hdr_end + 4u64
+    let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
+    hdr_bytes.push_bytes(rx.view_of()[0u64..hdr_end])
+    let hdr_text = try { hdr_bytes.to_str()? } catch {
+        std.Malformed { .. } => {
+            c.close()
+            return .None
+        }
+    }
+
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() {
+        c.close()
+        return .None
+    }
+    let status = parse_status_code(lines[0u64])
+    if status == 0u16 {
+        c.close()
+        return .None
+    }
+
+    let content_len: Option<u64> = .None
+    let chunked = false
+    let keep_alive = true
+    let content_type = ""
+    let frame_ts_ms: i64 = 0i64
+    let frame_w: u64 = 0u64
+    let frame_h: u64 = 0u64
+
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        let col_idx: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        match col_idx {
+            .Some(col) => {
+                let k = ascii_lower(line[0u64..col].trim())
+                let v = line[(col + 1u64)..line.len()].trim()
+                if k == "content-length" {
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    content_len = parsed
+                } else if k == "transfer-encoding" {
+                    if ascii_lower(v).contains("chunked") {
+                        chunked = true
+                    }
+                } else if k == "connection" {
+                    if ascii_lower(v).contains("close") {
+                        keep_alive = false
+                    }
+                } else if k == "content-type" {
+                    content_type = v.clone()
+                } else if k == "x-frame-ts-ms" {
+                    frame_ts_ms = try { std.num.parse_i64(v)? } catch {
+                        std.Malformed { .. } => 0i64
+                        std.Overflow { .. } => 0i64
+                    }
+                } else if k == "x-frame-width" {
+                    frame_w = try { std.num.parse_u64(v)? } catch {
+                        std.Malformed { .. } => 0u64
+                        std.Overflow { .. } => 0u64
+                    }
+                } else if k == "x-frame-height" {
+                    frame_h = try { std.num.parse_u64(v)? } catch {
+                        std.Malformed { .. } => 0u64
+                        std.Overflow { .. } => 0u64
+                    }
+                }
+            }
+            .None => ()
+        }
+        li = li + 1u64
+    }
+
+    rx.consume(body_start)
+
+    if status == 204u16 || status == 304u16 || method == "HEAD" {
+        if !keep_alive {
+            c.close()
+        }
+        return .Some(HttpResponse {
+            status: status,
+            content_type: content_type,
+            frame_ts_ms: frame_ts_ms,
+            frame_w: frame_w,
+            frame_h: frame_h,
+            keep_alive: keep_alive,
+            body: std.bytes.Bytes.new(),
+        })
+    }
+
+    if chunked {
+        while true {
+            if try_decode_chunked(rx.view_of()) is .Some((decoded, _used)) {
+                if !keep_alive {
+                    c.close()
+                }
+                return .Some(HttpResponse {
+                    status: status,
+                    content_type: content_type,
+                    frame_ts_ms: frame_ts_ms,
+                    frame_w: frame_w,
+                    frame_h: frame_h,
+                    keep_alive: keep_alive,
+                    body: decoded,
+                })
+            }
+            let got = recv_chunk_with_timeout(c.raw_fd, mut rx, deadline_ns)
+            if got <= 0i64 {
+                c.close()
+                return .None
+            }
+        }
+    }
+
+    match content_len {
+        .Some(clen) => {
+            while rx.len() < clen {
+                let got = recv_chunk_with_timeout(c.raw_fd, mut rx, deadline_ns)
+                if got <= 0i64 {
+                    c.close()
+                    return .None
+                }
+            }
+            let out_body = std.bytes.Bytes.with_capacity(clen)
+            if clen > 0u64 {
+                out_body.push_bytes(rx.view_of()[0u64..clen])
+            }
+            if !keep_alive {
+                c.close()
+            }
+            .Some(HttpResponse {
+                status: status,
+                content_type: content_type,
+                frame_ts_ms: frame_ts_ms,
+                frame_w: frame_w,
+                frame_h: frame_h,
+                keep_alive: keep_alive,
+                body: out_body,
+            })
+        }
+        .None => {
+            while true {
+                let got = recv_chunk_with_timeout(c.raw_fd, mut rx, deadline_ns)
+                if got == 0i64 {
+                    break
+                }
+                if got < 0i64 {
+                    c.close()
+                    return .None
+                }
+            }
+            c.close()
+            .Some(HttpResponse {
+                status: status,
+                content_type: content_type,
+                frame_ts_ms: frame_ts_ms,
+                frame_w: frame_w,
+                frame_h: frame_h,
+                keep_alive: false,
+                body: rx,
+            })
+        }
+    }
+}
+
+pub fn Conn.request(
+    mut c: Conn,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let had_existing = c.raw_fd >= 0i32
+    if do_request_once(mut c, method, path, body, timeout_ms) is .Some(resp) {
+        return .Some(resp)
+    }
+    if had_existing {
+        c.close()
+        return do_request_once(mut c, method, path, body, timeout_ms)
+    }
+    .None
+}
