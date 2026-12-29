@@ -31,6 +31,8 @@ final class BridgeController: ObservableObject {
     @Published private(set) var isPaused = false
     /// "Sleeping": the phone is locked. Wakes by itself or turns off, see `deviceDidUnlock`.
     @Published private(set) var isDeviceLocked = false
+    /// OLED stealth dark-screen mode (never persisted across app kills).
+    @Published private(set) var stealthMode: Bool = false
     @Published var lockAutoOff: LockAutoOff {
         didSet {
             UserDefaults.standard.set(lockAutoOff.rawValue, forKey: Self.lockAutoOffKey)
@@ -118,6 +120,7 @@ final class BridgeController: ObservableObject {
     private var authPausedAt: Date?
     private var lastControlAuthError: String?
     private var didAttemptAutoStart = false
+    private var savedBrightness: CGFloat?
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -165,6 +168,14 @@ final class BridgeController: ObservableObject {
         }
         inProcessWDA.telemetryProvider = { [telemetryCache] in
             telemetryCache.snapshotDictionary()
+        }
+        inProcessWDA.onGetStealth = { [weak self] in
+            await self?.stealthMode ?? false
+        }
+        inProcessWDA.onSetStealth = { [weak self] enabled in
+            guard let self else { return false }
+            await self.setStealthMode(enabled)
+            return await self.stealthMode
         }
         inProcessWDA.onPrepareHeal = { [weak self] in
             await self?.prepareForRemoteHeal()
@@ -658,10 +669,56 @@ final class BridgeController: ObservableObject {
         }
     }
 
+    @MainActor
+    func setStealthMode(_ enabled: Bool) {
+        if enabled {
+            guard isSessionActive, !isDeviceLocked else {
+                if stealthMode {
+                    setStealthMode(false)
+                }
+                return
+            }
+            guard !stealthMode else { return }
+            savedBrightness = UIScreen.main.brightness
+            UIScreen.main.brightness = 0.0
+            stealthMode = true
+            updateIdleTimer()
+            updateTelemetryCache()
+        } else {
+            if let prev = savedBrightness {
+                UIScreen.main.brightness = prev
+                savedBrightness = nil
+            }
+            if stealthMode {
+                stealthMode = false
+            }
+            updateIdleTimer()
+            updateTelemetryCache()
+        }
+    }
+
+    @MainActor
+    func toggleStealthMode() {
+        setStealthMode(!stealthMode)
+    }
+
+    @MainActor
+    func lockDevice() async {
+        guard isSessionActive, !isDeviceLocked else { return }
+        do {
+            try await inProcessDriver.ensureSession()
+            guard isSessionActive, !isDeviceLocked else { return }
+            try await inProcessDriver.pressButton(name: "lock")
+        } catch {
+            // Best-effort hardware lock press.
+        }
+    }
+
     private func deviceDidLock() {
         guard !isDeviceLocked else { return }
         isDeviceLocked = true
         syncGate()
+        setStealthMode(false)
         beginSleep()
         refresh()
     }
@@ -739,6 +796,10 @@ final class BridgeController: ObservableObject {
             controller.handleWakeOrForeground(reason: "active")
         }
         observe(UIApplication.didEnterBackgroundNotification) { $0.updateIdleTimer() }
+        observe(UIApplication.willTerminateNotification) { controller in
+            controller.setStealthMode(false)
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         observe(UIScreen.capturedDidChangeNotification) { controller in
             controller.refresh()
             // Frames still in flight can outlive the capture by a moment.
@@ -764,7 +825,8 @@ final class BridgeController: ObservableObject {
             batteryState: batteryState,
             autoResumeOnUnlock: autoResumeOnUnlock,
             autoStartOnLaunch: autoStartOnLaunch,
-            lockAutoOffSec: lockAutoOff.rawValue
+            lockAutoOffSec: lockAutoOff.rawValue,
+            stealth: stealthMode
         )
     }
 
@@ -781,8 +843,8 @@ final class BridgeController: ObservableObject {
 
     /// Only a foreground app may hold the screen on, and only while the agent may use the phone.
     private func updateIdleTimer() {
-        let keepAwake = isSessionActive && authPausedAt == nil && gate.snapshot.hold == nil
-            && UIApplication.shared.applicationState != .background
+        let keepAwake = isSessionActive && !isDeviceLocked && authPausedAt == nil && gate.snapshot.hold == nil
+            && (stealthMode || UIApplication.shared.applicationState != .background)
         if UIApplication.shared.isIdleTimerDisabled != keepAwake {
             UIApplication.shared.isIdleTimerDisabled = keepAwake
         }
@@ -840,9 +902,9 @@ final class BridgeController: ObservableObject {
             // Start in-process WDA server on 127.0.0.1:8100 and authorize UI testing up front.
             // testmanagerd clears automation-enabled on app exit, so a fresh session starts
             // unauthorized until enableAutomationMode runs. Interactive starts allow the full
-            // Face ID timeout; non-interactive auto-starts only call enableAutomationMode when
-            // XAM explicitly reports authentication is not required, so launch never pops Face ID
-            // or blocks gAutoModeWorkQueue.
+            // Face ID timeout; non-interactive auto-starts only call enableAutomationMode when XAM explicitly reports authentication is not required
+            // or while foreground active and unlocked (where iOS succeeds silently), so background
+            // and lock-screen launches never pop Face ID or block gAutoModeWorkQueue.
             do {
                 try await inProcessDriver.ensureSession()
                 if !interactive {
@@ -850,7 +912,12 @@ final class BridgeController: ObservableObject {
                         _ = try await inProcessDriver.verifyAuthorization()
                         lastControlAuthError = nil
                     } catch {
-                        if inProcessDriver.automationModeRequiresAuth == false {
+                        let isLiveActiveUnlocked = !isDeviceLocked
+                            && UIApplication.shared.isProtectedDataAvailable
+                            && UIApplication.shared.applicationState == .active
+                        let canSilentAuth = inProcessDriver.automationModeRequiresAuth == false
+                            || isLiveActiveUnlocked
+                        if canSilentAuth {
                             _ = try await inProcessDriver.authorizeAutomationMode(timeout: 3.0)
                             lastControlAuthError = nil
                         } else {
@@ -931,6 +998,7 @@ final class BridgeController: ObservableObject {
         lastControlAuthError = nil
         broadcastLive = false
         isPaused = false
+        setStealthMode(false)
         cancelAutoOff()
         syncGate()
 
@@ -1293,6 +1361,7 @@ private final class DeviceTelemetryCache: @unchecked Sendable {
         var autoResumeOnUnlock: Bool = true
         var autoStartOnLaunch: Bool = true
         var lockAutoOffSec: Int = LockAutoOff.off.rawValue
+        var stealth: Bool = false
     }
 
     private let lock = NSLock()
@@ -1303,7 +1372,8 @@ private final class DeviceTelemetryCache: @unchecked Sendable {
         batteryState: String,
         autoResumeOnUnlock: Bool,
         autoStartOnLaunch: Bool,
-        lockAutoOffSec: Int
+        lockAutoOffSec: Int,
+        stealth: Bool
     ) {
         lock.withLock {
             current = Snapshot(
@@ -1311,7 +1381,8 @@ private final class DeviceTelemetryCache: @unchecked Sendable {
                 batteryState: batteryState,
                 autoResumeOnUnlock: autoResumeOnUnlock,
                 autoStartOnLaunch: autoStartOnLaunch,
-                lockAutoOffSec: lockAutoOffSec
+                lockAutoOffSec: lockAutoOffSec,
+                stealth: stealth
             )
         }
     }
@@ -1333,7 +1404,8 @@ private final class DeviceTelemetryCache: @unchecked Sendable {
             "thermalState": thermalState,
             "autoResumeOnUnlock": snap.autoResumeOnUnlock,
             "autoStartOnLaunch": snap.autoStartOnLaunch,
-            "lockAutoOffSec": snap.lockAutoOffSec
+            "lockAutoOffSec": snap.lockAutoOffSec,
+            "stealth": snap.stealth
         ]
     }
 }

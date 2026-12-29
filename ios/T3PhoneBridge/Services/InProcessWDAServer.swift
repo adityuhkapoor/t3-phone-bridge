@@ -196,6 +196,8 @@ final class InProcessWDAServer {
     private let healCoordinator = InProcessHealCoordinator()
     var onPrepareHeal: (@Sendable () async -> Void)?
     var onHealComplete: (@Sendable (Bool, String?) async -> Void)?
+    var onGetStealth: (@Sendable () async -> Bool)?
+    var onSetStealth: (@Sendable (Bool) async -> Bool)?
     /// Provides passively cached device and cruise-control telemetry without blocking on main.
     var telemetryProvider: (@Sendable () -> [String: Any])?
     /// Called on arbitrary threads for every request, which is how the app learns that something
@@ -405,7 +407,7 @@ final class InProcessWDAServer {
         .json(423, ["error": hold.code, "message": hold.message])
     }
 
-    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source", "/observe", "/wda/pasteboard"]
+    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source", "/observe", "/wda/pasteboard", "/wda/screen/stealth"]
 
     /// Requests that move something on screen or reveal what is on it. `/wda/batch` and
     /// `/wda/screen` decide for themselves.
@@ -413,7 +415,7 @@ final class InProcessWDAServer {
         if method == "GET" { return observingPaths.contains(path) }
         guard method == "POST" else { return false }
         return path == "/actions"
-            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/", "/wda/url", "/wda/scroll_to", "/wda/pasteboard"]
+            || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/", "/wda/url", "/wda/scroll_to", "/wda/pasteboard", "/wda/screen/stealth"]
                 .contains(where: path.hasPrefix)
     }
 
@@ -1114,6 +1116,24 @@ final class InProcessWDAServer {
                 )
                 return ok(result, sessionId: sid)
 
+            case ("GET", "/wda/screen/stealth"):
+                let enabled = await onGetStealth?() ?? false
+                return ok(["stealth": enabled], sessionId: sid)
+
+            case ("POST", "/wda/screen/stealth"):
+                let enabled: Bool
+                if let raw = json["enabled"] {
+                    guard let num = raw as? NSNumber,
+                          CFGetTypeID(num) == CFBooleanGetTypeID() else {
+                        return fail(400, error: "invalid argument", message: "enabled must be a boolean")
+                    }
+                    enabled = num.boolValue
+                } else {
+                    enabled = true
+                }
+                let actual = await onSetStealth?(enabled) ?? false
+                return ok(["stealth": actual], sessionId: sid)
+
             case ("GET", "/wda/pasteboard"):
                 let text = try await driver.getClipboard()
                 return ok(["text": text], sessionId: sid)
@@ -1302,6 +1322,7 @@ final class InProcessWDAServer {
         var allOK = true
         var scrollResult: [String: Any]?
         var clipboardText: String?
+        var stealthState: Bool?
 
         for (idx, step) in steps.enumerated() {
             let stepStart = CFAbsoluteTimeGetCurrent()
@@ -1476,6 +1497,22 @@ final class InProcessWDAServer {
                     stepEntry["text"] = text
                     clipboardText = text
 
+                case "stealth":
+                    let enabled: Bool
+                    if let raw = step["enabled"] {
+                        guard let num = raw as? NSNumber,
+                              CFGetTypeID(num) == CFBooleanGetTypeID() else {
+                            throw InProcessWDAError(message: "stealth requires boolean 'enabled'")
+                        }
+                        enabled = num.boolValue
+                    } else {
+                        enabled = true
+                    }
+                    let actual = await onSetStealth?(enabled) ?? false
+                    stepEntry["ok"] = true
+                    stepEntry["stealth"] = actual
+                    stealthState = actual
+
                 case "wait":
                     let ms = max(0, min((step["ms"] as? NSNumber)?.intValue ?? 100, 10_000))
                     if ms > 0 {
@@ -1544,6 +1581,9 @@ final class InProcessWDAServer {
         }
         if let clipboardText {
             response["clipboard"] = clipboardText
+        }
+        if let stealthState {
+            response["stealth"] = stealthState
         }
 
         if observe.wantsJPEG && observe.wantsElements {
