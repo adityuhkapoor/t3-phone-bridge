@@ -1,4 +1,5 @@
 #import "T3InProcessAutomation.h"
+#import <ImageIO/ImageIO.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
@@ -19,9 +20,12 @@
 - (NSData * _Nullable)data;
 
 - (instancetype)initForTouchAtPoint:(CGPoint)point offset:(NSTimeInterval)offset;
+- (instancetype)initForTextInput;
 - (void)moveToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset;
 - (void)liftUpAtOffset:(NSTimeInterval)offset;
+- (void)typeText:(NSString *)text atOffset:(NSTimeInterval)offset typingSpeed:(NSUInteger)speed shouldRedact:(BOOL)shouldRedact;
 - (instancetype)initWithName:(NSString *)name interfaceOrientation:(NSInteger)orientation;
+- (void)unsetInterfaceOrientation;
 - (void)addPointerEventPath:(id)path;
 
 + (id)deviceEventWithPage:(NSUInteger)page usage:(NSUInteger)usage duration:(NSTimeInterval)duration;
@@ -78,6 +82,9 @@
                           compressionQuality:(CGFloat)quality
                                    withReply:(void (^)(NSData * _Nullable data, NSError * _Nullable error))reply;
 - (void)_XCT_synthesizeEvent:(id)record completion:(void (^)(NSError * _Nullable error))completion;
+- (void)_XCT_synthesizeEvent:(id)record
+implicitConfirmationInterval:(NSTimeInterval)interval
+                  completion:(void (^)(NSError * _Nullable error))completion;
 - (void)_XCT_performDeviceEvent:(id)event completion:(void (^)(NSError * _Nullable error))completion;
 - (void)_XCT_sendString:(NSString *)string maximumFrequency:(NSUInteger)frequency completion:(void (^)(NSError * _Nullable error))completion;
 - (void)_XCT_launchApplicationWithBundleID:(NSString *)bundleID
@@ -107,6 +114,8 @@ typedef NS_ENUM(NSInteger, T3SessionState) {
 
 static id gRetainedSession = nil;
 static id gRetainedProxy = nil;
+static id gCachedSystemApp = nil;
+static long long gCachedScreenID = 0;
 static BOOL gFrameworksLoaded = NO;
 static BOOL gAuthProbed = NO;
 static BOOL gIsAuthorized = NO;
@@ -135,9 +144,11 @@ static CFAbsoluteTime gAutoModeCooldownUntil = 0;
 static NSError *gAutoModeCooldownError = nil;
 static const NSTimeInterval kAutoModeErrorCooldownSec = 5.0;
 
-// Cached UI metrics for deadlock-free off-main-thread reads.
+// Passively cached UI metrics — NEVER block off-main-thread callers on a main-queue semaphore!
 static NSInteger gCachedOrientation = 1;
 static CGRect gCachedScreenBounds = {{0, 0}, {393, 852}};
+static BOOL gCachedHasHomeIndicator = YES;
+static dispatch_queue_t gImageWorkQueue = nil;
 
 static NSError *T3MakeError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"dev.t3bridge.inprocess"
@@ -283,53 +294,85 @@ static NSString *T3XMLEscape(NSString *input) {
     return out;
 }
 
-static void T3RunOnMainBounded(NSTimeInterval timeoutSec, dispatch_block_t block) {
-    if (NSThread.isMainThread) {
-        block();
-        return;
+static void T3RefreshScreenMetricsOnMain(void) {
+    CGRect bounds = CGRectZero;
+    NSInteger detectedOrient = 0;
+    BOOL hasHomeIndicator = YES;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (detectedOrient == 0) {
+                detectedOrient = (NSInteger)ws.interfaceOrientation;
+            }
+            if (CGRectIsEmpty(bounds) && !CGRectIsEmpty(ws.coordinateSpace.bounds)) {
+                bounds = ws.coordinateSpace.bounds;
+            }
+            for (UIWindow *w in ws.windows) {
+                if (w.safeAreaInsets.bottom > 0) {
+                    hasHomeIndicator = YES;
+                    break;
+                }
+            }
+        }
     }
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        block();
-        dispatch_semaphore_signal(sem);
-    });
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSec * NSEC_PER_SEC)));
+    if (CGRectIsEmpty(bounds)) {
+        bounds = UIScreen.mainScreen.bounds;
+    }
+    if (CGRectGetHeight(bounds) < 780.0 && CGRectGetWidth(bounds) < 780.0) {
+        hasHomeIndicator = NO;
+    }
+    [gStateLock lock];
+    if (!CGRectIsEmpty(bounds)) {
+        gCachedScreenBounds = bounds;
+    }
+    if (detectedOrient > 0) {
+        gCachedOrientation = detectedOrient;
+    }
+    gCachedHasHomeIndicator = hasHomeIndicator;
+    [gStateLock unlock];
 }
 
 static NSInteger T3CurrentInterfaceOrientation(void) {
-    T3RunOnMainBounded(0.25, ^{
-        NSInteger detected = 0;
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if ([scene isKindOfClass:UIWindowScene.class]) {
-                detected = (NSInteger)((UIWindowScene *)scene).interfaceOrientation;
-                break;
-            }
-        }
-        if (detected > 0) {
-            [gStateLock lock];
-            gCachedOrientation = detected;
-            [gStateLock unlock];
-        }
-    });
+    if (NSThread.isMainThread) {
+        T3RefreshScreenMetricsOnMain();
+    }
     [gStateLock lock];
     NSInteger orient = gCachedOrientation;
     [gStateLock unlock];
     return orient > 0 ? orient : 1;
 }
 
-static CGPoint T3MainScreenCenter(void) {
-    T3RunOnMainBounded(0.25, ^{
-        CGRect bounds = UIScreen.mainScreen.bounds;
-        if (!CGRectIsEmpty(bounds)) {
-            [gStateLock lock];
-            gCachedScreenBounds = bounds;
-            [gStateLock unlock];
-        }
-    });
+static CGRect T3CachedScreenBounds(void) {
+    if (NSThread.isMainThread) {
+        T3RefreshScreenMetricsOnMain();
+    }
     [gStateLock lock];
     CGRect bounds = gCachedScreenBounds;
     [gStateLock unlock];
-    return CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    return bounds;
+}
+
+static long long T3CachedDisplayID(void) {
+    [gStateLock lock];
+    long long cached = gCachedScreenID;
+    [gStateLock unlock];
+    if (cached > 0) return cached;
+
+    long long screenID = 1;
+    Class uiScreenCls = NSClassFromString(@"XCUIScreen");
+    if (uiScreenCls && [uiScreenCls respondsToSelector:@selector(mainScreen)]) {
+        @try {
+            id screen = [uiScreenCls mainScreen];
+            if (screen && [screen respondsToSelector:@selector(displayID)]) {
+                long long did = [screen displayID];
+                if (did > 0) screenID = did;
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    [gStateLock lock];
+    gCachedScreenID = screenID;
+    [gStateLock unlock];
+    return screenID;
 }
 
 static id _Nullable T3SharedXAMObserver(void) {
@@ -361,8 +404,42 @@ static id _Nullable T3SharedXAMObserver(void) {
         gAutoModeCoordQueue = dispatch_queue_create("dev.t3bridge.xct.automode.coord", DISPATCH_QUEUE_SERIAL);
         gAutoModeWorkQueue = dispatch_queue_create("dev.t3bridge.xct.automode.work", DISPATCH_QUEUE_SERIAL);
         gSourceQueue = dispatch_queue_create("dev.t3bridge.xct.source", DISPATCH_QUEUE_SERIAL);
+        gImageWorkQueue = dispatch_queue_create("dev.t3bridge.xct.image", DISPATCH_QUEUE_CONCURRENT);
         gPendingAutoModeCompletions = [NSMutableArray array];
+
+        // Passively cache UI metrics from notifications — zero main-thread waits on WDA hot paths.
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        NSArray<NSNotificationName> *names = @[
+            UIApplicationDidBecomeActiveNotification,
+            UISceneDidActivateNotification,
+            UIDeviceOrientationDidChangeNotification,
+        ];
+        for (NSNotificationName name in names) {
+            [nc addObserverForName:name
+                            object:nil
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(__unused NSNotification *note) {
+                T3RefreshScreenMetricsOnMain();
+            }];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            T3RefreshScreenMetricsOnMain();
+        });
     }
+}
+
++ (CGSize)cachedScreenSizePoints {
+    return T3CachedScreenBounds().size;
+}
+
++ (BOOL)cachedHasHomeIndicator {
+    if (NSThread.isMainThread) {
+        T3RefreshScreenMetricsOnMain();
+    }
+    [gStateLock lock];
+    BOOL v = gCachedHasHomeIndicator;
+    [gStateLock unlock];
+    return v;
 }
 
 + (BOOL)loadFrameworksIfNeeded {
@@ -727,6 +804,7 @@ static id _Nullable T3SharedXAMObserver(void) {
                                     gSessionTerminalError = invErr;
                                     [gStateLock lock];
                                     gRetainedProxy = nil;
+                                    gCachedSystemApp = nil;
                                     gAuthProbed = YES;
                                     gIsAuthorized = NO;
                                     gAXLoaded = NO;
@@ -758,7 +836,7 @@ static id _Nullable T3SharedXAMObserver(void) {
                                         gAXLoaded = YES;
                                         [gStateLock unlock];
                                         if ([proxy respondsToSelector:@selector(_XCT_setAXTimeout:reply:)]) {
-                                            [proxy _XCT_setAXTimeout:3.0 reply:^(NSError * _Nullable timeoutErr) {
+                                            [proxy _XCT_setAXTimeout:1.5 reply:^(NSError * _Nullable timeoutErr) {
                                                 (void)timeoutErr;
                                             }];
                                         }
@@ -850,38 +928,126 @@ static id _Nullable T3SharedXAMObserver(void) {
     return proxy;
 }
 
+static NSData *T3DownscaleToJPEG(NSData *sourceData, NSInteger maxDim, CGFloat quality) {
+    if (sourceData.length == 0) return sourceData;
+    CGFloat clampedQ = MAX(0.1, MIN(quality, 1.0));
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)sourceData, NULL);
+    if (!src) return sourceData;
+
+    BOOL needsResize = NO;
+    if (maxDim > 0) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            NSNumber *wNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            NSNumber *hNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            NSInteger curMax = MAX(wNum.integerValue, hNum.integerValue);
+            needsResize = (curMax > maxDim);
+            CFRelease(props);
+        } else {
+            needsResize = YES;
+        }
+    }
+
+    CFStringRef srcType = CGImageSourceGetType(src);
+    BOOL alreadyJPEG = (srcType != NULL && CFStringCompare(srcType, CFSTR("public.jpeg"), 0) == kCFCompareEqualTo);
+    if (!needsResize && alreadyJPEG) {
+        CFRelease(src);
+        return sourceData;
+    }
+
+    CGImageRef cgImg = NULL;
+    if (needsResize) {
+        NSDictionary *thumbOpts = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxDim),
+            (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+        };
+        cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+    } else {
+        cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    }
+    CFRelease(src);
+    if (!cgImg) return sourceData;
+
+    NSMutableData *outData = [NSMutableData dataWithCapacity:32 * 1024];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)outData,
+                                                                  CFSTR("public.jpeg"),
+                                                                  1,
+                                                                  NULL);
+    if (!dst) {
+        CGImageRelease(cgImg);
+        return sourceData;
+    }
+    NSDictionary *encOpts = @{
+        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(clampedQ),
+    };
+    CGImageDestinationAddImage(dst, cgImg, (__bridge CFDictionaryRef)encOpts);
+    BOOL ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    CGImageRelease(cgImg);
+    return (ok && outData.length > 0) ? outData : sourceData;
+}
+
 + (void)captureScreenshotPNG:(CGRect)rect completion:(T3AutoDataCompletion)completion {
-    [self captureScreenshotPNG:rect allowAuthRetry:YES completion:completion];
+    [self captureScreenshotWithRect:rect
+                                uti:@"public.png"
+                            quality:1.0
+                             maxDim:0
+                     allowAuthRetry:YES
+                         completion:completion];
 }
 
 + (void)captureScreenshotPNG:(CGRect)rect
               allowAuthRetry:(BOOL)allowAuthRetry
                   completion:(T3AutoDataCompletion)completion {
+    [self captureScreenshotWithRect:rect
+                                uti:@"public.png"
+                            quality:1.0
+                             maxDim:0
+                     allowAuthRetry:allowAuthRetry
+                         completion:completion];
+}
+
++ (void)captureScreenshotJPEGWithMaxDim:(NSInteger)maxDim
+                                quality:(CGFloat)quality
+                             completion:(T3AutoDataCompletion)completion {
+    CGFloat clampedQ = MAX(0.1, MIN(quality, 1.0));
+    [self captureScreenshotWithRect:CGRectNull
+                                uti:@"public.jpeg"
+                            quality:clampedQ
+                             maxDim:maxDim
+                     allowAuthRetry:YES
+                         completion:completion];
+}
+
++ (void)captureScreenshotWithRect:(CGRect)rect
+                              uti:(NSString *)uti
+                          quality:(CGFloat)quality
+                           maxDim:(NSInteger)maxDim
+                   allowAuthRetry:(BOOL)allowAuthRetry
+                       completion:(T3AutoDataCompletion)completion {
     id proxy = [self currentProxy];
     if (!proxy) {
         completion(nil, T3MakeError(-10, @"No daemonProxy"));
         return;
     }
 
-    // Prefer XCTScreenshotRequest -> _XCT_requestScreenshot:withReply: (returns XCTImage*)
-    long long screenID = 1;
-    Class uiScreenCls = NSClassFromString(@"XCUIScreen");
-    if (uiScreenCls && [uiScreenCls respondsToSelector:@selector(mainScreen)]) {
-        @try {
-            id screen = [uiScreenCls mainScreen];
-            if (screen && [screen respondsToSelector:@selector(displayID)]) {
-                long long did = [screen displayID];
-                if (did > 0) screenID = did;
-            }
-        } @catch (__unused NSException *ex) {}
-    }
+    long long screenID = T3CachedDisplayID();
     CGRect targetRect = (CGRectIsEmpty(rect) || CGRectIsNull(rect)) ? CGRectNull : rect;
+    BOOL wantsJPEG = [uti isEqualToString:@"public.jpeg"];
+    CGFloat clampedQ = wantsJPEG ? MAX(0.1, MIN(quality, 1.0)) : 1.0;
 
     void (^handleResult)(NSData * _Nullable, NSError * _Nullable, NSInteger, NSString *) =
         ^(NSData * _Nullable data, NSError * _Nullable error, NSInteger emptyCode, NSString *emptyMsg) {
             if (error && allowAuthRetry && T3IsNotAuthorizedError(error)) {
                 T3RetryAfterEnableAutomationMode(error, ^{
-                    [self captureScreenshotPNG:rect allowAuthRetry:NO completion:completion];
+                    [self captureScreenshotWithRect:rect
+                                                uti:uti
+                                            quality:quality
+                                             maxDim:maxDim
+                                     allowAuthRetry:NO
+                                         completion:completion];
                 }, ^(NSError *combinedError) {
                     completion(nil, combinedError);
                 });
@@ -894,7 +1060,14 @@ static id _Nullable T3SharedXAMObserver(void) {
             }
             if (data.length > 0) {
                 T3RecordAuthorizedOK();
-                completion(data, nil);
+                if (wantsJPEG && maxDim > 0) {
+                    dispatch_async(gImageWorkQueue, ^{
+                        NSData *scaled = T3DownscaleToJPEG(data, maxDim, clampedQ);
+                        completion(scaled, nil);
+                    });
+                } else {
+                    completion(data, nil);
+                }
             } else {
                 completion(nil, T3MakeError(emptyCode, emptyMsg));
             }
@@ -903,7 +1076,7 @@ static id _Nullable T3SharedXAMObserver(void) {
     Class reqCls = NSClassFromString(@"XCTScreenshotRequest");
     Class encCls = NSClassFromString(@"XCTImageEncoding");
     if (reqCls && encCls && [proxy respondsToSelector:@selector(_XCT_requestScreenshot:withReply:)]) {
-        id encoding = [[encCls alloc] initWithUniformTypeIdentifier:@"public.png" compressionQuality:1.0];
+        id encoding = [[encCls alloc] initWithUniformTypeIdentifier:uti compressionQuality:clampedQ];
         id request = [[reqCls alloc] initWithScreenID:(NSInteger)screenID rect:targetRect encoding:encoding];
         [proxy _XCT_requestScreenshot:request withReply:^(id _Nullable image, NSError * _Nullable error) {
             if (error || !image) {
@@ -922,10 +1095,10 @@ static id _Nullable T3SharedXAMObserver(void) {
     }
 
     if ([proxy respondsToSelector:@selector(_XCT_requestScreenshotOfScreenWithID:withRect:uti:compressionQuality:withReply:)]) {
-        [proxy _XCT_requestScreenshotOfScreenWithID:1
+        [proxy _XCT_requestScreenshotOfScreenWithID:(NSInteger)screenID
                                            withRect:rect
-                                                uti:@"public.png"
-                                 compressionQuality:1.0
+                                                uti:uti
+                                 compressionQuality:clampedQ
                                           withReply:^(NSData * _Nullable data, NSError * _Nullable error) {
             handleResult(data, error, -13, @"Screenshot data empty");
         }];
@@ -940,6 +1113,29 @@ static id _Nullable T3SharedXAMObserver(void) {
     }
 
     completion(nil, T3MakeError(-15, @"No screenshot selector on daemonProxy"));
+}
+
+static void T3SynthesizeEventFast(id proxy, id record, void (^finish)(NSError * _Nullable)) {
+    // Call _XCT_synthesizeEvent:implicitConfirmationInterval:completion: with 0.0s directly.
+    // XCTestSession._XCT_synthesizeEvent:completion: hardcodes implicitConfirmationInterval=5.0s
+    // in testmanagerd, causing a 5.0-5.9s stall whenever AX confirmation notifications do not fire.
+    // The 0.0s interval still executes the full HID touch/typing stream to completion, then skips
+    // the 5.0s post-event semaphore stall.
+    if ([proxy respondsToSelector:@selector(_XCT_synthesizeEvent:implicitConfirmationInterval:completion:)]) {
+        [proxy _XCT_synthesizeEvent:record
+       implicitConfirmationInterval:0.0
+                         completion:^(NSError * _Nullable error) {
+            finish(error);
+        }];
+        return;
+    }
+    if ([proxy respondsToSelector:@selector(_XCT_synthesizeEvent:completion:)]) {
+        [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
+            finish(error);
+        }];
+        return;
+    }
+    finish(T3MakeError(-22, @"No synthesizeEvent selector on daemonProxy"));
 }
 
 + (void)synthesizeTapAtPoint:(CGPoint)point
@@ -960,7 +1156,7 @@ static id _Nullable T3SharedXAMObserver(void) {
         return;
     }
 
-    NSTimeInterval hold = MAX(0.02, MIN(duration, 10.0));
+    NSTimeInterval hold = MAX(0.015, MIN(duration, 10.0));
     id path = [[pathCls alloc] initForTouchAtPoint:point offset:0.0];
     [path liftUpAtOffset:hold];
 
@@ -981,19 +1177,7 @@ static id _Nullable T3SharedXAMObserver(void) {
         completion(err);
     };
 
-    // Prefer direct in-process synthesizeWithError: (zero 5s quiescence stall).
-    if ([record respondsToSelector:@selector(synthesizeWithError:)]) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            NSError *err = nil;
-            BOOL ok = [record synthesizeWithError:&err];
-            finish(ok ? nil : (err ?: T3MakeError(-22, @"synthesizeWithError returned NO")));
-        });
-        return;
-    }
-
-    [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
-        finish(error);
-    }];
+    T3SynthesizeEventFast(proxy, record, finish);
 }
 
 + (void)synthesizeSwipeFrom:(CGPoint)fromPoint
@@ -1016,10 +1200,10 @@ static id _Nullable T3SharedXAMObserver(void) {
         return;
     }
 
-    NSTimeInterval dur = MAX(0.08, MIN(duration, 10.0));
+    NSTimeInterval dur = MAX(0.05, MIN(duration, 10.0));
     id path = [[pathCls alloc] initForTouchAtPoint:fromPoint offset:0.0];
     [path moveToPoint:toPoint atOffset:dur];
-    [path liftUpAtOffset:dur + 0.02];
+    [path liftUpAtOffset:dur + 0.015];
 
     id record = [[recCls alloc] initWithName:@"t3bridge-swipe"
                         interfaceOrientation:T3CurrentInterfaceOrientation()];
@@ -1038,18 +1222,7 @@ static id _Nullable T3SharedXAMObserver(void) {
         completion(err);
     };
 
-    if ([record respondsToSelector:@selector(synthesizeWithError:)]) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            NSError *err = nil;
-            BOOL ok = [record synthesizeWithError:&err];
-            finish(ok ? nil : (err ?: T3MakeError(-23, @"synthesizeWithError returned NO")));
-        });
-        return;
-    }
-
-    [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
-        finish(error);
-    }];
+    T3SynthesizeEventFast(proxy, record, finish);
 }
 
 + (void)performDeviceButtonPage:(NSUInteger)page
@@ -1064,6 +1237,23 @@ static id _Nullable T3SharedXAMObserver(void) {
                        duration:(NSTimeInterval)duration
                  allowAuthRetry:(BOOL)allowAuthRetry
                      completion:(T3AutoVoidCompletion)completion {
+    // Fast-path Home on Face ID iPhones (bottom home-indicator swipe via 0s-confirmation synthesis):
+    // testmanagerd's _queue_performButtonEvent hardcodes a 5.0s AX confirmation stall with no
+    // implicitConfirmationInterval override, whereas home-indicator swipe finishes in ~120ms.
+    if (page == 0x0C && usage == 0x40 && [self cachedHasHomeIndicator]) {
+        CGRect bounds = T3CachedScreenBounds();
+        if (bounds.size.width > 100 && bounds.size.height > 400) {
+            CGPoint startPt = CGPointMake(bounds.size.width * 0.5, bounds.size.height - 3.0);
+            CGPoint endPt = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.52);
+            [self synthesizeSwipeFrom:startPt
+                                   to:endPt
+                             duration:0.10
+                       allowAuthRetry:allowAuthRetry
+                           completion:completion];
+            return;
+        }
+    }
+
     id proxy = [self currentProxy];
     Class evtCls = NSClassFromString(@"XCDeviceEvent");
     if (!proxy || !evtCls) {
@@ -1097,11 +1287,13 @@ maximumFrequency:(NSUInteger)frequency
   allowAuthRetry:(BOOL)allowAuthRetry
       completion:(T3AutoVoidCompletion)completion {
     id proxy = [self currentProxy];
-    if (!proxy || ![proxy respondsToSelector:@selector(_XCT_sendString:maximumFrequency:completion:)]) {
-        completion(T3MakeError(-40, @"_XCT_sendString unavailable"));
+    if (!proxy) {
+        completion(T3MakeError(-40, @"No daemonProxy"));
         return;
     }
-    [proxy _XCT_sendString:text maximumFrequency:MAX(1, frequency) completion:^(NSError * _Nullable error) {
+
+    NSUInteger speed = MAX(1, frequency);
+    void (^finish)(NSError * _Nullable) = ^(NSError * _Nullable error) {
         if (error && allowAuthRetry && T3IsNotAuthorizedError(error)) {
             T3RetryAfterEnableAutomationMode(error, ^{
                 [self sendText:text maximumFrequency:frequency allowAuthRetry:NO completion:completion];
@@ -1112,7 +1304,33 @@ maximumFrequency:(NSUInteger)frequency
         }
         if (error) { T3RecordDaemonError(error); } else { T3RecordAuthorizedOK(); }
         completion(error);
-    }];
+    };
+
+    // Route text input through _XCT_synthesizeEvent:implicitConfirmationInterval:0.0 via
+    // XCPointerEventPath.initForTextInput so typing also avoids testmanagerd's 5.0s AX stall.
+    Class pathCls = NSClassFromString(@"XCPointerEventPath");
+    Class recCls = NSClassFromString(@"XCSynthesizedEventRecord");
+    if (pathCls && recCls &&
+        [proxy respondsToSelector:@selector(_XCT_synthesizeEvent:implicitConfirmationInterval:completion:)] &&
+        [pathCls instancesRespondToSelector:@selector(initForTextInput)] &&
+        [pathCls instancesRespondToSelector:@selector(typeText:atOffset:typingSpeed:shouldRedact:)]) {
+        id path = [[pathCls alloc] initForTextInput];
+        [path typeText:text atOffset:0.0 typingSpeed:speed shouldRedact:NO];
+        id record = [[recCls alloc] initWithName:@"t3bridge-keys"
+                            interfaceOrientation:T3CurrentInterfaceOrientation()];
+        if ([record respondsToSelector:@selector(unsetInterfaceOrientation)]) {
+            [record unsetInterfaceOrientation];
+        }
+        [record addPointerEventPath:path];
+        T3SynthesizeEventFast(proxy, record, finish);
+        return;
+    }
+
+    if (![proxy respondsToSelector:@selector(_XCT_sendString:maximumFrequency:completion:)]) {
+        completion(T3MakeError(-40, @"_XCT_sendString unavailable"));
+        return;
+    }
+    [proxy _XCT_sendString:text maximumFrequency:speed completion:finish];
 }
 
 + (void)launchAppWithBundleID:(NSString *)bundleID completion:(T3AutoVoidCompletion)completion {
@@ -1205,40 +1423,97 @@ static NSString *T3ElementTypeName(NSUInteger rawType) {
     }
 }
 
-static NSArray<NSString *> *T3SnapshotAttributes(void) {
-    // Exclude XC_kAXXCAttributeVisibleFrame (triggers slow per-node occlusion raycasting on iOS 18).
-    NSArray<NSString *> *base = @[
+static NSString *T3ShortElementType(NSUInteger rawType) {
+    switch (rawType) {
+        case 9: return @"Btn";
+        case 48: return @"Txt";
+        case 44:
+        case 49: return @"Input";
+        case 45:
+        case 50: return @"SecInput";
+        case 52: return @"TextView";
+        case 57: return @"Search";
+        case 40: return @"Switch";
+        case 33: return @"Slider";
+        case 41: return @"Link";
+        case 43: return @"Img";
+        case 64: return @"Cell";
+        case 22: return @"TabBar";
+        case 21: return @"NavBar";
+        case 20: return @"Key";
+        case 7: return @"Alert";
+        case 5: return @"Sheet";
+        case 29: return @"Icon";
+        case 38: return @"Seg";
+        case 46: return @"Scroll";
+        default: return @"El";
+    }
+}
+
+static BOOL T3IsInteractiveElementType(NSUInteger rawType) {
+    switch (rawType) {
+        case 9:  // Button
+        case 20: // Key
+        case 29: // Icon
+        case 33: // Slider
+        case 38: // SegmentedControl
+        case 40: // Switch
+        case 41: // Link
+        case 44: // TextField
+        case 45: // SecureTextField
+        case 49: // TextField
+        case 50: // SecureTextField
+        case 52: // TextView
+        case 57: // SearchField
+        case 64: // Cell
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static NSString *T3TrimmedString(id _Nullable obj, NSUInteger maxLen) {
+    if (!obj || obj == NSNull.null) return @"";
+    NSString *s = [obj isKindOfClass:NSString.class] ? (NSString *)obj : [obj description];
+    if (s.length == 0) return @"";
+    s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (s.length > maxLen) {
+        s = [s substringToIndex:maxLen];
+    }
+    return s;
+}
+
+static NSArray<NSString *> *T3SnapshotAttributesLean(void) {
+    // Lean attributes without XC_kAXXCAttributeVisibleFrame (avoids slow per-node occlusion raycasts).
+    return @[
         @"XC_kAXXCAttributeLabel",
         @"XC_kAXXCAttributeValue",
         @"XC_kAXXCAttributeIdentifier",
         @"XC_kAXXCAttributeFrame",
         @"XC_kAXXCAttributeElementType",
-        @"XC_kAXXCAttributeTraits",
         @"XC_kAXXCAttributePlaceholderValue",
         @"XC_kAXXCAttributeIsUserInteractionEnabled",
         @"XC_kAXXCAttributeChildren",
     ];
-    Class snapCls = NSClassFromString(@"XCElementSnapshot");
-    if (snapCls && [snapCls respondsToSelector:@selector(sanitizedElementSnapshotHierarchyAttributesForAttributes:isMacOS:)]) {
-        @try {
-            NSArray<NSString *> *sanitized = [snapCls sanitizedElementSnapshotHierarchyAttributesForAttributes:base isMacOS:NO];
-            if (sanitized.count > 0) {
-                return sanitized;
-            }
-        } @catch (__unused NSException *ex) {}
-    }
-    return base;
+}
+
+static NSArray<NSString *> *T3SnapshotAttributes(void) {
+    return T3SnapshotAttributesLean();
+}
+
+static NSDictionary *T3SnapshotParametersWithLimits(NSInteger maxDepth, NSInteger maxChildren) {
+    NSInteger depth = MAX(1, MIN(maxDepth, 24));
+    NSInteger children = MAX(8, MIN(maxChildren, 256));
+    return @{
+        @"maxDepth": @(depth),
+        @"maxChildren": @(children),
+        @"maxArrayCount": @(children),
+        @"traverseFromParentsToChildren": @(YES),
+    };
 }
 
 static NSDictionary *T3SnapshotParameters(void) {
-    // Bounded snapshot parameters: XCAXClient_iOS.defaultParameters uses INT_MAX for depth/children,
-    // which can stall testmanagerd for >20s on complex iOS 18 views.
-    return @{
-        @"maxDepth": @(20),
-        @"maxChildren": @(128),
-        @"maxArrayCount": @(128),
-        @"traverseFromParentsToChildren": @(YES),
-    };
+    return T3SnapshotParametersWithLimits(16, 96);
 }
 
 static const NSInteger kT3MaxSourceDepth = 20;
@@ -1462,9 +1737,22 @@ static void T3SerializeUIKitNode(id obj, NSMutableString *xml, NSInteger depth, 
     }
 }
 
+static void T3RunOnMainShortIfActive(NSTimeInterval timeoutSec, dispatch_block_t block) {
+    if (NSThread.isMainThread) {
+        block();
+        return;
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        block();
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSec * NSEC_PER_SEC)));
+}
+
 static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
     __block NSString *result = nil;
-    T3RunOnMainBounded(0.5, ^{
+    T3RunOnMainShortIfActive(0.15, ^{
         UIApplication *app = UIApplication.sharedApplication;
         if (requireActive && app.applicationState != UIApplicationStateActive) {
             return;
@@ -1482,7 +1770,7 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
         }
         if (windows.count == 0) return;
 
-        CGRect screenBounds = UIScreen.mainScreen.bounds;
+        CGRect screenBounds = T3CachedScreenBounds();
         NSString *bundleName = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"]
             ?: NSBundle.mainBundle.infoDictionary[@"CFBundleName"]
             ?: @"T3PhoneBridge";
@@ -1506,6 +1794,246 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
         result = [xml copy];
     });
     return result;
+}
+
+static void T3CollectUIKitElements(id obj,
+                                   CGRect screenBounds,
+                                   NSInteger depth,
+                                   NSInteger maxDepth,
+                                   NSInteger maxNodes,
+                                   NSMutableArray<NSDictionary<NSString *, id> *> *out,
+                                   NSMutableSet<NSString *> *seenKeys) {
+    if (!obj || depth > maxDepth || (NSInteger)out.count >= maxNodes) return;
+
+    if ([obj isKindOfClass:UIView.class]) {
+        UIView *view = (UIView *)obj;
+        if (view.isHidden || view.alpha < 0.01) return;
+
+        CGRect frame = [view convertRect:view.bounds toView:nil];
+        if (frame.size.width >= 2.0 && frame.size.height >= 2.0 && CGRectIntersectsRect(frame, screenBounds)) {
+            NSString *label = T3TrimmedString(view.accessibilityLabel, 80);
+            if (label.length == 0) {
+                if ([view isKindOfClass:UIButton.class]) {
+                    label = T3TrimmedString(((UIButton *)view).currentTitle, 80);
+                } else if ([view isKindOfClass:UILabel.class]) {
+                    label = T3TrimmedString(((UILabel *)view).text, 80);
+                }
+            }
+            NSString *val = T3TrimmedString(view.accessibilityValue, 80);
+            if (val.length == 0 && [view isKindOfClass:UITextField.class]) {
+                UITextField *tf = (UITextField *)view;
+                val = T3TrimmedString(tf.text.length > 0 ? tf.text : tf.placeholder, 80);
+            } else if (val.length == 0 && [view isKindOfClass:UISwitch.class]) {
+                val = ((UISwitch *)view).isOn ? @"1" : @"0";
+            }
+            NSString *ident = T3TrimmedString(view.accessibilityIdentifier, 60);
+            NSString *bestLabel = label.length > 0 ? label : (val.length > 0 ? val : ident);
+
+            NSString *shortType = @"El";
+            BOOL interactive = NO;
+            if ([view isKindOfClass:UIButton.class] || (view.accessibilityTraits & UIAccessibilityTraitButton) != 0) {
+                shortType = @"Btn"; interactive = YES;
+            } else if ([view isKindOfClass:UILabel.class]) {
+                shortType = @"Txt";
+            } else if ([view isKindOfClass:UITextField.class]) {
+                shortType = @"Input"; interactive = YES;
+            } else if ([view isKindOfClass:UITextView.class]) {
+                shortType = @"TextView"; interactive = YES;
+            } else if ([view isKindOfClass:UISwitch.class]) {
+                shortType = @"Switch"; interactive = YES;
+            } else if ([view isKindOfClass:UISlider.class]) {
+                shortType = @"Slider"; interactive = YES;
+            } else if ([view isKindOfClass:UITableViewCell.class] || [view isKindOfClass:UICollectionViewCell.class]) {
+                shortType = @"Cell"; interactive = YES;
+            }
+
+            if (interactive || bestLabel.length > 0) {
+                NSInteger rx = (NSInteger)llround(frame.origin.x);
+                NSInteger ry = (NSInteger)llround(frame.origin.y);
+                NSInteger rw = (NSInteger)llround(frame.size.width);
+                NSInteger rh = (NSInteger)llround(frame.size.height);
+                NSString *dedup = [NSString stringWithFormat:@"%ld,%ld,%ld,%ld|%@", (long)rx, (long)ry, (long)rw, (long)rh, bestLabel];
+                if (![seenKeys containsObject:dedup]) {
+                    [seenKeys addObject:dedup];
+                    NSString *ref = [NSString stringWithFormat:@"e%lu", (unsigned long)(out.count + 1)];
+                    NSMutableDictionary<NSString *, id> *item = [@{
+                        @"r": ref,
+                        @"t": shortType,
+                        @"l": bestLabel,
+                        @"c": @[ @(rx + rw / 2), @(ry + rh / 2) ],
+                        @"b": @[ @(rx), @(ry), @(rw), @(rh) ],
+                    } mutableCopy];
+                    if (val.length > 0 && ![val isEqualToString:bestLabel]) {
+                        item[@"v"] = val;
+                    }
+                    [out addObject:item];
+                }
+            }
+        }
+
+        NSArray *axElems = view.accessibilityElements;
+        NSArray *children = (axElems.count > 0) ? axElems : view.subviews;
+        for (id child in children) {
+            if ((NSInteger)out.count >= maxNodes) break;
+            T3CollectUIKitElements(child, screenBounds, depth + 1, maxDepth, maxNodes, out, seenKeys);
+        }
+        return;
+    }
+
+    // UIAccessibilityElement / SwiftUI proxy
+    CGRect frame = [obj respondsToSelector:@selector(accessibilityFrame)] ? [obj accessibilityFrame] : CGRectZero;
+    if (frame.size.width >= 2.0 && frame.size.height >= 2.0 && CGRectIntersectsRect(frame, screenBounds)) {
+        NSString *label = T3TrimmedString([obj respondsToSelector:@selector(accessibilityLabel)] ? [obj accessibilityLabel] : nil, 80);
+        NSString *val = T3TrimmedString([obj respondsToSelector:@selector(accessibilityValue)] ? [obj accessibilityValue] : nil, 80);
+        NSString *ident = T3TrimmedString([obj respondsToSelector:@selector(accessibilityIdentifier)] ? [obj accessibilityIdentifier] : nil, 60);
+        NSString *bestLabel = label.length > 0 ? label : (val.length > 0 ? val : ident);
+        UIAccessibilityTraits traits = [obj respondsToSelector:@selector(accessibilityTraits)] ? [obj accessibilityTraits] : UIAccessibilityTraitNone;
+        NSString *shortType = @"El";
+        BOOL interactive = NO;
+        if ((traits & UIAccessibilityTraitButton) != 0) { shortType = @"Btn"; interactive = YES; }
+        else if ((traits & UIAccessibilityTraitLink) != 0) { shortType = @"Link"; interactive = YES; }
+        else if ((traits & UIAccessibilityTraitStaticText) != 0) { shortType = @"Txt"; }
+        else if ((traits & UIAccessibilityTraitImage) != 0) { shortType = @"Img"; }
+
+        if (interactive || bestLabel.length > 0) {
+            NSInteger rx = (NSInteger)llround(frame.origin.x);
+            NSInteger ry = (NSInteger)llround(frame.origin.y);
+            NSInteger rw = (NSInteger)llround(frame.size.width);
+            NSInteger rh = (NSInteger)llround(frame.size.height);
+            NSString *dedup = [NSString stringWithFormat:@"%ld,%ld,%ld,%ld|%@", (long)rx, (long)ry, (long)rw, (long)rh, bestLabel];
+            if (![seenKeys containsObject:dedup]) {
+                [seenKeys addObject:dedup];
+                NSString *ref = [NSString stringWithFormat:@"e%lu", (unsigned long)(out.count + 1)];
+                NSMutableDictionary<NSString *, id> *item = [@{
+                    @"r": ref,
+                    @"t": shortType,
+                    @"l": bestLabel,
+                    @"c": @[ @(rx + rw / 2), @(ry + rh / 2) ],
+                    @"b": @[ @(rx), @(ry), @(rw), @(rh) ],
+                } mutableCopy];
+                if (val.length > 0 && ![val isEqualToString:bestLabel]) {
+                    item[@"v"] = val;
+                }
+                [out addObject:item];
+            }
+        }
+    }
+    NSArray *children = [obj respondsToSelector:@selector(accessibilityElements)] ? [obj accessibilityElements] : nil;
+    if ([children isKindOfClass:NSArray.class]) {
+        for (id child in children) {
+            if ((NSInteger)out.count >= maxNodes) break;
+            T3CollectUIKitElements(child, screenBounds, depth + 1, maxDepth, maxNodes, out, seenKeys);
+        }
+    }
+}
+
+static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitElements(NSInteger maxDepth, NSInteger maxNodes) {
+    __block NSArray<NSDictionary<NSString *, id> *> *result = nil;
+    T3RunOnMainShortIfActive(0.15, ^{
+        UIApplication *app = UIApplication.sharedApplication;
+        NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+        for (UIScene *scene in app.connectedScenes) {
+            if ([scene isKindOfClass:UIWindowScene.class]) {
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                    if (!w.isHidden && w.alpha >= 0.01) {
+                        [windows addObject:w];
+                    }
+                }
+            }
+        }
+        if (windows.count == 0) return;
+        CGRect bounds = T3CachedScreenBounds();
+        NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(maxNodes, 128)];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (UIWindow *w in windows) {
+            T3CollectUIKitElements(w, bounds, 0, maxDepth, maxNodes, out, seen);
+        }
+        result = [out copy];
+    });
+    return result;
+}
+
++ (void)collectSnapshotElements:(id)node
+                   screenBounds:(CGRect)screenBounds
+                          depth:(NSInteger)depth
+                       maxDepth:(NSInteger)maxDepth
+                       maxNodes:(NSInteger)maxNodes
+                            out:(NSMutableArray<NSDictionary<NSString *, id> *> *)out
+                       seenKeys:(NSMutableSet<NSString *> *)seenKeys {
+    if (!node || depth > maxDepth || (NSInteger)out.count >= maxNodes) return;
+
+    NSNumber *typeNum = T3SafeKVC(node, @"elementType") ?: T3SafeKVC(node, @"XC_kAXXCAttributeElementType");
+    NSUInteger rawType = typeNum ? typeNum.unsignedIntegerValue : 0;
+
+    CGRect frame = CGRectZero;
+    id frameObj = T3SafeKVC(node, @"frame") ?: T3SafeKVC(node, @"XC_kAXXCAttributeFrame");
+    if ([frameObj isKindOfClass:NSValue.class]) {
+        frame = [(NSValue *)frameObj CGRectValue];
+    } else if ([frameObj isKindOfClass:NSDictionary.class]) {
+        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)frameObj, &frame);
+    }
+
+    BOOL onScreen = (frame.size.width >= 2.0 && frame.size.height >= 2.0 && CGRectIntersectsRect(frame, screenBounds));
+    BOOL isContainerType = (rawType == 2 || rawType == 4 || rawType == 3 || rawType == 46 || rawType == 63 || rawType == 32);
+
+    if (onScreen && !isContainerType) {
+        NSString *label = T3TrimmedString(T3SafeKVC(node, @"label") ?: T3SafeKVC(node, @"XC_kAXXCAttributeLabel"), 80);
+        if (label.length == 0) {
+            label = T3TrimmedString(T3SafeKVC(node, @"title"), 80);
+        }
+        NSString *val = T3TrimmedString(T3SafeKVC(node, @"value") ?: T3SafeKVC(node, @"XC_kAXXCAttributeValue"), 80);
+        if (val.length == 0) {
+            val = T3TrimmedString(T3SafeKVC(node, @"placeholderValue") ?: T3SafeKVC(node, @"XC_kAXXCAttributePlaceholderValue"), 80);
+        }
+        NSString *ident = T3TrimmedString(T3SafeKVC(node, @"identifier") ?: T3SafeKVC(node, @"XC_kAXXCAttributeIdentifier"), 60);
+        NSString *bestLabel = label.length > 0 ? label : (val.length > 0 ? val : ident);
+
+        BOOL interactive = T3IsInteractiveElementType(rawType);
+        NSNumber *enabledNum = T3SafeKVC(node, @"isEnabled") ?: T3SafeKVC(node, @"enabled") ?: T3SafeKVC(node, @"XC_kAXXCAttributeIsUserInteractionEnabled");
+        BOOL enabled = enabledNum ? enabledNum.boolValue : YES;
+
+        // Skip giant full-screen backdrop nodes without labels.
+        BOOL isBackdrop = (frame.size.width >= screenBounds.size.width * 0.95 &&
+                           frame.size.height >= screenBounds.size.height * 0.85 &&
+                           bestLabel.length == 0);
+
+        if (!isBackdrop && enabled && (interactive || bestLabel.length > 0)) {
+            NSInteger rx = (NSInteger)llround(frame.origin.x);
+            NSInteger ry = (NSInteger)llround(frame.origin.y);
+            NSInteger rw = (NSInteger)llround(frame.size.width);
+            NSInteger rh = (NSInteger)llround(frame.size.height);
+            NSString *dedup = [NSString stringWithFormat:@"%ld,%ld,%ld,%ld|%@", (long)rx, (long)ry, (long)rw, (long)rh, bestLabel];
+            if (![seenKeys containsObject:dedup]) {
+                [seenKeys addObject:dedup];
+                NSString *ref = [NSString stringWithFormat:@"e%lu", (unsigned long)(out.count + 1)];
+                NSMutableDictionary<NSString *, id> *item = [@{
+                    @"r": ref,
+                    @"t": T3ShortElementType(rawType),
+                    @"l": bestLabel,
+                    @"c": @[ @(rx + rw / 2), @(ry + rh / 2) ],
+                    @"b": @[ @(rx), @(ry), @(rw), @(rh) ],
+                } mutableCopy];
+                if (val.length > 0 && ![val isEqualToString:bestLabel]) {
+                    item[@"v"] = val;
+                }
+                [out addObject:item];
+            }
+        }
+    }
+
+    NSArray *children = T3SafeKVC(node, @"children") ?: T3SafeKVC(node, @"XC_kAXXCAttributeChildren");
+    if ([children isKindOfClass:NSArray.class] && children.count > 0 && depth < maxDepth && (NSInteger)out.count < maxNodes) {
+        for (id child in children) {
+            if ((NSInteger)out.count >= maxNodes) break;
+            [self collectSnapshotElements:child
+                             screenBounds:screenBounds
+                                    depth:depth + 1
+                                 maxDepth:maxDepth
+                                 maxNodes:maxNodes
+                                      out:out
+                                 seenKeys:seenKeys];
+        }
+    }
 }
 
 + (void)ensureAccessibilityLoadedWithTimeout:(NSTimeInterval)timeout
@@ -1559,7 +2087,7 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
             gAXLoaded = YES;
             [gStateLock unlock];
             if ([proxy respondsToSelector:@selector(_XCT_setAXTimeout:reply:)]) {
-                [proxy _XCT_setAXTimeout:3.0 reply:^(NSError * _Nullable timeoutErr) {
+                [proxy _XCT_setAXTimeout:1.5 reply:^(NSError * _Nullable timeoutErr) {
                     (void)timeoutErr;
                 }];
             }
@@ -1569,7 +2097,7 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
                     id dev = [devCls sharedDevice];
                     id axClient = [dev respondsToSelector:@selector(accessibilityInterface)] ? [dev accessibilityInterface] : nil;
                     if (axClient && [axClient respondsToSelector:@selector(setAXTimeout:)]) {
-                        [axClient setAXTimeout:3.0];
+                        [axClient setAXTimeout:1.5];
                     }
                 }
             } @catch (__unused NSException *ex) {}
@@ -1690,6 +2218,266 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
     tryLegacyRequest();
 }
 
++ (void)resolveSystemAppWithSession:(id _Nullable)session
+                              proxy:(id _Nullable)proxy
+                            timeout:(NSTimeInterval)timeout
+                         completion:(void (^)(id _Nullable systemApp, NSError * _Nullable error))completion {
+    [gStateLock lock];
+    id cached = gCachedSystemApp;
+    [gStateLock unlock];
+    if (cached != nil) {
+        completion(cached, nil);
+        return;
+    }
+
+    Class axElemCls = NSClassFromString(@"XCAccessibilityElement");
+    id deviceElem = (axElemCls && [axElemCls respondsToSelector:@selector(deviceElement)])
+        ? [axElemCls deviceElement]
+        : nil;
+    if (!deviceElem) {
+        completion(nil, T3MakeError(-68, @"XCAccessibilityElement.deviceElement unavailable"));
+        return;
+    }
+
+    [self fetchAttributes:@[@"XC_kAXXCAttributeSystemAppApplication"]
+               forElement:deviceElem
+                  session:session
+                    proxy:proxy
+                  timeout:timeout
+               completion:^(NSDictionary * _Nullable sysDict, NSError * _Nullable sysErr) {
+        id systemApp = [sysDict isKindOfClass:NSDictionary.class]
+            ? sysDict[@"XC_kAXXCAttributeSystemAppApplication"]
+            : nil;
+        if (systemApp) {
+            [gStateLock lock];
+            gCachedSystemApp = systemApp;
+            [gStateLock unlock];
+        }
+        completion(systemApp, sysErr);
+    }];
+}
+
++ (void)fetchElementsWithTimeout:(NSTimeInterval)timeout
+                        maxDepth:(NSInteger)maxDepth
+                     maxChildren:(NSInteger)maxChildren
+                        maxNodes:(NSInteger)maxNodes
+                      completion:(T3AutoDictCompletion)completion {
+    [self fetchElementsWithTimeout:timeout
+                          maxDepth:maxDepth
+                       maxChildren:maxChildren
+                          maxNodes:maxNodes
+                    allowAuthRetry:YES
+                        completion:completion];
+}
+
++ (void)fetchElementsWithTimeout:(NSTimeInterval)timeout
+                        maxDepth:(NSInteger)maxDepth
+                     maxChildren:(NSInteger)maxChildren
+                        maxNodes:(NSInteger)maxNodes
+                  allowAuthRetry:(BOOL)allowAuthRetry
+                      completion:(T3AutoDictCompletion)completion {
+    [gStateLock lock];
+    id session = gRetainedSession;
+    id proxy = gRetainedProxy;
+    [gStateLock unlock];
+
+    CGRect screenBounds = T3CachedScreenBounds();
+    NSArray<NSNumber *> *ptsArr = @[
+        @((NSInteger)llround(screenBounds.size.width)),
+        @((NSInteger)llround(screenBounds.size.height)),
+    ];
+
+    if (!proxy) {
+        completion(nil, T3MakeError(-60, @"No daemonProxy"));
+        return;
+    }
+
+    NSTimeInterval budget = MAX(0.5, MIN(timeout, 6.0));
+    NSInteger clampedDepth = MAX(2, MIN(maxDepth > 0 ? maxDepth : 10, 20));
+    NSInteger clampedChildren = MAX(8, MIN(maxChildren > 0 ? maxChildren : 48, 128));
+    NSInteger clampedNodes = MAX(10, MIN(maxNodes > 0 ? maxNodes : 120, 400));
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + budget;
+
+    NSLock *onceLock = [[NSLock alloc] init];
+    __block BOOL finished = NO;
+    T3AutoDictCompletion finish = ^(NSDictionary<NSString *, id> * _Nullable result, NSError * _Nullable err) {
+        [onceLock lock];
+        BOOL go = !finished;
+        finished = YES;
+        [onceLock unlock];
+        if (!go) return;
+        completion(result, err);
+    };
+    BOOL (^disarmForRetry)(void) = ^BOOL(void) {
+        [onceLock lock];
+        BOOL go = !finished;
+        finished = YES;
+        [onceLock unlock];
+        return go;
+    };
+
+    // Strict deadline — NEVER touch the main thread on timeout, ALWAYS return clean HTTP 200 JSON!
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(budget * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        finish(@{
+            @"pts": ptsArr,
+            @"elements": @[],
+            @"timedOut": @(YES),
+        }, nil);
+    });
+
+    void (^maybeRetry41)(NSError * _Nullable, dispatch_block_t) = ^(NSError * _Nullable err, dispatch_block_t onNon41) {
+        if (err && allowAuthRetry && T3IsNotAuthorizedError(err)) {
+            if (!disarmForRetry()) return;
+            T3RetryAfterEnableAutomationMode(err, ^{
+                [self fetchElementsWithTimeout:timeout
+                                      maxDepth:maxDepth
+                                   maxChildren:maxChildren
+                                      maxNodes:maxNodes
+                                allowAuthRetry:NO
+                                    completion:completion];
+            }, ^(NSError *combinedError) {
+                completion(nil, combinedError);
+            });
+            return;
+        }
+        if (err && T3IsNotAuthorizedError(err)) {
+            T3RecordAuthFailure(err);
+            finish(nil, err);
+            return;
+        }
+        onNon41();
+    };
+
+    NSArray<NSString *> *attrs = T3SnapshotAttributesLean();
+    NSDictionary *params = T3SnapshotParametersWithLimits(clampedDepth, clampedChildren);
+
+    dispatch_async(gSourceQueue, ^{
+        NSTimeInterval (^remaining)(NSTimeInterval) = ^NSTimeInterval(NSTimeInterval cap) {
+            NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
+            return MAX(0.15, MIN(rem, cap));
+        };
+
+        [self ensureAccessibilityLoadedWithTimeout:remaining(0.8) completion:^(NSError * _Nullable axLoadErr) {
+            maybeRetry41(axLoadErr, ^{
+                [self resolveSystemAppWithSession:session
+                                            proxy:proxy
+                                          timeout:remaining(0.6)
+                                       completion:^(id _Nullable systemApp, NSError * _Nullable sysErr) {
+                    maybeRetry41(sysErr, ^{
+                        if (!systemApp) {
+                            finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                            return;
+                        }
+
+                        [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
+                                   forElement:systemApp
+                                      session:session
+                                        proxy:proxy
+                                      timeout:remaining(0.5)
+                                   completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
+                            maybeRetry41(focusErr, ^{
+                                NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
+                                    ? focusDict[@"XC_kAXXCAttributeFocusedApplications"]
+                                    : nil;
+                                id rootElem = ([focused isKindOfClass:NSArray.class] && focused.count > 0)
+                                    ? focused.firstObject
+                                    : systemApp;
+
+                                int rootPID = 0;
+                                if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
+                                    @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
+                                }
+                                if (rootPID > 0 && rootPID == (int)getpid()) {
+                                    // Fast local UIKit walk when T3PhoneBridge itself is foregrounded (avoids self-AX deadlock).
+                                    NSArray *selfElems = T3CollectSelfUIKitElements(clampedDepth, clampedNodes);
+                                    if (selfElems != nil) {
+                                        T3RecordAuthorizedOK();
+                                        finish(@{
+                                            @"pts": ptsArr,
+                                            @"elements": selfElems,
+                                            @"timedOut": @(NO),
+                                        }, nil);
+                                        return;
+                                    }
+                                }
+
+                                [self fetchSnapshotForElement:rootElem
+                                                   attributes:attrs
+                                                   parameters:params
+                                                      session:session
+                                                        proxy:proxy
+                                                      timeout:remaining(1.2)
+                                                   completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
+                                    if (snapshot) {
+                                        id rootSnap = T3UnwrapSnapshotRoot(snapshot);
+                                        T3RecordAuthorizedOK();
+                                        NSMutableArray<NSDictionary<NSString *, id> *> *out =
+                                            [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
+                                        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                        [self collectSnapshotElements:rootSnap
+                                                         screenBounds:screenBounds
+                                                                depth:0
+                                                             maxDepth:clampedDepth
+                                                             maxNodes:clampedNodes
+                                                                  out:out
+                                                             seenKeys:seen];
+                                        finish(@{
+                                            @"pts": ptsArr,
+                                            @"elements": out,
+                                            @"timedOut": @(NO),
+                                        }, nil);
+                                        return;
+                                    }
+                                    maybeRetry41(snapErr, ^{
+                                        if (snapErr) T3RecordDaemonError(snapErr);
+                                        // If foreground app timed out and we still have >=350ms, try SpringBoard root once.
+                                        NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
+                                        if (rootElem != systemApp && rem >= 0.35) {
+                                            [self fetchSnapshotForElement:systemApp
+                                                               attributes:attrs
+                                                               parameters:params
+                                                                  session:session
+                                                                    proxy:proxy
+                                                                  timeout:rem
+                                                               completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
+                                                if (sbSnap) {
+                                                    id rootSnap = T3UnwrapSnapshotRoot(sbSnap);
+                                                    T3RecordAuthorizedOK();
+                                                    NSMutableArray<NSDictionary<NSString *, id> *> *out =
+                                                        [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
+                                                    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                                    [self collectSnapshotElements:rootSnap
+                                                                     screenBounds:screenBounds
+                                                                            depth:0
+                                                                         maxDepth:clampedDepth
+                                                                         maxNodes:clampedNodes
+                                                                              out:out
+                                                                         seenKeys:seen];
+                                                    finish(@{
+                                                        @"pts": ptsArr,
+                                                        @"elements": out,
+                                                        @"timedOut": @(NO),
+                                                    }, nil);
+                                                } else {
+                                                    if (sbErr) T3RecordDaemonError(sbErr);
+                                                    finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                                                }
+                                            }];
+                                            return;
+                                        }
+                                        finish(@{ @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES) }, nil);
+                                    });
+                                }];
+                            });
+                        }];
+                    });
+                }];
+            });
+        }];
+    });
+}
+
 + (void)fetchPageSourceXML:(T3AutoStringCompletion)completion {
     [self fetchPageSourceXMLAllowAuthRetry:YES completion:completion];
 }
@@ -1706,7 +2494,7 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
         return;
     }
 
-    // Hard 6s end-to-end ceiling: /source must NEVER stall until core's 20s HTTP read timeout.
+    // Hard 3.5s end-to-end ceiling and NEVER touch the main thread on timeout!
     NSLock *onceLock = [[NSLock alloc] init];
     __block BOOL finished = NO;
     T3AutoStringCompletion finish = ^(NSString * _Nullable xml, NSError * _Nullable err) {
@@ -1725,15 +2513,9 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
         return go;
     };
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // If our own app is active and remote AX stalled, return native UIKit tree immediately.
-        NSString *selfXML = T3SerializeSelfUIHierarchyXML(YES);
-        if (selfXML.length > 0) {
-            finish(selfXML, nil);
-        } else {
-            finish(nil, T3MakeError(-66, @"Page source snapshot timed out after 6s"));
-        }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        finish(nil, T3MakeError(-66, @"Page source snapshot timed out after 3.5s"));
     });
 
     NSArray<NSString *> *attrs = T3SnapshotAttributes();
@@ -1761,93 +2543,16 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
         finish(xml, nil);
     };
 
-    void (^fallbackCenterElement)(void) = ^{
-        CGPoint probePoint = T3MainScreenCenter();
-        if (![proxy respondsToSelector:@selector(_XCT_requestElementAtPoint:reply:)]) {
-            NSString *selfXML = T3SerializeSelfUIHierarchyXML(NO);
-            finish(selfXML ?: @"<?xml version=\"1.0\" encoding=\"UTF-8\"?><App/>", nil);
-            return;
-        }
-        NSLock *ptLock = [[NSLock alloc] init];
-        __block BOOL ptDone = NO;
-        void (^ptFinish)(id _Nullable, NSError * _Nullable) = ^(id _Nullable elem, NSError * _Nullable err) {
-            [ptLock lock];
-            BOOL go = !ptDone;
-            ptDone = YES;
-            [ptLock unlock];
-            if (!go) return;
-            if (err || !elem) {
-                maybeRetry41(err, ^{
-                    if (err) T3RecordDaemonError(err);
-                    NSString *selfXML = T3SerializeSelfUIHierarchyXML(YES);
-                    if (selfXML.length > 0) {
-                        finish(selfXML, nil);
-                    } else {
-                        finish(err ? nil : @"<?xml version=\"1.0\" encoding=\"UTF-8\"?><App/>", err);
-                    }
-                });
-                return;
-            }
-            [self fetchSnapshotForElement:elem
-                               attributes:attrs
-                               parameters:params
-                                  session:session
-                                    proxy:proxy
-                                  timeout:2.0
-                               completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
-                if (snapshot) {
-                    serializeAndFinish(snapshot);
-                    return;
-                }
-                maybeRetry41(snapErr, ^{
-                    if (snapErr) T3RecordDaemonError(snapErr);
-                    NSString *selfXML = T3SerializeSelfUIHierarchyXML(YES);
-                    if (selfXML.length > 0) {
-                        finish(selfXML, nil);
-                    } else {
-                        NSString *fallback = [NSString stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Element desc=\"%@\"/>",
-                                              T3XMLEscape([elem description])];
-                        finish(fallback, nil);
-                    }
-                });
-            }];
-        };
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            ptFinish(nil, T3MakeError(-67, @"requestElementAtPoint timeout"));
-        });
-        [proxy _XCT_requestElementAtPoint:probePoint reply:^(id _Nullable element, NSError * _Nullable err) {
-            ptFinish(element, err);
-        }];
-    };
-
     dispatch_async(gSourceQueue, ^{
-        // Step 1: Ensure testmanagerd Accessibility is loaded (critical when ensureSession ran before auth!).
-        [self ensureAccessibilityLoadedWithTimeout:2.5 completion:^(NSError * _Nullable axLoadErr) {
+        [self ensureAccessibilityLoadedWithTimeout:1.2 completion:^(NSError * _Nullable axLoadErr) {
             maybeRetry41(axLoadErr, ^{
-                // Step 2: Resolve SpringBoard (systemApplication) -> focused foreground app XCAccessibilityElement
-                // asynchronously via session/daemonProxy (never blocking on XCAXClient_iOS's 65s sync XCTFuture!).
-                Class axElemCls = NSClassFromString(@"XCAccessibilityElement");
-                id deviceElem = (axElemCls && [axElemCls respondsToSelector:@selector(deviceElement)])
-                    ? [axElemCls deviceElement]
-                    : nil;
-                if (!deviceElem) {
-                    fallbackCenterElement();
-                    return;
-                }
-
-                [self fetchAttributes:@[@"XC_kAXXCAttributeSystemAppApplication"]
-                           forElement:deviceElem
-                              session:session
-                                proxy:proxy
-                              timeout:1.5
-                           completion:^(NSDictionary * _Nullable sysDict, NSError * _Nullable sysErr) {
+                [self resolveSystemAppWithSession:session
+                                            proxy:proxy
+                                          timeout:1.0
+                                       completion:^(id _Nullable systemApp, NSError * _Nullable sysErr) {
                     maybeRetry41(sysErr, ^{
-                        id systemApp = [sysDict isKindOfClass:NSDictionary.class]
-                            ? sysDict[@"XC_kAXXCAttributeSystemAppApplication"]
-                            : nil;
                         if (!systemApp) {
-                            fallbackCenterElement();
+                            finish(nil, sysErr ?: T3MakeError(-68, @"System application AX element unavailable"));
                             return;
                         }
 
@@ -1855,7 +2560,7 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
                                    forElement:systemApp
                                       session:session
                                         proxy:proxy
-                                      timeout:1.5
+                                      timeout:0.8
                                    completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
                             maybeRetry41(focusErr, ^{
                                 NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
@@ -1869,15 +2574,21 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
                                 if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
                                     @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
                                 }
-                                BOOL isSelfApp = (rootPID > 0 && rootPID == (int)getpid());
-                                NSTimeInterval snapTimeout = isSelfApp ? 2.0 : 3.5;
+                                if (rootPID > 0 && rootPID == (int)getpid()) {
+                                    NSString *selfXML = T3SerializeSelfUIHierarchyXML(NO);
+                                    if (selfXML.length > 0) {
+                                        T3RecordAuthorizedOK();
+                                        finish(selfXML, nil);
+                                        return;
+                                    }
+                                }
 
                                 [self fetchSnapshotForElement:rootElem
                                                    attributes:attrs
                                                    parameters:params
                                                       session:session
                                                         proxy:proxy
-                                                      timeout:snapTimeout
+                                                      timeout:2.2
                                                    completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
                                     if (snapshot) {
                                         serializeAndFinish(snapshot);
@@ -1885,34 +2596,24 @@ static NSString * _Nullable T3SerializeSelfUIHierarchyXML(BOOL requireActive) {
                                     }
                                     maybeRetry41(snapErr, ^{
                                         if (snapErr) T3RecordDaemonError(snapErr);
-                                        if (isSelfApp) {
-                                            // Avoid self-AX IPC stall when T3PhoneBridge itself is foregrounded.
-                                            NSString *selfXML = T3SerializeSelfUIHierarchyXML(NO);
-                                            if (selfXML.length > 0) {
-                                                T3RecordAuthorizedOK();
-                                                finish(selfXML, nil);
-                                                return;
-                                            }
-                                        }
                                         if (rootElem != systemApp) {
-                                            // Retry once against SpringBoard root if foreground app snapshot timed out.
                                             [self fetchSnapshotForElement:systemApp
                                                                attributes:attrs
                                                                parameters:params
                                                                   session:session
                                                                     proxy:proxy
-                                                                  timeout:2.0
+                                                                  timeout:1.0
                                                                completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
                                                 if (sbSnap) {
                                                     serializeAndFinish(sbSnap);
                                                 } else {
                                                     if (sbErr) T3RecordDaemonError(sbErr);
-                                                    fallbackCenterElement();
+                                                    finish(nil, sbErr ?: snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
                                                 }
                                             }];
                                             return;
                                         }
-                                        fallbackCenterElement();
+                                        finish(nil, snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
                                     });
                                 }];
                             });

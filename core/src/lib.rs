@@ -1020,6 +1020,8 @@ fn local_http_read_timeout(path: &str) -> Duration {
     if path_only.ends_with("/wda/heal") || path_only.ends_with("/wda/authorize") {
         // Allow Apple's 60s interactive Face ID / passcode prompt + 10s headroom.
         Duration::from_secs(70)
+    } else if path_only.ends_with("/wda/batch") {
+        Duration::from_secs(30)
     } else {
         Duration::from_secs(20)
     }
@@ -1171,7 +1173,7 @@ async fn read_http_response(
     const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
     let mut raw = Vec::with_capacity(16384);
-    let mut tmp = [0u8; 8192];
+    let mut tmp = [0u8; 32768];
     let head_end = loop {
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
@@ -1265,6 +1267,9 @@ async fn read_http_response(
             return Err("HTTP response body too large".to_string());
         }
         let target = body_start + cl;
+        if target > raw.len() {
+            raw.reserve(target - raw.len());
+        }
         while raw.len() < target {
             let n = stream
                 .read(&mut tmp)

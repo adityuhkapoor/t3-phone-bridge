@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,7 +48,7 @@ pub enum SocketCommand {
 pub struct ActiveBridge {
     pub session_id: u64,
     pub tx: mpsc::Sender<SocketCommand>,
-    agent_pending: bool,
+    agent_pending: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -221,14 +221,20 @@ impl AppState {
         // The phone uses this timestamp to deduplicate reconnect replays.
         next.updated_at_ms = unix_ms().max(current.updated_at_ms.saturating_add(1));
         *current = next;
-        let mut slot = self.bridge.write().await;
-        let Some(bridge) = slot.as_mut() else { return };
-        if bridge.agent_pending {
+        let slot = self.bridge.read().await;
+        let Some(bridge) = slot.as_ref() else { return };
+        if bridge.agent_pending.load(Ordering::Acquire) {
             return;
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = bridge.tx.try_send(current.command()) {
-            // Coalesce updates behind one waiter per congested socket.
-            bridge.agent_pending = true;
+            // Coalesce updates behind one waiter per congested socket without taking a write lock.
+            if bridge
+                .agent_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
             let weak = Arc::downgrade(self);
             let session_id = bridge.session_id;
             let tx = bridge.tx.clone();
@@ -238,9 +244,9 @@ impl AppState {
                 };
                 let Some(app) = weak.upgrade() else { return };
                 let agent = app.agent.lock().await;
-                let mut slot = app.bridge.write().await;
-                if let Some(active) = slot.as_mut().filter(|b| b.session_id == session_id) {
-                    active.agent_pending = false;
+                let slot = app.bridge.read().await;
+                if let Some(active) = slot.as_ref().filter(|b| b.session_id == session_id) {
+                    active.agent_pending.store(false, Ordering::Release);
                     permit.send(agent.command());
                 }
             });
@@ -273,7 +279,7 @@ impl AppState {
             slot.replace(ActiveBridge {
                 session_id,
                 tx,
-                agent_pending: false,
+                agent_pending: AtomicBool::new(false),
             })
         };
         self.ws_connects.fetch_add(1, Ordering::Relaxed);
