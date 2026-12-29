@@ -93,6 +93,19 @@ If your Mac and iPhone are on different L3 subnets or VLANs (for example, Mac on
 ```
 In another terminal, run `xcrun devicectl list devices` (or deploy from Xcode). The script queries `<iphone-ip>:5353` via unicast mDNS for `_remotepairing._tcp`, registers a local Bonjour proxy (`dns-sd -P`) on your Mac's interface IP to satisfy `CUNetLinkManager`'s on-link ARP check, relays the control port (`49152`), and watches `remotepairingd` logs (`Got tunnel endpoint`) to forward dynamic data tunnel ports automatically.
 
+#### Wireless `xctrace record` (Cold RemotePairing Tunnel Workaround)
+On macOS/Xcode, `CoreDeviceService` tears down idle wireless RemotePairing tunnels after ~10 seconds with no active usage assertions. Unlike `devicectl` and Xcode, `xcrun xctrace` does not invoke `AcquireDeviceUsageAssertionAction` on a cold wireless device: `xctrace list devices` reports it under `== Devices Offline ==`, and `xctrace record` prints `Waiting for device to boot` before exiting `13` (`Timed out waiting for device to boot`) with an empty `.trace`. Use the read-only warm-up wrapper instead:
+```sh
+./scripts/xctrace-wifi-record.sh --device "<device-name-or-UDID>" \
+  --template 'Logging' --all-processes --time-limit 20s --output out.trace --no-prompt
+```
+The wrapper runs `xcrun devicectl device info lockState` immediately before `xctrace record` so the tunnel is up inside CoreDevice's 10s grace window and `xctrace` acquires its own `DTServiceHub` usage assertion, with automatic retry on cold-tunnel races. On separate L3 subnets, start `./scripts/coredevice-subnet-relay.sh` first. To export `os-log` rows from the trace, redirect stdout (Xcode's `xctrace export` can intermittently SIGSEGV with exit `139` when using `--output`):
+```sh
+xcrun xctrace export --input out.trace \
+  --xpath '/trace-toc/run[@number="1"]/data/table[@schema="os-log"]' > oslog.xml
+```
+Run unit tests with `./scripts/test_xctrace_wifi_record.sh`.
+
 ## Control & Live Feedback Endpoints (`127.0.0.1:8101` & `:8100`)
 
 * **WDA API (`:8100`):** `/{status,screenshot,source,actions,wda/tap/0,wda/dragfromtoforduration,wda/homescreen,wda/keys,wda/apps/launch,wda/authorize,wda/heal}`
