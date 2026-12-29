@@ -1117,9 +1117,152 @@ pub fn fnv1a_64(s: str) -> u64 {
 
 pub fn is_ui_mutating_op(op: str) -> bool {
     match op {
-        "tap" | "tap_ref" | "tap_label" | "double_tap" | "long_press" | "swipe" | "keys" | "tap_and_type" | "button" | "lock" | "launch" | "activate" | "open_url" | "scroll_to" => true,
+        "tap" | "tap_ref" | "tap_label" | "double_tap" | "long_press" | "swipe" | "keys" | "tap_and_type" | "button" | "lock" | "launch" | "activate" | "open_url" | "scroll_to" | "dial_dtmf" => true,
         _ => false,
     }
+}
+
+pub fn is_mcp_orchestrated_op(op: str) -> bool {
+    op == "wait_for_label" || op == "dial_dtmf"
+}
+
+pub fn parse_pipe_patterns(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(pattern)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        let is_sep = i == bytes.len() || bytes[i] == 124u8
+        if is_sep {
+            let part_bytes = std.bytes.Bytes.with_capacity(i - start)
+            let k = start
+            while k < i {
+                part_bytes.push_byte(bytes[k])
+                k = k + 1u64
+            }
+            let raw_part = try { part_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+            let trimmed = raw_part.trim().clone()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn lookup_any_label_pure(elements: Vec<CachedElement>, pattern: str) -> Option<(str, f64, f64)> {
+    let pats = parse_pipe_patterns(pattern)
+    if pats.is_empty() {
+        return .None
+    }
+    // Pass 1: case-insensitive exact match on label or name across pipe alternatives.
+    let pi: u64 = 0u64
+    while pi < pats.len() {
+        let low = t3_phone_mcp.http.ascii_lower(pats[pi])
+        let i: u64 = 0u64
+        while i < elements.len() {
+            let el = elements[i]
+            if t3_phone_mcp.http.ascii_lower(el.label) == low || t3_phone_mcp.http.ascii_lower(el.name) == low {
+                let matched = if !el.label.is_empty() { el.label.clone() } else { el.name.clone() }
+                return .Some((matched, el.cx, el.cy))
+            }
+            i = i + 1u64
+        }
+        pi = pi + 1u64
+    }
+    // Pass 2: case-insensitive substring match on label or name across pipe alternatives.
+    let pj: u64 = 0u64
+    while pj < pats.len() {
+        let low = t3_phone_mcp.http.ascii_lower(pats[pj])
+        let j: u64 = 0u64
+        while j < elements.len() {
+            let el = elements[j]
+            if t3_phone_mcp.http.ascii_lower(el.label).contains(low) || t3_phone_mcp.http.ascii_lower(el.name).contains(low) {
+                let matched = if !el.label.is_empty() { el.label.clone() } else { el.name.clone() }
+                return .Some((matched, el.cx, el.cy))
+            }
+            j = j + 1u64
+        }
+        pj = pj + 1u64
+    }
+    .None
+}
+
+pub fn normalize_dtmf_digits(raw: str) -> Result<str, str> {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let has_tone = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 45u8 || b == 9u8 {
+            // Ignore spaces, hyphens, and tabs.
+        } else if (b >= 48u8 && b <= 57u8) || b == 42u8 || b == 35u8 {
+            out.push_byte(b)
+            has_tone = true
+        } else if b == 44u8 {
+            out.push_byte(b)
+        } else {
+            return Result<str, str>.Err("invalid DTMF character (allowed: 0-9, *, #, comma)")
+        }
+        i = i + 1u64
+    }
+    if !has_tone {
+        return Result<str, str>.Err("missing DTMF digits")
+    }
+    let clean = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    Result<str, str>.Ok(clean)
+}
+
+priv fn dtmf_text_matches_digit(text: str, digit: u8) -> bool {
+    let low = t3_phone_mcp.http.ascii_lower(text.trim().clone())
+    if low.is_empty() || low.len() > 14u64 {
+        return false
+    }
+    if digit >= 48u8 && digit <= 57u8 {
+        let d_bytes = std.bytes.Bytes.with_capacity(1u64)
+        d_bytes.push_byte(digit)
+        let d_str = try { d_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+        if low == d_str {
+            return true
+        }
+        if low.starts_with("${d_str},") || low.starts_with("${d_str} ") {
+            return true
+        }
+        return false
+    }
+    if digit == 42u8 {
+        return low == "*" || low == "star" || low == "asterisk" || low.starts_with("*,") || low.starts_with("* ")
+    }
+    if digit == 35u8 {
+        return low == "#" || low == "pound" || low == "hash" || low == "number sign" || low.starts_with("#,") || low.starts_with("# ")
+    }
+    false
+}
+
+pub fn lookup_dtmf_key_pure(elements: Vec<CachedElement>, digit: u8) -> Option<(f64, f64)> {
+    // Pass 1: strictly prefer Button / Key roles so call timers and phone numbers never match.
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let is_key_role = el.elem_type == "Btn" || el.elem_type == "Key"
+        if is_key_role && (dtmf_text_matches_digit(el.label, digit) || dtmf_text_matches_digit(el.name, digit)) {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    // Pass 2: fallback to any element matching strict keypad label format.
+    let j: u64 = 0u64
+    while j < elements.len() {
+        let el = elements[j]
+        if dtmf_text_matches_digit(el.label, digit) || dtmf_text_matches_digit(el.name, digit) {
+            return .Some((el.cx, el.cy))
+        }
+        j = j + 1u64
+    }
+    .None
 }
 
 pub fn record_ui_state(mut b: BridgeClient, ui_compact: str, is_mutation: bool) -> u64 {
@@ -1501,6 +1644,8 @@ priv enum OpOutcome {
     OkScroll { json: str }
     OkClipboard { text: str }
     OkStealth { enabled: bool }
+    OkWaitMatch { json: str }
+    OkDtmf { json: str }
     Locked { json: str }
     Err { msg: str }
     ErrUnauth { msg: str }
@@ -2413,15 +2558,214 @@ priv fn classify_wda_resp(resp: Option<t3_phone_mcp.http.HttpResponse>) -> OpOut
     }
 }
 
+priv fn refresh_elements_for_mcp_op(mut b: BridgeClient) -> ElementsFetch
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.has_observe_endpoint {
+        match wda_req(mut b, "GET", "/observe?mode=elements", "", 5000u64) {
+            .Some(resp) if resp.status == 423u16 => {
+                return .Locked { json: format_locked_json(resp, 0u64) }
+            }
+            .Some(resp) if resp.status == 200u16 => {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if parsed_opt is .Some(val) {
+                    update_pts_from_field(mut b, val)
+                    if parse_elements_cache(mut b, val) {
+                        return .Ok
+                    }
+                }
+            }
+            .Some(resp) if resp.status == 404u16 => {
+                b.has_observe_endpoint = false
+            }
+            _ => ()
+        }
+    }
+    ensure_pts(mut b)
+    fetch_elements(mut b)
+}
+
+priv fn tap_point_hybrid_or_wda(
+    mut b: BridgeClient,
+    x: f64,
+    y: f64,
+    t0: std.time.Timer,
+) -> (OpOutcome, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if b.allow_hybrid_mirror {
+        if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+            if probe_connected_mirror_window(bgcua_bin) is .Some(mw) {
+                if precheck_hybrid_privacy_shield(mut b, t0) is .Some(locked_obs) {
+                    return (.Locked { json: locked_obs.text_json }, "hybrid_mirror")
+                }
+                let pw = if b.pts_w > 0i64 { b.pts_w.to_f64() } else { 402.0 }
+                let ph = if b.pts_h > 0i64 { b.pts_h.to_f64() } else { 874.0 }
+                let (rx, ry) = map_ios_pt_to_mirror(x, y, pw, ph, mw.w, mw.h)
+                let arg = "{\"wid\":${mw.wid},\"op\":\"click_at\",\"x\":${fmt_tenths(rx)},\"y\":${fmt_tenths(ry)}}"
+                if run_bgcua_cmd(bgcua_bin, "act", .Some(arg), 6000u64) is .Some(out_str) {
+                    let parsed_opt: Option<std.json.Value> = try {
+                        Option.Some(std.json.Value.parse(out_str)?)
+                    } catch {
+                        std.json.Bad { .. } => Option.None
+                    }
+                    if parsed_opt is .Some(v) {
+                        if jbool(v, "ok") ?? false {
+                            return (.Ok, "hybrid_mirror")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)},\"duration\":0.02}"
+    (classify_wda_resp(wda_req(mut b, "POST", "/wda/tap/0", payload, 8000u64)), "wda")
+}
+
 priv fn exec_single_wda_op(
     mut b: BridgeClient,
     args: std.json.Value,
     is_top_level_act: bool,
 ) -> OpOutcome
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let .Some(op) = jstr(args, "op") else {
         return .Err { msg: "missing op" }
+    }
+
+    if op == "wait_for_label" {
+        let .Some(lbl) = jstr(args, "label") else { return .Err { msg: "missing label" } }
+        if lbl.trim().is_empty() { return .Err { msg: "missing label" } }
+        let timeout_ms = clamp_i64(ji64(args, "timeoutMs") ?? 15000i64, 500i64, 60000i64)
+        let poll_ms = clamp_i64(ji64(args, "pollMs") ?? 350i64, 100i64, 2000i64)
+        let do_tap = jbool(args, "tap") ?? false
+        let t_wait = std.time.Timer.start()
+        let polls: u64 = 0u64
+        while true {
+            polls = polls + 1u64
+            match refresh_elements_for_mcp_op(mut b) {
+                .Locked { json } => { return .Locked { json: json } }
+                .Ok => {
+                    if lookup_any_label_pure(b.elements, lbl) is .Some((matched, cx, cy)) {
+                        let route = "observe"
+                        if do_tap {
+                            let (tap_res, tap_route) = tap_point_hybrid_or_wda(mut b, cx, cy, t_wait)
+                            route = tap_route
+                            match tap_res {
+                                .Ok => ()
+                                .Locked { json } => { return .Locked { json: json } }
+                                .Err { msg } => { return .Err { msg: msg } }
+                                .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                                _ => ()
+                            }
+                        }
+                        let el_ms = t_wait.elapsed_ms()
+                        return .OkWaitMatch {
+                            json: "{\"matched\":true,\"label\":${std.json.encode(matched)},\"x\":${fmt_num(cx)},\"y\":${fmt_num(cy)},\"tapped\":${do_tap},\"polls\":${polls},\"route\":${std.json.encode(route)},\"elapsedMs\":${el_ms}}",
+                        }
+                    }
+                }
+                .Failed => ()
+            }
+            if t_wait.elapsed_ms().to_i64() >= timeout_ms {
+                return .Err { msg: "timed out after ${timeout_ms}ms waiting for label: ${lbl}" }
+            }
+            std.time.sleep(std.time.millis(poll_ms))
+        }
+        return .Err { msg: "timed out waiting for label: ${lbl}" }
+    }
+
+    if op == "dial_dtmf" {
+        let raw_digits = jstr(args, "digits") ?? jstr(args, "text") ?? ""
+        let digits = match normalize_dtmf_digits(raw_digits) {
+            .Ok(d) => d,
+            .Err(e) => { return .Err { msg: e } }
+        }
+        let open_keypad = jbool(args, "openKeypad") ?? true
+        let digit_delay_ms = clamp_i64(ji64(args, "digitDelayMs") ?? 300i64, 80i64, 2000i64)
+        let init_delay_ms = clamp_i64(ji64(args, "initialDelayMs") ?? 0i64, 0i64, 15000i64)
+        let t_dtmf = std.time.Timer.start()
+        if init_delay_ms > 0i64 {
+            std.time.sleep(std.time.millis(init_delay_ms))
+        }
+        match refresh_elements_for_mcp_op(mut b) {
+            .Locked { json } => { return .Locked { json: json } }
+            .Failed => { return .Err { msg: "failed to read UI elements before dial_dtmf" } }
+            .Ok => ()
+        }
+        let opened_keypad = false
+        let route = "wda"
+        let keypad_ready = lookup_dtmf_key_pure(b.elements, 49u8).is_some() && lookup_dtmf_key_pure(b.elements, 48u8).is_some()
+        if open_keypad && !keypad_ready {
+            if lookup_any_label_pure(b.elements, "Keypad|Dialpad") is .Some((_, kx, ky)) {
+                let (kres, kroute) = tap_point_hybrid_or_wda(mut b, kx, ky, t_dtmf)
+                route = kroute
+                match kres {
+                    .Ok => { opened_keypad = true }
+                    .Locked { json } => { return .Locked { json: json } }
+                    .Err { msg } => { return .Err { msg: "failed to open keypad: ${msg}" } }
+                    .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                    _ => ()
+                }
+                let kp_t = std.time.Timer.start()
+                while kp_t.elapsed_ms().to_i64() < 2500i64 {
+                    std.time.sleep(std.time.millis(200i64))
+                    match refresh_elements_for_mcp_op(mut b) {
+                        .Locked { json } => { return .Locked { json: json } }
+                        .Ok => {
+                            if lookup_dtmf_key_pure(b.elements, 49u8).is_some() || lookup_dtmf_key_pure(b.elements, 48u8).is_some() {
+                                break
+                            }
+                        }
+                        .Failed => ()
+                    }
+                }
+            }
+        }
+        let dbytes = std.bytes.of_str(digits)
+        let dialed: u64 = 0u64
+        let di: u64 = 0u64
+        while di < dbytes.len() {
+            let ch = dbytes[di]
+            if ch == 44u8 {
+                std.time.sleep(std.time.millis(1000i64))
+            } else {
+                let pt_opt = lookup_dtmf_key_pure(b.elements, ch)
+                if pt_opt.is_none() {
+                    match refresh_elements_for_mcp_op(mut b) {
+                        .Locked { json } => { return .Locked { json: json } }
+                        .Ok => { pt_opt = lookup_dtmf_key_pure(b.elements, ch) }
+                        .Failed => ()
+                    }
+                }
+                let .Some((dx, dy)) = pt_opt else {
+                    let ch_b = std.bytes.Bytes.with_capacity(1u64)
+                    ch_b.push_byte(ch)
+                    let ch_s = try { ch_b.to_str()? } catch { std.Malformed { .. } => "?" }
+                    return .Err { msg: "keypad button not found for DTMF digit '${ch_s}' (dialed ${dialed})" }
+                }
+                let (dres, droute) = tap_point_hybrid_or_wda(mut b, dx, dy, t_dtmf)
+                route = droute
+                match dres {
+                    .Ok => { dialed = dialed + 1u64 }
+                    .Locked { json } => { return .Locked { json: json } }
+                    .Err { msg } => { return .Err { msg: msg } }
+                    .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                    _ => ()
+                }
+                if di + 1u64 < dbytes.len() && dbytes[di + 1u64] != 44u8 {
+                    std.time.sleep(std.time.millis(digit_delay_ms))
+                }
+            }
+            di = di + 1u64
+        }
+        return .OkDtmf {
+            json: "{\"digits\":${std.json.encode(digits)},\"dialed\":${dialed},\"openedKeypad\":${opened_keypad},\"route\":${std.json.encode(route)}}",
+        }
     }
 
     if op == "wait" {
@@ -2469,7 +2813,7 @@ priv fn exec_single_wda_op(
         let dur = jf64(args, "duration") ?? 0.02
         let tap_payload = "{\"x\":${fmt_num(x)},\"y\":${fmt_num(y)},\"duration\":${fmt_num(dur)}}"
         match classify_wda_resp(wda_req(mut b, "POST", "/wda/tap/0", tap_payload, 8000u64)) {
-            .Ok | .OkScroll { .. } | .OkClipboard { .. } | .OkStealth { .. } => ()
+            .Ok | .OkScroll { .. } | .OkClipboard { .. } | .OkStealth { .. } | .OkWaitMatch { .. } | .OkDtmf { .. } => ()
             .Locked { json } => { return .Locked { json: json } }
             .Err { msg } => { return .Err { msg: msg } }
             .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
@@ -3158,9 +3502,9 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, u6
     }
 
     // 1. Single-RTT fused POST /wda/batch (action + smart waitSettled + observe)
-    // Bypass batch when observe="none" on pure wait or get_clipboard (direct GET /wda/pasteboard).
+    // Bypass batch when observe="none" on pure wait/get_clipboard or for MCP-orchestrated ops.
     let bypass_batch_for_none = (op == "wait" || op == "get_clipboard") && obs_mode == "none"
-    if b.has_batch_endpoint && !bypass_batch_for_none {
+    if b.has_batch_endpoint && !bypass_batch_for_none && !is_mcp_orchestrated_op(op) {
         let steps_buf = std.bytes.Bytes.with_capacity(192u64)
         let step_count: u64 = 0u64
         if append_normalized_step(mut steps_buf, args, mut step_count, true) is .Some(err_msg) {
@@ -3190,6 +3534,8 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, u6
         .OkScroll { json } => "\"ok\":true,\"scroll\":${json}",
         .OkClipboard { text } => "\"ok\":true,\"clipboard\":${std.json.encode(text)}",
         .OkStealth { enabled } => "\"ok\":true,\"stealth\":${enabled}",
+        .OkWaitMatch { json } => "\"ok\":true,\"waitMatch\":${json}",
+        .OkDtmf { json } => "\"ok\":true,\"dtmf\":${json}",
         .Locked { json } => {
             return (Observation {
                 text_json: json,
@@ -3287,6 +3633,7 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
 
     let n = steps_arr.len()
     let batch_is_mutation = false
+    let has_mcp_op = false
     let all_hybrid = n > 0u64
     let owned_steps: Vec<std.json.Value> = []
     let hi: u64 = 0u64
@@ -3300,6 +3647,9 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
                 if is_ui_mutating_op(sop) {
                     batch_is_mutation = true
                 }
+                if is_mcp_orchestrated_op(sop) {
+                    has_mcp_op = true
+                }
             }
             owned_steps.push(st_owned)
         } else {
@@ -3309,7 +3659,7 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
     }
 
     // 0. Hybrid Dark-Phone Continuity Auto-Routing (only when ALL steps are Continuity-safe UI ops)
-    if b.allow_hybrid_mirror && all_hybrid {
+    if b.allow_hybrid_mirror && all_hybrid && !has_mcp_op {
         if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
             if probe_connected_mirror_window(bgcua_bin) is .Some(mw) {
                 let ok_kv = "\"ok\":true,\"executed\":${n}"
@@ -3321,7 +3671,7 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
     }
 
     // 1. Single-RTT fused POST /wda/batch (steps + smart waitSettled + observe)
-    if b.has_batch_endpoint && n > 0u64 {
+    if b.has_batch_endpoint && n > 0u64 && !has_mcp_op {
         let steps_buf = std.bytes.Bytes.with_capacity(256u64)
         let step_count: u64 = 0u64
         let i: u64 = 0u64
@@ -3353,11 +3703,13 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
         }
     }
 
-    // 2. Sequential fallback over keep-alive TCP socket (only when /wda/batch returned 404 or empty steps)
+    // 2. Sequential fallback over keep-alive TCP socket (also used for MCP-orchestrated ops)
     let executed: u64 = 0u64
     let last_scroll: Option<str> = .None
     let last_clip: Option<str> = .None
     let last_stealth: Option<bool> = .None
+    let last_wait_match: Option<str> = .None
+    let last_dtmf: Option<str> = .None
     let i: u64 = 0u64
     while i < n {
         if steps_arr.at_view(i) is .Some(st) {
@@ -3381,6 +3733,14 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
                 }
                 .OkStealth { enabled } => {
                     last_stealth = .Some(enabled)
+                    executed = executed + 1u64
+                }
+                .OkWaitMatch { json } => {
+                    last_wait_match = .Some(json)
+                    executed = executed + 1u64
+                }
+                .OkDtmf { json } => {
+                    last_dtmf = .Some(json)
                     executed = executed + 1u64
                 }
                 .Locked { json } => {
@@ -3423,6 +3783,14 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
     }
     if last_stealth is .Some(st) {
         extra_buf.push_str(",\"stealth\":${st}")
+    }
+    if last_wait_match is .Some(wm) {
+        extra_buf.push_str(",\"waitMatch\":")
+        extra_buf.push_str(wm)
+    }
+    if last_dtmf is .Some(dm) {
+        extra_buf.push_str(",\"dtmf\":")
+        extra_buf.push_str(dm)
     }
     let fallback_prefix = try { extra_buf.to_str()? } catch { std.Malformed { .. } => "\"ok\":true,\"executed\":${executed},\"nativeBatch\":false" }
 

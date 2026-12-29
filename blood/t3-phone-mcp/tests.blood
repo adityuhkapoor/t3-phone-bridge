@@ -2540,3 +2540,47 @@ test "v92_is_valid_mirror_wid" {
     assert(!t3_phone_mcp.bridge.is_valid_mirror_wid(-1i64))
     assert(!t3_phone_mcp.bridge.is_valid_mirror_wid(-9223372036854775808i64))
 }
+
+test "v93_wait_for_label_and_dial_dtmf_helpers" {
+    // Pipe pattern splitting
+    let pats = t3_phone_mcp.bridge.parse_pipe_patterns(" Accept | Answer | | Decline ")
+    assert(pats.len() == 3u64 && pats[0u64] == "Accept" && pats[1u64] == "Answer" && pats[2u64] == "Decline")
+    assert(t3_phone_mcp.bridge.parse_pipe_patterns(" |  ").is_empty())
+
+    // DTMF normalization & validation
+    assert(t3_phone_mcp.bridge.normalize_dtmf_digits(" 12-34 *#, ") is .Ok(d) && d == "1234*#,")
+    assert(t3_phone_mcp.bridge.normalize_dtmf_digits("") is .Err(_))
+    assert(t3_phone_mcp.bridge.normalize_dtmf_digits(",,,") is .Err(_))
+    assert(t3_phone_mcp.bridge.normalize_dtmf_digits("12a4") is .Err(_))
+
+    // Strict DTMF keypad matching must ignore call timer, clock, and caller phone number
+    let elems: Vec<t3_phone_mcp.bridge.CachedElement> = [
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e1", elem_type: "Txt", label: "02:14", name: "02:14", value: "", cx: 201.0, cy: 90.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e2", elem_type: "Txt", label: "+1 (800) 555-0192", name: "", value: "", cx: 201.0, cy: 130.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e3", elem_type: "Btn", label: "1", name: "1", value: "", cx: 90.0, cy: 350.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e4", elem_type: "Btn", label: "2, ABC", name: "2", value: "", cx: 201.0, cy: 350.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e5", elem_type: "Btn", label: "0, +", name: "0", value: "", cx: 201.0, cy: 620.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e6", elem_type: "Btn", label: "Star", name: "*", value: "", cx: 90.0, cy: 620.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e7", elem_type: "Btn", label: "Pound", name: "#", value: "", cx: 312.0, cy: 620.0 },
+        t3_phone_mcp.bridge.CachedElement { ref_id: "e8", elem_type: "Btn", label: "Accept", name: "Accept", value: "", cx: 300.0, cy: 760.0 },
+    ]
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 49u8) is .Some((x1, y1)) && x1 == 90.0 && y1 == 350.0)
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 50u8) is .Some((x2, y2)) && x2 == 201.0 && y2 == 350.0)
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 48u8) is .Some((x0, y0)) && x0 == 201.0 && y0 == 620.0)
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 42u8) is .Some((xs, ys)) && xs == 90.0 && ys == 620.0)
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 35u8) is .Some((xp, yp)) && xp == 312.0 && yp == 620.0)
+    // Digit '5' is in "+1 (800) 555-0192" and '4' is in "02:14" — neither should match!
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 53u8).is_none())
+    assert(t3_phone_mcp.bridge.lookup_dtmf_key_pure(elems, 52u8).is_none())
+
+    // Pipe-alternative wait_for_label lookup
+    assert(t3_phone_mcp.bridge.lookup_any_label_pure(elems, "Answer|Accept") is .Some((m, mx, my)) && m == "Accept" && mx == 300.0 && my == 760.0)
+    assert(t3_phone_mcp.bridge.lookup_any_label_pure(elems, "Keypad|Dialpad").is_none())
+
+    // Op classification
+    assert(t3_phone_mcp.bridge.is_mcp_orchestrated_op("wait_for_label"))
+    assert(t3_phone_mcp.bridge.is_mcp_orchestrated_op("dial_dtmf"))
+    assert(!t3_phone_mcp.bridge.is_mcp_orchestrated_op("tap_label"))
+    assert(t3_phone_mcp.bridge.is_ui_mutating_op("dial_dtmf"))
+    assert(!t3_phone_mcp.bridge.is_ui_mutating_op("wait_for_label"))
+}

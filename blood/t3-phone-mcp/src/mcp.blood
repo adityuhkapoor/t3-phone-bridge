@@ -39,13 +39,19 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "lock", "stealth", "launch", "activate", "open_url", "scroll_to", "set_clipboard", "get_clipboard", "wait", "wait_settled"]
+          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "lock", "stealth", "launch", "activate", "open_url", "scroll_to", "wait_for_label", "dial_dtmf", "set_clipboard", "get_clipboard", "wait", "wait_settled"]
         },
         "x": {"type": "number"},
         "y": {"type": "number"},
         "ref": {"type": "string", "description": "Element ref from phone_observe (e.g. e3)"},
-        "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type/scroll_to"},
-        "text": {"type": "string", "description": "Text to type for op='keys'/'tap_and_type' or clipboard value for op='set_clipboard' (empty string clears)"},
+        "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type/scroll_to/wait_for_label (wait_for_label supports '|' alternatives, e.g. 'Accept|Answer')"},
+        "digits": {"type": "string", "description": "DTMF keypad sequence for op='dial_dtmf' (0-9, *, #, and ',' for 1s pause; spaces/hyphens ignored)"},
+        "openKeypad": {"type": "boolean", "description": "Automatically tap 'Keypad' if digit buttons are not yet visible in op='dial_dtmf' (default true)"},
+        "digitDelayMs": {"type": "integer", "description": "Inter-digit pacing in ms for op='dial_dtmf' (80..2000, default 300)"},
+        "initialDelayMs": {"type": "integer", "description": "Optional initial wait in ms before opening keypad/dialing in op='dial_dtmf' (0..15000, default 0)"},
+        "timeoutMs": {"type": "integer", "description": "Maximum wait in ms for op='wait_for_label' (500..60000, default 15000)"},
+        "pollMs": {"type": "integer", "description": "Poll interval in ms for op='wait_for_label' (100..2000, default 350)"},
+        "text": {"type": "string", "description": "Text to type for op='keys'/'tap_and_type', clipboard value for op='set_clipboard', or alias for digits in op='dial_dtmf'"},
         "url": {"type": "string", "description": "URL or iOS deep link for op='open_url' (e.g. shortcuts://run-shortcut?name=..., https://...). On iOS 18, App-prefs: Settings pane links are discarded by Settings (it reopens its last screen), prefs:root= fails with Operation not permitted, and shortcuts://import-shortcut?url= fails for non-iCloud URLs."},
         "direction": {"type": "string", "enum": ["down", "up", "left", "right"], "description": "Scroll direction for op='scroll_to' (default down)"},
         "maxSwipes": {"type": "integer", "description": "Max swipes for op='scroll_to' (1..20, default 8)"},
@@ -86,7 +92,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "steps": {
           "type": "array",
           "items": {"type": "object"},
-          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, lock, stealth, launch, activate, open_url, scroll_to, set_clipboard, get_clipboard, wait, wait_settled; supports url, direction, maxSwipes, tap, step-level settleMs, submit, delayMs, minMs, maxMs, enabled)."
+          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, lock, stealth, launch, activate, open_url, scroll_to, wait_for_label, dial_dtmf, set_clipboard, get_clipboard, wait, wait_settled; supports url, direction, maxSwipes, tap, digits, openKeypad, digitDelayMs, initialDelayMs, timeoutMs, pollMs, step-level settleMs, submit, delayMs, minMs, maxMs, enabled)."
         },
         "observe": {
           "type": "string",
