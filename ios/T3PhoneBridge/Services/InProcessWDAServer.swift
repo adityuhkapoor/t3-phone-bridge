@@ -35,13 +35,17 @@ protocol InProcessAutomationDriverProtocol: AnyObject {
     func typeText(_ text: String, frequency: Int) async throws
     func launchApp(bundleID: String) async throws
     func activateApp(bundleID: String) async throws
-    func pageSourceXML() async throws -> String
+    func pageSourceXML(maxDepth: Int, timeout: TimeInterval) async throws -> String
     func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any]
 }
 
 extension InProcessAutomationDriverProtocol {
     func authorizeAutomationMode() async throws -> String {
         try await authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+    }
+
+    func pageSourceXML() async throws -> String {
+        try await pageSourceXML(maxDepth: 12, timeout: 3.0)
     }
 
     func tap(x: Double, y: Double, duration: Double) async throws {
@@ -870,21 +874,57 @@ final class InProcessWDAServer {
 
             case ("GET", "/source"):
                 try await driver.ensureSession()
+                let maxDepth = max(1, min(Int(qParams["maxdepth"] ?? "") ?? 12, 24))
+                let timeoutSec: TimeInterval
+                if let timeoutMs = Double(qParams["timeoutms"] ?? "") {
+                    timeoutSec = max(0.25, min(timeoutMs / 1000.0, 10.0))
+                } else if let legacyTimeout = Double(qParams["timeout"] ?? "") {
+                    timeoutSec = max(0.25, min(legacyTimeout, 10.0))
+                } else {
+                    timeoutSec = 3.0
+                }
                 if (qParams["format"] ?? "").lowercased() == "json" {
-                    let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
                     let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
                     let maxNodes = Int(qParams["maxnodes"] ?? "") ?? 120
-                    let timeout = Double(qParams["timeout"] ?? "") ?? 1.5
+                    let jsonTimeout = (qParams["timeoutms"] != nil || qParams["timeout"] != nil) ? timeoutSec : 1.5
                     let payload = try await fetchAndCacheElements(
                         maxDepth: maxDepth,
                         maxChildren: maxChildren,
                         maxNodes: maxNodes,
-                        timeout: timeout
+                        timeout: jsonTimeout
                     )
                     return .json(200, payload)
                 }
-                let xml = try await driver.pageSourceXML()
-                return ok(xml, sessionId: sid)
+                let mode = (qParams["mode"] ?? "auto").lowercased()
+                let buildOCRXML: () async throws -> String = {
+                    let jpegData = try await self.driver.screenshotJPEG(maxDim: 1280, quality: 0.72)
+                    try self.gate.check()
+                    let size = self.driver.windowSizePoints()
+                    let xml = try await VisionOCRTree.buildXML(
+                        from: jpegData,
+                        screenPoints: CGSize(width: size.width, height: size.height)
+                    )
+                    try self.gate.check()
+                    return xml
+                }
+                if mode == "ocr" {
+                    let ocrXML = try await buildOCRXML()
+                    return ok(ocrXML, sessionId: sid)
+                }
+                do {
+                    let xml = try await driver.pageSourceXML(maxDepth: maxDepth, timeout: timeoutSec)
+                    return ok(xml, sessionId: sid)
+                } catch let hold as AgentHold {
+                    throw hold
+                } catch {
+                    let nsErr = error as NSError
+                    if mode == "xml" || (nsErr.domain == "XCTDaemonErrorDomain" && nsErr.code == 41) {
+                        throw error
+                    }
+                    // WebKit/Safari accessibility snapshot timed out or failed: fall back to on-device Vision OCR.
+                    let ocrXML = try await buildOCRXML()
+                    return ok(ocrXML, sessionId: sid)
+                }
 
             case ("POST", "/actions"):
                 try await driver.ensureSession()
