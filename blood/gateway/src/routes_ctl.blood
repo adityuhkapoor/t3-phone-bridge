@@ -96,6 +96,64 @@ pub fn build_shortcut_stage_json(
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
 }
 
+pub fn build_lease_status_json(st: t3_bridge_gateway.state.GatewayState, now_ns: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match st.lease {
+        .Some(l) => {
+            if now_ns < l.expires_at_ns {
+                let rem_ms = (l.expires_at_ns - now_ns) / 1_000_000u64
+                out.push_str("{\"held\":true,\"owner\":")
+                std.json.push_str(mut out, l.owner)
+                out.push_str(",\"remainingMs\":")
+                out.push_u64(rem_ms)
+                out.push_str("}")
+            } else {
+                out.push_str("{\"held\":false,\"owner\":\"\",\"remainingMs\":0}")
+            }
+        }
+        .None => {
+            out.push_str("{\"held\":false,\"owner\":\"\",\"remainingMs\":0}")
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"held\":false,\"owner\":\"\",\"remainingMs\":0}" }
+}
+
+pub fn build_lease_acquire_ok_json(owner: str, ttl_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":true,\"owner\":")
+    std.json.push_str(mut out, owner)
+    out.push_str(",\"ttlMs\":")
+    out.push_u64(ttl_ms)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+pub fn build_lease_conflict_json(owner: str, remaining_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"ok\":false,\"error\":\"lease_held\",\"owner\":")
+    std.json.push_str(mut out, owner)
+    out.push_str(",\"remainingMs\":")
+    out.push_u64(remaining_ms)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"lease_held\"}" }
+}
+
+pub fn build_lease_release_json(released: bool) -> str {
+    if released {
+        "{\"ok\":true,\"released\":true}"
+    } else {
+        "{\"ok\":true,\"released\":false}"
+    }
+}
+
+pub fn build_lease_not_owner_json(owner: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":false,\"error\":\"not_owner\",\"owner\":")
+    std.json.push_str(mut out, owner)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"not_owner\"}" }
+}
+
 pub fn write_status_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.state.GatewayState, now_ns: u64, keep_alive: bool) {
     let extra: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.new()
     if st.get_rtt_ms() is .Some(rtt) {

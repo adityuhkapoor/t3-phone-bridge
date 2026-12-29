@@ -366,6 +366,37 @@ priv fn close_conn_now(
             wi = wi + 1u64
         }
     }
+    if was_wda && !srv.state.mutating_wda_queue.is_empty() {
+        let prev = std.mem.replace(mut srv.state.mutating_wda_queue, Vec.new())
+        let qi: u64 = 0u64
+        while qi < prev.len() {
+            if prev[qi].client_conn_id != conn_id {
+                srv.state.mutating_wda_queue.push(prev[qi].clone())
+            }
+            qi = qi + 1u64
+        }
+    }
+    if was_wda {
+        let wda_keys = srv.state.in_flight_wda.keys_view()
+        let to_drop: Vec<str> = Vec.new()
+        let ii: u64 = 0u64
+        while ii < wda_keys.len {
+            let k = wda_keys[ii]
+            if !opt_str_eq(srv.state.active_mutating_wda_id, k) {
+                if srv.state.in_flight_wda.get_view(k) is .Some(r) {
+                    if r.client_conn_id == conn_id {
+                        to_drop.push(k.clone())
+                    }
+                }
+            }
+            ii = ii + 1u64
+        }
+        let di: u64 = 0u64
+        while di < to_drop.len() {
+            let _ = srv.state.in_flight_wda.remove(to_drop[di])
+            di = di + 1u64
+        }
+    }
     if was_ws {
         on_bridge_disconnected(mut srv, mut poller, sess, ws_reason, now_ns)
     }
@@ -448,12 +479,78 @@ priv fn respond_json_to_conn(
     let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
 }
 
+priv fn opt_str_eq(opt: Option<str>, target: str) -> bool {
+    match opt {
+        .Some(s) => s == target,
+        .None => false,
+    }
+}
+
+priv fn pop_oldest_mutating_wda(mut st: t3_bridge_gateway.state.GatewayState) -> Option<t3_bridge_gateway.state.PendingWdaReq> {
+    if st.mutating_wda_queue.is_empty() {
+        return .None
+    }
+    let prev = std.mem.replace(mut st.mutating_wda_queue, Vec.new())
+    let first = prev[0u64].clone()
+    let i: u64 = 1u64
+    while i < prev.len() {
+        st.mutating_wda_queue.push(prev[i].clone())
+        i = i + 1u64
+    }
+    .Some(first)
+}
+
+priv fn drain_mutating_wda_queue(
+    mut srv: GatewayServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    while srv.state.active_mutating_wda_id.is_none() && !srv.state.mutating_wda_queue.is_empty() {
+        if srv.state.active_bridge_conn.is_none() {
+            return
+        }
+        let .Some(next) = pop_oldest_mutating_wda(mut srv.state) else { return }
+        if !srv.conns.contains(next.client_conn_id) {
+            continue
+        }
+        if now_ns >= next.req_deadline_ns {
+            respond_json_to_conn(
+                mut srv,
+                mut poller,
+                next.client_conn_id,
+                504u16,
+                "{\"error\":\"WDA proxy request timed out\"}",
+                next.keep_alive,
+                now_ns,
+            )
+            continue
+        }
+        dispatch_wda_req(mut srv, mut poller, move next, now_ns)
+    }
+}
+
 priv fn dispatch_wda_req(
     mut srv: GatewayServer,
     mut poller: std.sys.Poller,
     move req: t3_bridge_gateway.state.PendingWdaReq,
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if req.is_mutating && srv.state.active_mutating_wda_id.is_some() {
+        if srv.state.mutating_wda_queue.len() >= t3_bridge_gateway.state.MAX_MUTATING_WDA_QUEUE {
+            respond_json_to_conn(
+                mut srv,
+                mut poller,
+                req.client_conn_id,
+                429u16,
+                "{\"error\":\"Too many queued phone actions\"}",
+                req.keep_alive,
+                now_ns,
+            )
+            return
+        }
+        srv.state.mutating_wda_queue.push(move req)
+        return
+    }
     let .Some(_) = srv.state.active_bridge_conn else {
         srv.state.waiting_wda.push(move req)
         return
@@ -480,6 +577,7 @@ priv fn dispatch_wda_req(
     }
 
     let req_id = srv.state.alloc_req_id()
+    let is_mut = req.is_mutating
     if !req.counted {
         req.counted = true
         srv.state.http_proxied = srv.state.http_proxied + 1u64
@@ -493,7 +591,13 @@ priv fn dispatch_wda_req(
         body_b64: req.body_b64.clone(),
     }
     srv.state.in_flight_wda.insert(req_id.clone(), move req)
+    if is_mut {
+        srv.state.active_mutating_wda_id = .Some(req_id.clone())
+    }
     if !send_to_active_bridge(mut srv, mut poller, msg, false, now_ns) {
+        if is_mut && opt_str_eq(srv.state.active_mutating_wda_id, req_id) {
+            srv.state.active_mutating_wda_id = .None
+        }
         if srv.state.in_flight_wda.remove(req_id) is .Some(r) {
             srv.state.waiting_wda.push(move r)
         }
@@ -519,8 +623,14 @@ priv fn fail_or_requeue_session_requests(
         i = i + 1u64
     }
     let j: u64 = 0u64
+    let cleared_mutating = false
     while j < to_move.len() {
-        if srv.state.in_flight_wda.remove(to_move[j]) is .Some(r) {
+        let k = to_move[j]
+        if srv.state.in_flight_wda.remove(k) is .Some(r) {
+            if opt_str_eq(srv.state.active_mutating_wda_id, k) {
+                srv.state.active_mutating_wda_id = .None
+                cleared_mutating = true
+            }
             let wait_until = if r.handoff_deadline_ns < r.req_deadline_ns { r.handoff_deadline_ns } else { r.req_deadline_ns }
             if r.retries_left > 0u64 && now_ns < wait_until {
                 r.retries_left = r.retries_left - 1u64
@@ -539,6 +649,9 @@ priv fn fail_or_requeue_session_requests(
             }
         }
         j = j + 1u64
+    }
+    if cleared_mutating && srv.state.active_mutating_wda_id.is_none() && srv.state.waiting_wda.is_empty() {
+        drain_mutating_wda_queue(mut srv, mut poller, now_ns)
     }
 
     let heal_keys = srv.state.in_flight_heal.keys_view()
@@ -646,6 +759,7 @@ priv fn register_bridge(
     }
 
     drain_waiting_wda(mut srv, mut poller, now_ns)
+    drain_mutating_wda_queue(mut srv, mut poller, now_ns)
 }
 
 priv fn on_bridge_disconnected(
@@ -753,9 +867,16 @@ priv fn handle_phone_http_resp(
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     if srv.state.in_flight_wda.remove(id) is .Some(wda_req) {
+        let cleared_mutating = false
+        if opt_str_eq(srv.state.active_mutating_wda_id, id) {
+            srv.state.active_mutating_wda_id = .None
+            cleared_mutating = true
+        }
         if wda_req.action_seq is .Some(seq) {
             finish_agent_action(mut srv, mut poller, seq, now_ns)
         }
+        let still_alive = false
+        let has_pipelined = false
         if srv.conns.remove(wda_req.client_conn_id) is .Some(c) {
             let resp = t3_bridge_gateway.protocol.HttpRespData { status: status, headers: headers.clone(), body_b64: body_b64.clone() }
             t3_bridge_gateway.routes_wda.write_wda_proxy_response(mut c.outbox, resp, wda_req.keep_alive)
@@ -763,12 +884,15 @@ priv fn handle_phone_http_resp(
                 c.close_after_flush = true
                 c.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
             }
-            let has_pipelined = wda_req.keep_alive && !c.inbox.is_empty()
+            has_pipelined = wda_req.keep_alive && !c.inbox.is_empty()
             srv.conns.insert(wda_req.client_conn_id, move c)
-            let still_alive = flush_conn_by_id(mut srv, mut poller, wda_req.client_conn_id, now_ns)
-            if still_alive && has_pipelined {
-                process_wda_inbox(mut srv, mut poller, wda_req.client_conn_id, now_ns)
-            }
+            still_alive = flush_conn_by_id(mut srv, mut poller, wda_req.client_conn_id, now_ns)
+        }
+        if cleared_mutating {
+            drain_mutating_wda_queue(mut srv, mut poller, now_ns)
+        }
+        if still_alive && has_pipelined {
+            process_wda_inbox(mut srv, mut poller, wda_req.client_conn_id, now_ns)
         }
         return
     }
@@ -829,6 +953,92 @@ priv fn handle_ctl_request(
             if !ka { c.close_after_flush = true }
             srv.conns.insert(conn_id, move c)
             let _ = flush_conn_by_id(mut srv, mut poller, conn_id, now_ns)
+        }
+        return
+    }
+
+    if m == "GET" && p == "/lease" {
+        srv.state.prune_lease(now_ns)
+        let body = t3_bridge_gateway.routes_ctl.build_lease_status_json(srv.state, now_ns)
+        respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, body, ka, now_ns)
+        return
+    }
+
+    if m == "POST" && p == "/lease/acquire" {
+        if req.body.len() > MAX_PUBLIC_BODY {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 413u16, "{\"error\":\"Request body too large\"}", ka, now_ns)
+            return
+        }
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 400u16, "{\"ok\":false,\"error\":\"invalid json\"}", ka, now_ns)
+            return
+        }
+        let root = doc.root()
+        let owner_raw = match root.get("owner") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let owner = owner_raw.trim()
+        if owner.is_empty() {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 400u16, "{\"ok\":false,\"error\":\"owner is required\"}", ka, now_ns)
+            return
+        }
+        let ttl_opt: Option<u64> = match root.get("ttlMs") {
+            .Some(v) => v.as_u64(),
+            .None => .None,
+        }
+        let ttl_ms = t3_bridge_gateway.state.clamp_lease_ttl_ms(ttl_opt)
+        let (ok, resp_owner, ms) = srv.state.acquire_lease(owner, ttl_ms, now_ns)
+        if ok {
+            let body = t3_bridge_gateway.routes_ctl.build_lease_acquire_ok_json(resp_owner, ms)
+            respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, body, ka, now_ns)
+        } else {
+            let body = t3_bridge_gateway.routes_ctl.build_lease_conflict_json(resp_owner, ms)
+            respond_json_to_conn(mut srv, mut poller, conn_id, 409u16, body, ka, now_ns)
+        }
+        return
+    }
+
+    if m == "POST" && p == "/lease/release" {
+        if req.body.len() > MAX_PUBLIC_BODY {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 413u16, "{\"error\":\"Request body too large\"}", ka, now_ns)
+            return
+        }
+        let doc_opt: Option<std.json.Doc> = try {
+            .Some(std.json.Doc.parse_bytes(req.body)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(doc) = doc_opt else {
+            respond_json_to_conn(mut srv, mut poller, conn_id, 400u16, "{\"ok\":false,\"error\":\"invalid json\"}", ka, now_ns)
+            return
+        }
+        let root = doc.root()
+        let owner_raw = match root.get("owner") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let owner = owner_raw.trim()
+        let force = match root.get("force") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        match srv.state.release_lease(owner, force, now_ns) {
+            .Released => {
+                respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, t3_bridge_gateway.routes_ctl.build_lease_release_json(true), ka, now_ns)
+            }
+            .NotHeld => {
+                respond_json_to_conn(mut srv, mut poller, conn_id, 200u16, t3_bridge_gateway.routes_ctl.build_lease_release_json(false), ka, now_ns)
+            }
+            .NotOwner { owner: holder } => {
+                let body = t3_bridge_gateway.routes_ctl.build_lease_not_owner_json(holder)
+                respond_json_to_conn(mut srv, mut poller, conn_id, 409u16, body, ka, now_ns)
+            }
         }
         return
     }
@@ -1084,6 +1294,7 @@ priv fn handle_wda_request(
         action_seq: .None,
         skip_session_id: .None,
         dispatched_session_id: 0u64,
+        is_mutating: t3_bridge_gateway.routes_wda.is_mutating_wda_path(req.method, req.path),
     }
     dispatch_wda_req(mut srv, mut poller, move pending, now_ns)
 }
@@ -1423,6 +1634,13 @@ priv fn conn_has_pending_request(srv: GatewayServer, cid: u64) -> bool {
         }
         i = i + 1u64
     }
+    let qi: u64 = 0u64
+    while qi < srv.state.mutating_wda_queue.len() {
+        if srv.state.mutating_wda_queue[qi].client_conn_id == cid {
+            return true
+        }
+        qi = qi + 1u64
+    }
     let wkeys = srv.state.in_flight_wda.keys_view()
     let wi: u64 = 0u64
     while wi < wkeys.len {
@@ -1499,6 +1717,8 @@ priv fn tick_timers(
         }
     }
 
+    srv.state.prune_lease(now_ns)
+
     let wkeys = srv.state.in_flight_wda.keys_view()
     let wexpired: Vec<str> = Vec.new()
     let wi: u64 = 0u64
@@ -1512,11 +1732,37 @@ priv fn tick_timers(
         wi = wi + 1u64
     }
     let wj: u64 = 0u64
+    let cleared_mutating = false
     while wj < wexpired.len() {
-        if srv.state.in_flight_wda.remove(wexpired[wj]) is .Some(r) {
+        let k = wexpired[wj]
+        if srv.state.in_flight_wda.remove(k) is .Some(r) {
+            if opt_str_eq(srv.state.active_mutating_wda_id, k) {
+                srv.state.active_mutating_wda_id = .None
+                cleared_mutating = true
+            }
             respond_json_to_conn(mut srv, mut poller, r.client_conn_id, 504u16, "{\"error\":\"WDA proxy request timed out\"}", r.keep_alive, now_ns)
         }
         wj = wj + 1u64
+    }
+
+    if !srv.state.mutating_wda_queue.is_empty() {
+        let prev = std.mem.replace(mut srv.state.mutating_wda_queue, Vec.new())
+        let qi: u64 = 0u64
+        while qi < prev.len() {
+            let r = prev[qi].clone()
+            if !srv.conns.contains(r.client_conn_id) {
+                // Client disconnected while queued
+            } else if now_ns >= r.req_deadline_ns {
+                respond_json_to_conn(mut srv, mut poller, r.client_conn_id, 504u16, "{\"error\":\"WDA proxy request timed out\"}", r.keep_alive, now_ns)
+            } else {
+                srv.state.mutating_wda_queue.push(move r)
+            }
+            qi = qi + 1u64
+        }
+    }
+
+    if cleared_mutating || (srv.state.active_mutating_wda_id.is_none() && !srv.state.mutating_wda_queue.is_empty()) {
+        drain_mutating_wda_queue(mut srv, mut poller, now_ns)
     }
 
     let hkeys = srv.state.in_flight_heal.keys_view()
@@ -1605,6 +1851,13 @@ priv fn compute_poll_timeout_ns(srv: GatewayServer, now_ns: u64) -> u64 {
         let rem = if dl > now_ns { dl - now_ns } else { 1_000_000u64 }
         if rem < best { best = rem }
         i = i + 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < srv.state.mutating_wda_queue.len() {
+        let dl = srv.state.mutating_wda_queue[qi].req_deadline_ns
+        let rem = if dl > now_ns { dl - now_ns } else { 1_000_000u64 }
+        if rem < best { best = rem }
+        qi = qi + 1u64
     }
     if best < 1_000_000u64 { 1_000_000u64 } else { best }
 }

@@ -9,6 +9,33 @@ pub const MAX_STAGED_SHORTCUT_BYTES: u64 = 2_097_152u64 // 2 MiB
 pub const MAX_STAGED_SHORTCUTS: u64 = 8u64
 pub const STAGED_SHORTCUT_TTL_NS: u64 = 300_000_000_000u64 // 300s / 5 min
 pub const STAGED_SHORTCUT_MAX_DOWNLOADS: u32 = 4u32
+pub const MAX_MUTATING_WDA_QUEUE: u64 = 32u64
+pub const DEFAULT_LEASE_TTL_MS: u64 = 15_000u64
+pub const MIN_LEASE_TTL_MS: u64 = 1_000u64
+pub const MAX_LEASE_TTL_MS: u64 = 60_000u64
+
+pub struct PhoneLease {
+    pub owner: str,
+    pub acquired_at_ns: u64,
+    pub expires_at_ns: u64,
+}
+
+pub enum LeaseReleaseResult {
+    Released,
+    NotHeld,
+    NotOwner { owner: str },
+}
+
+pub fn clamp_lease_ttl_ms(raw: Option<u64>) -> u64 {
+    let v = raw ?? DEFAULT_LEASE_TTL_MS
+    if v < MIN_LEASE_TTL_MS {
+        MIN_LEASE_TTL_MS
+    } else if v > MAX_LEASE_TTL_MS {
+        MAX_LEASE_TTL_MS
+    } else {
+        v
+    }
+}
 
 pub struct StagedShortcut {
     pub token: str,
@@ -208,6 +235,7 @@ pub struct PendingWdaReq {
     pub action_seq: Option<u64>,
     pub skip_session_id: Option<u64>,
     pub dispatched_session_id: u64,
+    pub is_mutating: bool,
 }
 
 pub struct PendingHealReq {
@@ -258,8 +286,11 @@ pub struct GatewayState {
 
     pub in_flight_wda: Map<str, PendingWdaReq>,
     pub waiting_wda: Vec<PendingWdaReq>,
+    pub active_mutating_wda_id: Option<str>,
+    pub mutating_wda_queue: Vec<PendingWdaReq>,
     pub in_flight_heal: Map<str, PendingHealReq>,
     pub staged_shortcuts: Vec<StagedShortcut>,
+    pub lease: Option<PhoneLease>,
 }
 
 pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway.auth.AuthState, now_ns: u64) -> GatewayState {
@@ -297,8 +328,63 @@ pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway
         syslog_head: 0u64,
         in_flight_wda: Map.new(),
         waiting_wda: Vec.new(),
+        active_mutating_wda_id: .None,
+        mutating_wda_queue: Vec.new(),
         in_flight_heal: Map.new(),
         staged_shortcuts: Vec.new(),
+        lease: .None,
+    }
+}
+
+pub fn GatewayState.prune_lease(mut st: GatewayState, now_ns: u64) {
+    if st.lease is .Some(l) {
+        if now_ns >= l.expires_at_ns {
+            st.lease = .None
+        }
+    }
+}
+
+pub fn GatewayState.lease_remaining_ms(st: GatewayState, now_ns: u64) -> u64 {
+    match st.lease {
+        .Some(l) => if l.expires_at_ns > now_ns { (l.expires_at_ns - now_ns) / 1_000_000u64 } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+pub fn GatewayState.acquire_lease(mut st: GatewayState, owner: str, ttl_ms: u64, now_ns: u64) -> (bool, str, u64) {
+    st.prune_lease(now_ns)
+    let clamped = clamp_lease_ttl_ms(.Some(ttl_ms))
+    match st.lease {
+        .Some(existing) => {
+            if existing.owner != owner {
+                let rem_ms = if existing.expires_at_ns > now_ns {
+                    (existing.expires_at_ns - now_ns) / 1_000_000u64
+                } else {
+                    0u64
+                }
+                return (false, existing.owner.clone(), rem_ms)
+            }
+        }
+        .None => ()
+    }
+    st.lease = .Some(PhoneLease {
+        owner: owner.clone(),
+        acquired_at_ns: now_ns,
+        expires_at_ns: now_ns + clamped * 1_000_000u64,
+    })
+    (true, owner.clone(), clamped)
+}
+
+pub fn GatewayState.release_lease(mut st: GatewayState, owner: str, force: bool, now_ns: u64) -> LeaseReleaseResult {
+    st.prune_lease(now_ns)
+    let .Some(existing) = st.lease else {
+        return .NotHeld
+    }
+    if force || existing.owner == owner {
+        st.lease = .None
+        .Released
+    } else {
+        .NotOwner { owner: existing.owner.clone() }
     }
 }
 
@@ -573,6 +659,11 @@ pub fn GatewayState.status_json(st: GatewayState, now_ns: u64) -> str {
         .Some(t) => .Some(if now_ns >= t { (now_ns - t) / 1_000_000u64 } else { 0u64 }),
         .None => .None,
     }
+    let lease_owner: Option<str> = match st.lease {
+        .Some(l) => if now_ns < l.expires_at_ns { .Some(l.owner.clone()) } else { .None },
+        .None => .None,
+    }
+    let lease_held = lease_owner.is_some()
 
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_str("{\"agentAction\":")
@@ -631,8 +722,16 @@ pub fn GatewayState.status_json(st: GatewayState, now_ns: u64) -> str {
     push_opt_u64(mut out, st.last_wake_recovery_at_ms)
     out.push_str(",\"lastWakeRecoveryReason\":")
     push_opt_str(mut out, st.last_wake_recovery_reason)
+    out.push_str(",\"leaseHeld\":")
+    push_bool(mut out, lease_held)
+    out.push_str(",\"leaseOwner\":")
+    push_opt_str(mut out, lease_owner)
     out.push_str(",\"locked\":")
     push_bool(mut out, st.meta.locked)
+    out.push_str(",\"mutatingInFlight\":")
+    push_bool(mut out, st.active_mutating_wda_id.is_some())
+    out.push_str(",\"mutatingQueued\":")
+    out.push_u64(st.mutating_wda_queue.len())
     out.push_str(",\"passkeysRegistered\":")
     out.push_u64(st.auth.passkey_count())
     out.push_str(",\"paused\":")

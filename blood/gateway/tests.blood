@@ -1837,3 +1837,395 @@ test "e2e shortcut stage head get limits and expiration" {
         let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     }
 }
+
+priv fn recv_next_http_req_text(mut ws: TestWsClient, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll } {
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        let raw = ws_recv_text(mut ws, timeout_ms)
+        let doc = parse_json_doc(raw)
+        if node_field_str(doc.root(), "type") == "http_req" {
+            return raw
+        }
+        tries = tries + 1u64
+    }
+    assert false
+    ""
+}
+
+priv fn decode_b64_str(s: str) -> str {
+    let b: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)?
+    } catch {
+        std.Malformed { .. } => Vec.new()
+    }
+    try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => "" }
+}
+
+test "is_mutating_wda_path classification" {
+    // Mutating POST paths with and without /session/<id> prefix
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/actions")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/actions")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/actions/")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/batch")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/batch")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/tap")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/tap/0")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/tap/12")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/drag")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/dragfromtoforduration")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/dragfromtoforduration")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/keys")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/keys")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/homescreen")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/homescreen")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/pressButton")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/pressButton")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/apps/launch")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/apps/activate")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/apps/terminate")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/url")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/url")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/scroll_to")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/scroll_to")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/pasteboard")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/pasteboard")
+
+    // Non-POST methods are never mutating
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/wda/pasteboard")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/session/abc/wda/pasteboard")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("DELETE", "/session/abc")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("DELETE", "/wda/batch")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("HEAD", "/wda/tap")
+
+    // Non-mutating paths (even with POST)
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/status")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/status")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/wda/locked")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/locked")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/elements")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/elements")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/observe")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/observe")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/screenshot")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/screenshot.jpg")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/source")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/source")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/heal")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/authorize")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/tapOther")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/apps")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc")
+}
+
+test "phone lease lifecycle acquire renew conflict expiry release and force" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-lease-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(tmp.path(), "127.0.0.1", "http://127.0.0.1", 1800u64, move .None, move .None) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let cfg = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: "127.0.0.1:0",
+            wda_addr: "127.0.0.1:0",
+            ctl_addr: "127.0.0.1:0",
+            public_url: "http://127.0.0.1",
+            gateway_wss_url: "ws://127.0.0.1/ws/bridge",
+            rp_id: "127.0.0.1",
+            origin: "http://127.0.0.1",
+            wda_timeout_ns: 5_000_000_000u64,
+            wda_hold_ns: 0u64,
+            jwt_ttl_sec: 1800u64,
+            dev_pin_enabled: false,
+        }
+        let st = t3_bridge_gateway.state.GatewayState.new(move cfg, move auth, 0u64)
+
+        // TTL clamping
+        assert t3_bridge_gateway.state.clamp_lease_ttl_ms(.None) == 15_000u64
+        assert t3_bridge_gateway.state.clamp_lease_ttl_ms(.Some(100u64)) == 1_000u64
+        assert t3_bridge_gateway.state.clamp_lease_ttl_ms(.Some(999_999u64)) == 60_000u64
+
+        // Initially unheld
+        let j0 = t3_bridge_gateway.routes_ctl.build_lease_status_json(st, 1_000_000_000u64)
+        assert j0 == "{\"held\":false,\"owner\":\"\",\"remainingMs\":0}"
+        let s0 = parse_json_doc(st.status_json(1_000_000_000u64))
+        assert !node_field_bool(s0.root(), "leaseHeld")
+        assert !node_field_bool(s0.root(), "mutatingInFlight")
+        assert node_field_u64(s0.root(), "mutatingQueued") == 0u64
+        if s0.root().get("leaseOwner") is .Some(v) {
+            assert v.is_null()
+        } else {
+            assert false
+        }
+
+        // Acquire
+        let (ok1, o1, ttl1) = st.acquire_lease("agent-a", 15_000u64, 1_000_000_000u64)
+        assert ok1 && o1 == "agent-a" && ttl1 == 15_000u64
+        let s1 = parse_json_doc(st.status_json(2_000_000_000u64))
+        assert node_field_bool(s1.root(), "leaseHeld")
+        assert node_field_str(s1.root(), "leaseOwner") == "agent-a"
+
+        // Same-owner renew extends expiry
+        let (ok2, o2, ttl2) = st.acquire_lease("agent-a", 20_000u64, 10_000_000_000u64)
+        assert ok2 && o2 == "agent-a" && ttl2 == 20_000u64
+        assert st.lease_remaining_ms(10_000_000_000u64) == 20_000u64
+
+        // Contention by another live owner
+        let (ok3, o3, rem3) = st.acquire_lease("agent-b", 5_000u64, 12_000_000_000u64)
+        assert !ok3 && o3 == "agent-a" && rem3 == 18_000u64
+
+        // Non-owner release without force rejected
+        assert st.release_lease("agent-b", false, 12_000_000_000u64) is .NotOwner { owner: "agent-a" }
+
+        // Expiry frees lease for another owner
+        let (ok4, o4, ttl4) = st.acquire_lease("agent-b", 5_000u64, 30_000_000_000u64)
+        assert ok4 && o4 == "agent-b" && ttl4 == 5_000u64
+
+        // Owner release succeeds; second release returns NotHeld
+        assert st.release_lease("agent-b", false, 31_000_000_000u64) is .Released
+        assert st.release_lease("agent-b", false, 31_000_000_000u64) is .NotHeld
+
+        // Force release clears another owner's lease
+        let (ok5, _, _) = st.acquire_lease("agent-c", 10_000u64, 32_000_000_000u64)
+        assert ok5
+        assert st.release_lease("agent-d", true, 33_000_000_000u64) is .Released
+        assert st.lease.is_none()
+
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e mutating wda fifo serialization non-blocking status and lease endpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-fifo-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("5555"), 500u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            // 1. Exercise /lease HTTP control endpoints
+            let l0 = parse_json_doc(test_body_str(http_get(ctl_p, "/lease")))
+            assert !node_field_bool(l0.root(), "held")
+
+            let l_bad = http_post_json(ctl_p, "/lease/acquire", "{\"owner\":\"\"}")
+            assert l_bad.status == 400u16
+
+            let l_a = http_post_json(ctl_p, "/lease/acquire", "{\"owner\":\"worker-1\",\"ttlMs\":500}")
+            assert l_a.status == 200u16
+            let l_a_doc = parse_json_doc(test_body_str(l_a))
+            assert node_field_bool(l_a_doc.root(), "ok")
+            assert node_field_u64(l_a_doc.root(), "ttlMs") == 1_000u64 // clamped
+
+            let l_conflict = http_post_json(ctl_p, "/lease/acquire", "{\"owner\":\"worker-2\",\"ttlMs\":5000}")
+            assert l_conflict.status == 409u16
+            assert test_body_str(l_conflict).contains("lease_held")
+
+            let l_rel_bad = http_post_json(ctl_p, "/lease/release", "{\"owner\":\"worker-2\",\"force\":false}")
+            assert l_rel_bad.status == 409u16
+            assert test_body_str(l_rel_bad).contains("not_owner")
+
+            let l_rel_force = http_post_json(ctl_p, "/lease/release", "{\"owner\":\"admin\",\"force\":true}")
+            assert l_rel_force.status == 200u16
+            assert test_body_str(l_rel_force).contains("\"released\":true")
+
+            let l_rel_empty = http_post_json(ctl_p, "/lease/release", "{\"owner\":\"admin\"}")
+            assert l_rel_empty.status == 200u16
+            assert test_body_str(l_rel_empty).contains("\"released\":false")
+
+            // 2. Connect mock phone
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"5555\"}")
+            let jwt = node_field_str(parse_json_doc(test_body_str(pin_r)).root(), "jwt")
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"TestPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\"}")
+            std.time.sleep(std.time.millis(30i64))
+
+            // 3. Fire batch #1 -> phone receives it immediately
+            let b1_task = fork {
+                http_post_json(wda_p, "/wda/batch", "{\"seq\":1}")
+            }
+            let r1 = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(r1.root(), "path") == "/wda/batch"
+            let r1_id = node_field_str(r1.root(), "id")
+            assert decode_b64_str(node_field_str(r1.root(), "body_b64")) == "{\"seq\":1}"
+
+            // 4. Fire batch #2 while batch #1 is still in-flight -> queued, NOT sent yet
+            let b2_task = fork {
+                http_post_json(wda_p, "/wda/batch", "{\"seq\":2}")
+            }
+            std.time.sleep(std.time.millis(60i64))
+
+            let st_mid = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_mid.root(), "mutatingInFlight")
+            assert node_field_u64(st_mid.root(), "mutatingQueued") == 1u64
+
+            // 5. Concurrent GET /status on WDA port bypasses mutating lock and arrives BEFORE batch #2!
+            let wda_status_task = fork {
+                http_get(wda_p, "/status")
+            }
+            let rs = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(rs.root(), "path") == "/status"
+            let rs_id = node_field_str(rs.root(), "id")
+            let rs_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"ready\":true}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${rs_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${rs_b64}\"}")
+            let wda_status_resp = std.tasks.Task.join_ok(move wda_status_task)
+            assert wda_status_resp.status == 200u16
+            assert test_body_str(wda_status_resp).contains("\"ready\":true")
+
+            // 6. Reply to batch #1 -> ONLY NOW does phone receive batch #2!
+            let r1_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"done\":1}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${r1_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${r1_b64}\"}")
+            let b1_resp = std.tasks.Task.join_ok(move b1_task)
+            assert b1_resp.status == 200u16
+            assert test_body_str(b1_resp).contains("\"done\":1")
+
+            let r2 = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(r2.root(), "path") == "/wda/batch"
+            let r2_id = node_field_str(r2.root(), "id")
+            assert decode_b64_str(node_field_str(r2.root(), "body_b64")) == "{\"seq\":2}"
+
+            let st_q0 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_q0.root(), "mutatingInFlight")
+            assert node_field_u64(st_q0.root(), "mutatingQueued") == 0u64
+
+            // 7. Reply to batch #2 -> idle
+            let r2_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"done\":2}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${r2_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${r2_b64}\"}")
+            let b2_resp = std.tasks.Task.join_ok(move b2_task)
+            assert b2_resp.status == 200u16
+            assert test_body_str(b2_resp).contains("\"done\":2")
+
+            let st_done = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert !node_field_bool(st_done.root(), "mutatingInFlight")
+            assert node_field_u64(st_done.root(), "mutatingQueued") == 0u64
+
+            ws_close_fd(ws)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e client disconnect mid mutating wda preserves fifo mutual exclusion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-disc-fifo-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("6666"), 500u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let pin_r = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"6666\"}")
+            let jwt = node_field_str(parse_json_doc(test_body_str(pin_r)).root(), "jwt")
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"TestPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\"}")
+            std.time.sleep(std.time.millis(30i64))
+
+            // 1. Client 1 opens raw TCP socket and sends POST /wda/batch seq=1
+            let c1_fd = connect_local(wda_p)
+            assert c1_fd >= 0i32
+            let body1 = "{\"seq\":1}"
+            let req1 = "POST /wda/batch HTTP/1.1\r\nHost: 127.0.0.1:${wda_p}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}"
+            assert send_all_raw(c1_fd, std.bytes.of_str(req1))
+
+            // Phone receives Client 1's request
+            let r1 = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(r1.root(), "path") == "/wda/batch"
+            let r1_id = node_field_str(r1.root(), "id")
+            assert decode_b64_str(node_field_str(r1.root(), "body_b64")) == "{\"seq\":1}"
+
+            // 2. Client 2 sends POST /wda/batch seq=2 -> queued behind Client 1
+            let b2_task = fork {
+                http_post_json(wda_p, "/wda/batch", "{\"seq\":2}")
+            }
+            std.time.sleep(std.time.millis(50i64))
+
+            let st_before = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_before.root(), "mutatingInFlight")
+            assert node_field_u64(st_before.root(), "mutatingQueued") == 1u64
+
+            // 3. Client 1 drops its TCP socket while phone is still executing req1
+            close_fd(c1_fd)
+            std.time.sleep(std.time.millis(80i64))
+
+            // Mutating lock MUST remain held and Client 2 MUST remain queued
+            let st_after_drop = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_after_drop.root(), "mutatingInFlight")
+            assert node_field_u64(st_after_drop.root(), "mutatingQueued") == 1u64
+
+            // Non-mutating GET /status probe proves Client 2's batch was NOT sent ahead of it
+            let probe_task = fork {
+                http_get(wda_p, "/status")
+            }
+            let rp = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(rp.root(), "path") == "/status"
+            let rp_id = node_field_str(rp.root(), "id")
+            let rp_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"ready\":true}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${rp_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${rp_b64}\"}")
+            let probe_resp = std.tasks.Task.join_ok(move probe_task)
+            assert probe_resp.status == 200u16
+
+            let st_still_held = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_still_held.root(), "mutatingInFlight")
+            assert node_field_u64(st_still_held.root(), "mutatingQueued") == 1u64
+
+            // 4. Phone finishes Client 1's request -> response safely dropped, NOW Client 2 dispatches
+            let r1_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"done\":1}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${r1_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${r1_b64}\"}")
+
+            let r2 = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(r2.root(), "path") == "/wda/batch"
+            let r2_id = node_field_str(r2.root(), "id")
+            assert decode_b64_str(node_field_str(r2.root(), "body_b64")) == "{\"seq\":2}"
+
+            let st_q0 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_q0.root(), "mutatingInFlight")
+            assert node_field_u64(st_q0.root(), "mutatingQueued") == 0u64
+
+            // 5. Phone finishes Client 2's request -> idle
+            let r2_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"done\":2}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${r2_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${r2_b64}\"}")
+            let b2_resp = std.tasks.Task.join_ok(move b2_task)
+            assert b2_resp.status == 200u16
+            assert test_body_str(b2_resp).contains("\"done\":2")
+
+            let st_done = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert !node_field_bool(st_done.root(), "mutatingInFlight")
+            assert node_field_u64(st_done.root(), "mutatingQueued") == 0u64
+
+            ws_close_fd(ws)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
