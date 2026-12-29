@@ -15,6 +15,9 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.24"
+
 jobs:
   build-ios-and-macos:
     runs-on: macos-15
@@ -25,7 +28,7 @@ jobs:
       - name: Install Blood toolchain
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
@@ -103,24 +106,34 @@ jobs:
       - name: Install Blood toolchain
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $installRoot = Join-Path $env:LOCALAPPDATA "Programs\Blood"
           Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $env:TEMP\install-blood.ps1
-          pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\install-blood.ps1 -InstallRoot $installRoot -NoPathUpdate
+          pwsh -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\install-blood.ps1 -Version $env:BLOOD_VERSION -InstallRoot $installRoot -NoPathUpdate
           "$installRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$installRoot\bin\blood.exe" --version
 
       - name: Test & build Windows pure-Blood gateway and MCP release binaries
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Push-Location blood/gateway
           blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build --release -o ..\..\dist\t3-bridge-gateway-windows-x86_64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           Push-Location blood/t3-phone-mcp
           blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build --release -o ..\..\dist\t3-phone-mcp-windows-x86_64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+          if (-not (Test-Path dist\t3-bridge-gateway-windows-x86_64.exe)) { throw "missing gateway exe" }
+          if (-not (Test-Path dist\t3-phone-mcp-windows-x86_64.exe)) { throw "missing mcp exe" }
           Get-ChildItem dist\*.exe
 
       - name: Upload Windows artifacts
