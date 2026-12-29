@@ -1,0 +1,370 @@
+namespace t3bridge_core
+
+priv const MAX_INGEST_HEADER_BYTES: u64 = 16_384u64
+priv const MAX_INGEST_BODY_BYTES: u64 = 16_777_216u64
+priv const INGEST_READ_CHUNK: u64 = 32_768u64
+
+priv struct IngestConn {
+    fd: i32,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    close_after_tx: bool,
+}
+
+priv fn build_ingest_response(metrics: Shared<Mutex<MetricsData>>, keep_alive: bool) -> str {
+    let (connected, fps, max_dim, qual_str) = Shared.with_mutex(metrics) { mut m =>
+        let ap = m.adaptive()
+        let c: u64 = if m.ws_connected { 1u64 } else { 0u64 }
+        (c, ap.target_fps.to_u64(), ap.max_dim.to_u64(), ap.quality_str())
+    }
+    let out = std.bytes.Bytes.with_capacity(224u64)
+    out.push_str("HTTP/1.1 204 No Content\r\nX-Bridge-Connected: ")
+    out.push_u64(connected)
+    out.push_str("\r\nX-Bridge-Target-FPS: ")
+    out.push_u64(fps)
+    out.push_str("\r\nX-Bridge-Max-Dim: ")
+    out.push_u64(max_dim)
+    out.push_str("\r\nX-Bridge-Quality: ")
+    out.push_str(qual_str)
+    if keep_alive {
+        out.push_str("\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        out.push_str("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}
+
+/// Processes as many complete HTTP/1.1 requests as are buffered in `conn.rx`.
+/// Returns `false` if the connection is malformed and must be closed immediately.
+priv fn process_ingest_requests(
+    mut conn: IngestConn,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+) -> bool needs { PipeSys } {
+    while true {
+        let head_end_opt = find_crlf_crlf(conn.rx.view_of())
+        let .Some(head_end) = head_end_opt else {
+            if conn.rx.len() > MAX_INGEST_HEADER_BYTES {
+                return false
+            }
+            return true
+        }
+
+        let head_buf = std.bytes.Bytes.with_capacity(head_end)
+        if head_end > 0u64 {
+            head_buf.push_bytes(conn.rx.view_of()[0u64..head_end])
+        }
+        let head_str = try { head_buf.to_str()? } catch {
+            std.Malformed { .. } => return false,
+        }
+
+        let lines = head_str.split("\r\n")
+        if lines.is_empty() {
+            return false
+        }
+        let req_parts = lines[0u64].trim().split(" ")
+        let path: str = if req_parts.len() >= 2u64 { req_parts[1u64].clone() } else { "" }
+        let is_http10 = lines[0u64].contains("HTTP/1.0")
+
+        let content_len: u64 = 0u64
+        let width: u32 = 0u32
+        let height: u32 = 0u32
+        let kind: u8 = FRAME_KIND_JPEG
+        let wants_close = is_http10
+        let wants_ka = false
+
+        let li: u64 = 1u64
+        while li < lines.len() {
+            let line = lines[li]
+            let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+            if col_opt is .Some(col) {
+                let kt = ascii_lower(line[0u64..col].trim())
+                let vt = line[(col + 1u64)..line.len()].trim()
+                if kt == "content-length" {
+                    content_len = try { std.num.parse_u64(vt)? } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => MAX_INGEST_BODY_BYTES + 1u64,
+                    }
+                } else if kt == "x-frame-width" {
+                    let w = try { std.num.parse_u64(vt)? } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                    width = w.to_u32()
+                } else if kt == "x-frame-height" {
+                    let h = try { std.num.parse_u64(vt)? } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                    height = h.to_u32()
+                } else if kt == "content-type" {
+                    let lct = ascii_lower(vt)
+                    if lct.contains("octet-stream") || lct.contains("h264") {
+                        kind = FRAME_KIND_H264
+                    }
+                } else if kt == "connection" {
+                    let lc = ascii_lower(vt)
+                    if lc.contains("close") {
+                        wants_close = true
+                    } else if lc.contains("keep-alive") {
+                        wants_ka = true
+                    }
+                }
+            }
+            li = li + 1u64
+        }
+
+        if content_len > MAX_INGEST_BODY_BYTES {
+            return false
+        }
+
+        let body_start = head_end + 4u64
+        let total_needed = body_start + content_len
+        if conn.rx.len() < total_needed {
+            return true // Wait for more bytes
+        }
+
+        if path.starts_with("/frame") && content_len > 0u64 {
+            let payload = conn.rx.view_of()[body_start..total_needed]
+            let pkt = encode_binary_frame(kind, width, height, payload)
+            session_push_frame(session, move pkt)
+        }
+
+        conn.rx.consume(total_needed)
+
+        let keep_alive = !wants_close && (!is_http10 || wants_ka)
+        let resp_str = build_ingest_response(metrics, keep_alive)
+        conn.tx.push_str(resp_str)
+        if !keep_alive {
+            conn.close_after_tx = true
+            return true
+        }
+    }
+    true
+}
+
+priv fn watch_fd(mut poller: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: token }
+    try {
+        std.sys.Poll.modify(mut poller, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Poll.register(mut poller, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+    }
+}
+
+priv fn deregister_fd(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.deregister(mut poller, fd)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 0u8,
+    }
+}
+
+/// Runs the local ReplayKit HTTP/1.1 ingest server on `127.0.0.1:<port>` using a single
+/// non-blocking `kqueue`/`std.sys.Poll` loop with zero idle CPU wakeups.
+/// If `bound_port_out` is `Some`, writes the actual bound port (useful for port 0 in tests).
+pub fn run_ingest_server(
+    port: u16,
+    wake_rd_fd: i32,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    move bound_port_out: Option<Shared<Mutex<u16>>>,
+) needs { std.sys.Net, std.sys.Poll, PipeSys } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 32i32,
+        v6_only: .None,
+    }
+    let listen_fd_opt: Option<i32> = try {
+        let fd = std.sys.Net.listen(addr, opts)?
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        } else {
+            .Some(std.os.into_raw(move fd))
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move bound_port_out {
+        .Some(bp_slot) => {
+            if listen_fd_opt is .Some(lfd) {
+                let lf = std.os.from_raw(lfd)
+                let actual_port: u16 = try {
+                    std.sys.Net.local_port(lf)?
+                } catch {
+                    std.sys.IoError { .. } => port,
+                }
+                let _ = std.os.into_raw(move lf)
+                Shared.with_mutex(bp_slot) { mut p => p = actual_port }
+            }
+            Shared.release_mutex(move bp_slot)
+        },
+        .None => (),
+    }
+    let .Some(listen_fd) = listen_fd_opt else { return }
+
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = poller_opt else {
+        close_raw_fd(listen_fd)
+        return
+    }
+
+    let wake_tok: u64 = 1u64
+    let listen_tok: u64 = 2u64
+    let _ = watch_fd(mut poller, wake_rd_fd, wake_tok, std.sys.Interest.of(.Readable))
+    let _ = watch_fd(mut poller, listen_fd, listen_tok, std.sys.Interest.of(.Readable))
+
+    let conns: Map<i32, IngestConn> = Map.new()
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
+
+    while !session_is_cancelled(session) {
+        evs.clear()
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .None)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if session_is_cancelled(session) {
+            break
+        }
+        let ei: u64 = 0u64
+        while ei < n && ei < evs.len() {
+            let ev = evs[ei]
+            if ev.token.raw == wake_tok {
+                wake_pipe_drain(wake_rd_fd)
+            } else if ev.token.raw == listen_tok {
+                // Accept all pending connections
+                while true {
+                    let lf = std.os.from_raw(listen_fd)
+                    let acc_opt: Option<i32> = try {
+                        let cfd = std.sys.Net.accept_nonblocking(lf)?
+                        .Some(std.os.into_raw(move cfd))
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move lf)
+                    let .Some(cfd) = acc_opt else { break }
+                    let c_tok = cfd.to_u64() + 100u64
+                    if watch_fd(mut poller, cfd, c_tok, std.sys.Interest.of(.Readable)) {
+                        conns.insert(cfd, IngestConn {
+                            fd: cfd,
+                            rx: std.bytes.Bytes.with_capacity(8192u64),
+                            tx: std.bytes.Bytes.with_capacity(256u64),
+                            close_after_tx: false,
+                        })
+                    } else {
+                        close_raw_fd(cfd)
+                    }
+                }
+            } else if ev.token.raw >= 100u64 {
+                let cfd = (ev.token.raw - 100u64).to_i32()
+                if conns.remove(cfd) is .Some(conn) {
+                    let drop_conn = false
+                    if ev.readable || ev.hangup || ev.error {
+                        while true {
+                            let cf = std.os.from_raw(cfd)
+                            let got: i64 = try {
+                                std.sys.Net.recv_upto(cf, mut conn.rx, INGEST_READ_CHUNK)?.to_i64()
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind is std.sys.IoKind.WouldBlock { -2i64 } else { -1i64 }
+                                },
+                            }
+                            let _ = std.os.into_raw(move cf)
+                            if got == -2i64 {
+                                break // EAGAIN
+                            }
+                            if got <= 0i64 {
+                                drop_conn = true
+                                break
+                            }
+                            if !process_ingest_requests(mut conn, session, metrics) {
+                                drop_conn = true
+                                break
+                            }
+                        }
+                    }
+
+                    if !drop_conn && conn.tx.len() > 0u64 {
+                        while conn.tx.len() > 0u64 {
+                            let cf = std.os.from_raw(cfd)
+                            let sent: i64 = try {
+                                std.sys.Net.send_from(cf, conn.tx, 0u64)?.to_i64()
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind is std.sys.IoKind.WouldBlock { -2i64 } else { -1i64 }
+                                },
+                            }
+                            let _ = std.os.into_raw(move cf)
+                            if sent == -2i64 {
+                                break
+                            }
+                            if sent <= 0i64 {
+                                drop_conn = true
+                                break
+                            }
+                            conn.tx.consume(sent.to_u64())
+                        }
+                    }
+
+                    if !drop_conn && conn.close_after_tx && conn.tx.len() == 0u64 {
+                        drop_conn = true
+                    }
+
+                    if drop_conn {
+                        deregister_fd(mut poller, cfd)
+                        close_raw_fd(cfd)
+                    } else {
+                        let interest = if conn.tx.len() > 0u64 {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        }
+                        let _ = watch_fd(mut poller, cfd, ev.token.raw, interest)
+                        conns.insert(cfd, move conn)
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    // Clean up all open connections, listener, and poller
+    let open_fds: Vec<i32> = []
+    let keys = conns.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys.len {
+        open_fds.push(keys[ki])
+        ki = ki + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < open_fds.len() {
+        let fd = open_fds[ci]
+        deregister_fd(mut poller, fd)
+        close_raw_fd(fd)
+        ci = ci + 1u64
+    }
+    deregister_fd(mut poller, listen_fd)
+    close_raw_fd(listen_fd)
+    let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}

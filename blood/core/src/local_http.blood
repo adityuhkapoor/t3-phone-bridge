@@ -1,0 +1,654 @@
+namespace t3bridge_core
+
+pub const LOCAL_POOL_MAX_IDLE: u64 = 4u64
+priv const READ_CHUNK_BYTES: u64 = 32_768u64
+priv const MAX_HEADER_BYTES: u64 = 65_536u64
+priv const MAX_BODY_BYTES: u64 = 33_554_432u64
+
+pub struct LocalHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+pub struct LocalHttpPoolState {
+    pub idle: Vec<(u16, i32)>,
+}
+
+pub fn LocalHttpPoolState.new() -> LocalHttpPoolState {
+    LocalHttpPoolState { idle: Vec.with_capacity(LOCAL_POOL_MAX_IDLE) }
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+pub fn pool_take(pool: Shared<Mutex<LocalHttpPoolState>>, port: u16) -> Option<i32> {
+    Shared.with_mutex(pool) { mut st =>
+        let found: Option<u64> = .None
+        let i = st.idle.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let (p, _fd) = st.idle[i]
+            if p == port {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                let (_p, fd) = st.idle[idx]
+                let last = st.idle.len() - 1u64
+                if idx != last {
+                    st.idle[idx] = st.idle[last]
+                }
+                let _ = try { st.idle.pop()?; (0u16, -1i32) } catch { std.NotFound { .. } => (0u16, -1i32) }
+                .Some(fd)
+            },
+            .None => .None,
+        }
+    }
+}
+
+pub fn pool_put(pool: Shared<Mutex<LocalHttpPoolState>>, port: u16, fd: i32) needs { std.sys.Net } {
+    let evicted: i32 = Shared.with_mutex(pool) { mut st =>
+        let ev: i32 = -1i32
+        if st.idle.len() >= LOCAL_POOL_MAX_IDLE {
+            let (_p, old_fd) = st.idle[0u64]
+            ev = old_fd
+            let next: Vec<(u16, i32)> = Vec.with_capacity(LOCAL_POOL_MAX_IDLE)
+            let i: u64 = 1u64
+            while i < st.idle.len() {
+                next.push(st.idle[i])
+                i = i + 1u64
+            }
+            st.idle = next
+        }
+        st.idle.push((port, fd))
+        ev
+    }
+    if evicted >= 0i32 {
+        close_raw_fd(evicted)
+    }
+}
+
+pub fn pool_clear(pool: Shared<Mutex<LocalHttpPoolState>>) needs { std.sys.Net } {
+    let fds: Vec<i32> = Shared.with_mutex(pool) { mut st =>
+        let out: Vec<i32> = []
+        let i: u64 = 0u64
+        while i < st.idle.len() {
+            let (_p, fd) = st.idle[i]
+            out.push(fd)
+            i = i + 1u64
+        }
+        st.idle.clear()
+        out
+    }
+    let i: u64 = 0u64
+    while i < fds.len() {
+        close_raw_fd(fds[i])
+        i = i + 1u64
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn probe_tcp_localhost(port: u16, timeout_ms: i64) -> (bool, u64, str) needs { std.sys.Net, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let addr = std.sys.SocketAddr.localhost(port)
+    let ts = std.os.Timespec {
+        sec: timeout_ms / 1000i64,
+        nsec: (timeout_ms % 1000i64) * 1_000_000i64,
+    }
+    let res: (bool, str) = try {
+        let fd = std.sys.Net.connect(addr, .Some(ts))?
+        std.sys.Net.close_quiet(move fd)
+        (true, "")
+    } catch {
+        std.sys.IoError { kind, .. } => (false, kind.message()),
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    (res.0, elapsed_ms, res.1)
+}
+
+priv fn connect_local_nodelay(port: u16, timeout_ms: i64) -> Result<i32, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let ts = std.os.Timespec {
+        sec: timeout_ms / 1000i64,
+        nsec: (timeout_ms % 1000i64) * 1_000_000i64,
+    }
+    try {
+        // std.sys.Net.connect sets TCP_NODELAY and SO_NOSIGPIPE on Darwin automatically.
+        let fd = std.sys.Net.connect(addr, .Some(ts))?
+        Result<i32, str>.Ok(std.os.into_raw(move fd))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                Result<i32, str>.Err("connect timeout")
+            } else {
+                Result<i32, str>.Err("connect failed: ${kind.message()}")
+            }
+        },
+    }
+}
+
+priv fn send_all_raw(raw_fd: i32, data: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    if data.len == 0u64 {
+        return Result<(), str>.Ok(())
+    }
+    let f = std.os.from_raw(raw_fd)
+    let res: Result<(), str> = try {
+        std.sys.Net.send(f, data)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result<(), str>.Err("write failed: ${kind.message()}"),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn wait_readable_until(raw_fd: i32, deadline_ns: u64) -> i32 needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0i32 // timeout
+    }
+    let rem_ns = deadline_ns - now
+    try {
+        let poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return -1i32
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(rem_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        if n > 0u64 { 1i32 } else { 0i32 }
+    } catch {
+        std.sys.IoError { .. } => -1i32,
+    }
+}
+
+priv fn recv_chunk_until(
+    raw_fd: i32,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ready = wait_readable_until(raw_fd, deadline_ns)
+    if ready == 0i32 {
+        return Result<u64, str>.Err("read timeout")
+    }
+    if ready < 0i32 {
+        return Result<u64, str>.Err("poll failed")
+    }
+    let f = std.os.from_raw(raw_fd)
+    let res: Result<u64, str> = try {
+        let n = std.sys.Net.recv_upto(f, mut buf, READ_CHUNK_BYTES)?
+        Result<u64, str>.Ok(n)
+    } catch {
+        std.sys.IoError { kind, .. } => Result<u64, str>.Err("read failed: ${kind.message()}"),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+pub fn find_crlf_crlf(v: [u8]) -> Option<u64> {
+    if v.len < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit = v.len - 3u64
+    while i < limit {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn find_crlf_from(v: [u8], start: u64) -> Option<u64> {
+    if v.len < 2u64 || start + 1u64 >= v.len {
+        return .None
+    }
+    let i = start
+    let limit = v.len - 1u64
+    while i < limit {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let any = false
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 59u8 {
+            break // ';' chunk extension
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        any = true
+        i = i + 1u64
+    }
+    if any { .Some(acc) } else { .None }
+}
+
+pub fn try_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> {
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let pos: u64 = 0u64
+    while true {
+        let .Some(line_end) = find_crlf_from(data, pos) else {
+            return .None
+        }
+        let sz_buf = std.bytes.Bytes.with_capacity(line_end - pos)
+        if line_end > pos {
+            sz_buf.push_bytes(data[pos..line_end])
+        }
+        let sz_str = try { sz_buf.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        let .Some(chunk_len) = parse_hex_u64(sz_str) else {
+            return .None
+        }
+        let data_start = line_end + 2u64
+        if chunk_len == 0u64 {
+            if data_start + 2u64 <= data.len
+                && data[data_start] == 13u8
+                && data[data_start + 1u64] == 10u8
+            {
+                return .Some((std.bytes.Bytes.into_vec(move out), data_start + 2u64))
+            }
+            if data_start < data.len {
+                let .Some(tr_end) = find_crlf_crlf(data[data_start..data.len]) else {
+                    return .None
+                }
+                return .Some((std.bytes.Bytes.into_vec(move out), data_start + tr_end + 4u64))
+            }
+            return .None
+        }
+        if data_start + chunk_len + 2u64 > data.len {
+            return .None
+        }
+        out.push_bytes(data[data_start..(data_start + chunk_len)])
+        pos = data_start + chunk_len + 2u64
+    }
+    .None
+}
+
+priv fn parse_status_code(status_line: str) -> u16 {
+    let parts = status_line.trim().split(" ")
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            let parsed = try {
+                let n = std.num.parse_u64(tok)?
+                if n <= 999u64 { n.to_u16() } else { 502u16 }
+            } catch {
+                std.Malformed { .. } => 502u16,
+                std.Overflow { .. } => 502u16,
+            }
+            return parsed
+        }
+        i = i + 1u64
+    }
+    502u16
+}
+
+priv fn send_and_read_once(
+    raw_fd: i32,
+    req_head: [u8],
+    body: [u8],
+    read_timeout_ms: u64,
+) -> Result<(LocalHttpResponse, bool), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match send_all_raw(raw_fd, req_head) {
+        .Ok(_) => (),
+        .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+    }
+    if body.len > 0u64 {
+        match send_all_raw(raw_fd, body) {
+            .Ok(_) => (),
+            .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+        }
+    }
+
+    let deadline_ns = std.sys.Clock.now() + read_timeout_ms * 1_000_000u64
+    let raw = std.bytes.Bytes.with_capacity(16_384u64)
+    let head_end_opt: Option<u64> = .None
+
+    while head_end_opt.is_none() {
+        head_end_opt = find_crlf_crlf(raw.view_of())
+        if head_end_opt.is_some() {
+            break
+        }
+        if raw.len() > MAX_HEADER_BYTES {
+            return Result<(LocalHttpResponse, bool), str>.Err("HTTP response headers too large")
+        }
+        match recv_chunk_until(raw_fd, mut raw, deadline_ns) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return Result<(LocalHttpResponse, bool), str>.Err("eof before HTTP response headers")
+                }
+            },
+            .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+        }
+    }
+
+    let .Some(head_end) = head_end_opt else {
+        return Result<(LocalHttpResponse, bool), str>.Err("malformed HTTP response")
+    }
+    let head_bytes = std.bytes.Bytes.with_capacity(head_end)
+    if head_end > 0u64 {
+        head_bytes.push_bytes(raw.view_of()[0u64..head_end])
+    }
+    let head_str = try { head_bytes.to_str()? } catch {
+        std.Malformed { .. } => return Result<(LocalHttpResponse, bool), str>.Err("invalid UTF-8 in HTTP headers"),
+    }
+
+    let lines = head_str.split("\r\n")
+    let status_line = if lines.len() > 0u64 { lines[0u64] } else { "" }
+    let status = parse_status_code(status_line)
+    let is_http10 = status_line.starts_with("HTTP/1.0")
+    let resp_headers: Vec<(str, str)> = []
+    let chunked = false
+    let content_len: Option<u64> = .None
+    let conn_close = is_http10
+    let conn_keep_alive = false
+
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        if col_opt is .Some(col) {
+            let kt = line[0u64..col].trim()
+            let vt = line[(col + 1u64)..line.len()].trim()
+            let lk = ascii_lower(kt)
+            if lk == "transfer-encoding" {
+                if ascii_lower(vt).contains("chunked") {
+                    chunked = true
+                }
+            } else if lk == "content-length" {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(vt)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                content_len = parsed
+            } else if lk == "connection" {
+                let lv = ascii_lower(vt)
+                if lv.contains("close") {
+                    conn_close = true
+                } else if lv.contains("keep-alive") {
+                    conn_keep_alive = true
+                }
+            } else {
+                resp_headers.push((kt, vt))
+            }
+        }
+        li = li + 1u64
+    }
+
+    let can_keep_alive = !conn_close && (!is_http10 || conn_keep_alive)
+    let body_start = head_end + 4u64
+
+    if status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16) {
+        let exact = raw.len() == body_start
+        return Result<(LocalHttpResponse, bool), str>.Ok((
+            LocalHttpResponse { status, headers: resp_headers, body: [] },
+            can_keep_alive && exact,
+        ))
+    }
+
+    if chunked {
+        while true {
+            let rest = raw.view_of()[body_start..raw.len()]
+            if try_decode_chunked(rest) is .Some((decoded, consumed)) {
+                let exact = body_start + consumed == raw.len()
+                return Result<(LocalHttpResponse, bool), str>.Ok((
+                    LocalHttpResponse { status, headers: resp_headers, body: decoded },
+                    can_keep_alive && exact,
+                ))
+            }
+            if raw.len() > MAX_BODY_BYTES {
+                return Result<(LocalHttpResponse, bool), str>.Err("chunked HTTP response too large")
+            }
+            match recv_chunk_until(raw_fd, mut raw, deadline_ns) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        return Result<(LocalHttpResponse, bool), str>.Err("eof during chunked HTTP body")
+                    }
+                },
+                .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+            }
+        }
+    }
+
+    if content_len is .Some(cl) {
+        if cl > MAX_BODY_BYTES {
+            return Result<(LocalHttpResponse, bool), str>.Err("HTTP response body too large")
+        }
+        let target = body_start + cl
+        while raw.len() < target {
+            match recv_chunk_until(raw_fd, mut raw, deadline_ns) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        return Result<(LocalHttpResponse, bool), str>.Err("eof during HTTP body")
+                    }
+                },
+                .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+            }
+        }
+        let exact = raw.len() == target
+        let body_buf = std.bytes.Bytes.with_capacity(cl)
+        if cl > 0u64 {
+            body_buf.push_bytes(raw.view_of()[body_start..target])
+        }
+        return Result<(LocalHttpResponse, bool), str>.Ok((
+            LocalHttpResponse {
+                status,
+                headers: resp_headers,
+                body: std.bytes.Bytes.into_vec(move body_buf),
+            },
+            can_keep_alive && exact,
+        ))
+    }
+
+    // EOF-delimited body
+    while true {
+        if raw.len() > MAX_BODY_BYTES {
+            return Result<(LocalHttpResponse, bool), str>.Err("HTTP response body too large")
+        }
+        match recv_chunk_until(raw_fd, mut raw, deadline_ns) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+            },
+            .Err(e) => return Result<(LocalHttpResponse, bool), str>.Err(e),
+        }
+    }
+    let body_len = raw.len() - body_start
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0u64 {
+        body_buf.push_bytes(raw.view_of()[body_start..raw.len()])
+    }
+    Result<(LocalHttpResponse, bool), str>.Ok((
+        LocalHttpResponse {
+            status,
+            headers: resp_headers,
+            body: std.bytes.Bytes.into_vec(move body_buf),
+        },
+        false,
+    ))
+}
+
+pub fn forward_local_http_with_timeout(
+    pool: Shared<Mutex<LocalHttpPoolState>>,
+    port: u16,
+    method: str,
+    path: str,
+    headers: [(str, str)],
+    body: [u8],
+    read_timeout_ms: u64,
+) -> Result<LocalHttpResponse, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(256u64 + path.len())
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nConnection: keep-alive\r\n")
+
+    let has_ct = false
+    let hi: u64 = 0u64
+    while hi < headers.len {
+        let (k, v) = headers[hi]
+        let lk = ascii_lower(k)
+        if lk != "host" && lk != "connection" && lk != "content-length" && lk != "transfer-encoding" {
+            if lk == "content-type" {
+                has_ct = true
+            }
+            req.push_str(k)
+            req.push_str(": ")
+            req.push_str(v)
+            req.push_str("\r\n")
+        }
+        hi = hi + 1u64
+    }
+    if body.len > 0u64 && !has_ct {
+        req.push_str("Content-Type: application/json\r\n")
+    }
+    if body.len > 0u64 || method == "POST" || method == "PUT" {
+        req.push_str("Content-Length: ")
+        req.push_u64(body.len)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+
+    let pooled = pool_take(pool, port)
+    let tried_pooled = pooled.is_some()
+    let fd: i32 = match pooled {
+        .Some(f) => f,
+        .None => match connect_local_nodelay(port, 5000i64) {
+            .Ok(f) => f,
+            .Err(e) => return Result<LocalHttpResponse, str>.Err(e),
+        },
+    }
+
+    while true {
+        match send_and_read_once(fd, req.view_of(), body, read_timeout_ms) {
+            .Ok((resp, keep_alive)) => {
+                if keep_alive {
+                    pool_put(pool, port, fd)
+                } else {
+                    close_raw_fd(fd)
+                }
+                return Result<LocalHttpResponse, str>.Ok(move resp)
+            },
+            .Err(e) => {
+                close_raw_fd(fd)
+                if tried_pooled && e != "read timeout" {
+                    tried_pooled = false
+                    match connect_local_nodelay(port, 5000i64) {
+                        .Ok(fresh) => {
+                            fd = fresh
+                            continue
+                        },
+                        .Err(ce) => return Result<LocalHttpResponse, str>.Err(ce),
+                    }
+                }
+                return Result<LocalHttpResponse, str>.Err(e)
+            },
+        }
+    }
+    Result<LocalHttpResponse, str>.Err("unreachable")
+}
+
+pub fn forward_local_http(
+    pool: Shared<Mutex<LocalHttpPoolState>>,
+    port: u16,
+    method: str,
+    path: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> Result<LocalHttpResponse, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ms = local_http_read_timeout_ms(path)
+    forward_local_http_with_timeout(pool, port, method, path, headers, body, timeout_ms)
+}
+
+pub fn check_wda_health(
+    pool: Shared<Mutex<LocalHttpPoolState>>,
+    port: u16,
+) -> WdaHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match forward_local_http_with_timeout(pool, port, "GET", "/status", [], b"", 2500u64) {
+        .Ok(resp) => {
+            if resp.status == 200u16 {
+                parse_wda_status_health(resp.body)
+            } else {
+                WdaHealth {
+                    listening: true,
+                    ready: false,
+                    authorized: false,
+                    in_process: false,
+                    pid: .None,
+                    auth_error: "",
+                }
+            }
+        },
+        .Err(e) => {
+            if e.starts_with("connect ") {
+                WdaHealth.empty()
+            } else {
+                WdaHealth {
+                    listening: true,
+                    ready: false,
+                    authorized: false,
+                    in_process: false,
+                    pid: .None,
+                    auth_error: "",
+                }
+            }
+        },
+    }
+}

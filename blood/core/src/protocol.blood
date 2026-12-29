@@ -1,0 +1,437 @@
+namespace t3bridge_core
+
+pub const DEFAULT_INGEST_PORT: u16 = 18101u16
+pub const DEFAULT_WDA_PORT: u16 = 8100u16
+
+// Battery-optimal keepalive: 45s idle ping interval, 60s dead timeout (15s pong window).
+// Active 450ms probe runs immediately on Wi-Fi <-> 5G handoffs.
+pub const PING_INTERVAL_MS: u64 = 45_000u64
+pub const WS_DEAD_TIMEOUT_MS: u64 = 60_000u64
+pub const NET_CHANGE_PROBE_TIMEOUT_MS: u64 = 450u64
+
+// Battery-optimal health polling: 15s when steady/healthy, 5s when unhealthy/starting.
+pub const HEALTH_POLL_STEADY_MS: u64 = 15_000u64
+pub const HEALTH_POLL_UNHEALTHY_MS: u64 = 5_000u64
+
+pub const AUTH_EXPIRED_ERROR: str = "HTTP 401: session expired"
+pub const FRAME_MAGIC: u8 = 84u8 // 'T'
+pub const FRAME_VERSION: u8 = 1u8
+pub const FRAME_KIND_JPEG: u8 = 1u8
+pub const FRAME_KIND_H264: u8 = 2u8
+pub const FRAME_HEADER_LEN: u64 = 16u64
+
+@derive(Copy, std.Eq)
+pub struct AdaptiveProfile {
+    pub target_fps: u32,
+    pub max_dim: u32,
+    pub quality_pct: u32, // 35, 42, 50, 65 -> formatted as 0.35, 0.42, 0.50, 0.65
+}
+
+pub fn compute_adaptive_profile(connected: bool, ewma_rtt_ms: u64, last_write_ms: u64) -> AdaptiveProfile {
+    if !connected {
+        return AdaptiveProfile { target_fps: 1u32, max_dim: 480u32, quality_pct: 35u32 }
+    }
+    if last_write_ms > 600u64 || ewma_rtt_ms >= 900u64 {
+        AdaptiveProfile { target_fps: 1u32, max_dim: 480u32, quality_pct: 35u32 }
+    } else if ewma_rtt_ms >= 350u64 || last_write_ms > 250u64 {
+        AdaptiveProfile { target_fps: 2u32, max_dim: 560u32, quality_pct: 42u32 }
+    } else if ewma_rtt_ms >= 120u64 || last_write_ms > 100u64 {
+        AdaptiveProfile { target_fps: 6u32, max_dim: 720u32, quality_pct: 50u32 }
+    } else {
+        AdaptiveProfile { target_fps: 15u32, max_dim: 960u32, quality_pct: 65u32 }
+    }
+}
+
+pub fn AdaptiveProfile.quality_str(ap: AdaptiveProfile) -> str {
+    if ap.quality_pct == 65u32 {
+        "0.65"
+    } else if ap.quality_pct == 50u32 {
+        "0.50"
+    } else if ap.quality_pct == 42u32 {
+        "0.42"
+    } else {
+        "0.35"
+    }
+}
+
+pub struct AgentActivity {
+    pub state: str,
+    pub summary: str,
+    pub action: str,
+    pub target_app: str,
+    pub ts: u64,
+}
+
+pub fn AgentActivity.idle() -> AgentActivity {
+    AgentActivity {
+        state: "idle",
+        summary: "",
+        action: "",
+        target_app: "",
+        ts: 0u64,
+    }
+}
+
+pub fn AgentActivity.clone_val(a: AgentActivity) -> AgentActivity {
+    AgentActivity {
+        state: a.state.clone(),
+        summary: a.summary.clone(),
+        action: a.action.clone(),
+        target_app: a.target_app.clone(),
+        ts: a.ts,
+    }
+}
+
+pub struct WdaHealth {
+    pub listening: bool,
+    pub ready: bool,
+    pub authorized: bool,
+    pub in_process: bool,
+    pub pid: Option<u64>,
+    pub auth_error: str,
+}
+
+pub fn WdaHealth.empty() -> WdaHealth {
+    WdaHealth {
+        listening: false,
+        ready: false,
+        authorized: false,
+        in_process: false,
+        pid: .None,
+        auth_error: "",
+    }
+}
+
+pub fn parse_wda_status_health(body: [u8]) -> WdaHealth {
+    let cur = std.json.Cursor.new(body)
+    let is_obj = try {
+        cur.kind()? is std.json.Kind.Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !is_obj {
+        return WdaHealth {
+            listening: true,
+            ready: false,
+            authorized: false,
+            in_process: false,
+            pid: .None,
+            auth_error: "",
+        }
+    }
+
+    let v: std.json.Cursor = try {
+        match cur.opt_field("value")? {
+            .Some(inner) => {
+                if inner.kind()? is std.json.Kind.Object { inner } else { cur }
+            },
+            .None => cur,
+        }
+    } catch {
+        std.json.Bad { .. } => cur,
+    }
+
+    let in_process = try { v.bool_or("inProcess", false)? } catch { std.json.Bad { .. } => false }
+    let raw_ready = try { v.bool_or("ready", false)? } catch { std.json.Bad { .. } => false }
+    let auth_opt: Option<bool> = try { v.opt_bool("authorized")? } catch { std.json.Bad { .. } => .None }
+    let authorized = if in_process {
+        // Fail closed for in-process WDA: require explicit authorized=true.
+        match auth_opt {
+            .Some(b) => b,
+            .None => false,
+        }
+    } else {
+        match auth_opt {
+            .Some(b) => b,
+            .None => raw_ready,
+        }
+    }
+    let pid: Option<u64> = try { v.opt_u64("pid")? } catch { std.json.Bad { .. } => .None }
+    let auth_err1: str = try { v.str_or("authError", "")? } catch { std.json.Bad { .. } => "" }
+    let auth_error: str = if !auth_err1.is_empty() {
+        auth_err1
+    } else {
+        try { v.str_or("lastAuthError", "")? } catch { std.json.Bad { .. } => "" }
+    }
+
+    WdaHealth {
+        listening: true,
+        ready: raw_ready && authorized,
+        authorized: authorized,
+        in_process: in_process,
+        pid: pid,
+        auth_error: auth_error,
+    }
+}
+
+pub fn local_http_read_timeout_ms(path: str) -> u64 {
+    let q_idx: Option<u64> = try { .Some(path.find("?")?) } catch { std.NotFound { .. } => .None }
+    let path_only = match q_idx {
+        .Some(idx) => path[0u64..idx].clone(),
+        .None => path.clone(),
+    }
+    if path_only.ends_with("/wda/heal") || path_only.ends_with("/wda/authorize") {
+        // Allow Apple's 60s interactive Face ID / passcode prompt + 10s headroom.
+        70_000u64
+    } else if path_only.ends_with("/wda/batch") {
+        30_000u64
+    } else {
+        20_000u64
+    }
+}
+
+pub fn backoff_with_jitter_ms(attempt: u32, seed: u64) -> u64 {
+    let base: u64 = if attempt == 0u32 {
+        0u64
+    } else if attempt == 1u32 {
+        100u64
+    } else if attempt == 2u32 {
+        250u64
+    } else if attempt == 3u32 {
+        500u64
+    } else if attempt == 4u32 {
+        1000u64
+    } else if attempt == 5u32 {
+        2000u64
+    } else {
+        5000u64
+    }
+    if base == 0u64 {
+        return 0u64
+    }
+    let span = base / 5u64
+    let delta = seed % (span * 2u64 + 1u64)
+    (base - span) + delta
+}
+
+/// Encodes a 16-byte little-endian binary frame header + raw JPEG/H.264 bytes:
+/// `[u8 magic='T', u8 version=1, u8 kind (1=jpeg,2=h264), u8 flags=0, u32 width, u32 height, u32 reserved=0]`
+pub fn encode_binary_frame(kind: u8, width: u32, height: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + payload.len)
+    out.push_byte(FRAME_MAGIC)
+    out.push_byte(FRAME_VERSION)
+    out.push_byte(kind)
+    out.push_byte(0u8)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    out.push_u32_le(0u32)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, std.Eq)
+pub struct BinaryFrameHeader {
+    pub version: u8,
+    pub kind: u8,
+    pub flags: u8,
+    pub width: u32,
+    pub height: u32,
+    pub reserved: u32,
+}
+
+pub fn decode_binary_frame_header(data: [u8]) -> Option<BinaryFrameHeader> {
+    if data.len < FRAME_HEADER_LEN {
+        return .None
+    }
+    if data[0u64] != FRAME_MAGIC {
+        return .None
+    }
+    let version = data[1u64]
+    if version != FRAME_VERSION {
+        return .None
+    }
+    let kind = data[2u64]
+    if kind != FRAME_KIND_JPEG && kind != FRAME_KIND_H264 {
+        return .None
+    }
+    let flags = data[3u64]
+    let width: u32 = data[4u64].to_u32()
+        | (data[5u64].to_u32() << 8u32)
+        | (data[6u64].to_u32() << 16u32)
+        | (data[7u64].to_u32() << 24u32)
+    let height: u32 = data[8u64].to_u32()
+        | (data[9u64].to_u32() << 8u32)
+        | (data[10u64].to_u32() << 16u32)
+        | (data[11u64].to_u32() << 24u32)
+    let reserved: u32 = data[12u64].to_u32()
+        | (data[13u64].to_u32() << 8u32)
+        | (data[14u64].to_u32() << 16u32)
+        | (data[15u64].to_u32() << 24u32)
+    .Some(BinaryFrameHeader { version, kind, flags, width, height, reserved })
+}
+
+pub struct HttpReqData {
+    pub id: str,
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub body_b64: str,
+}
+
+pub enum GatewayMsg {
+    AgentState { activity: AgentActivity },
+    HttpReq { req: HttpReqData },
+    Stop,
+    Ping { ts: Option<u64> },
+    Pong { ts: Option<u64> },
+    Unknown,
+}
+
+priv fn parse_header_pairs(cur: std.json.Cursor) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let arr_opt: Option<std.json.Cursor> = try {
+        cur.opt_field("headers")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(arr) = arr_opt else { return out }
+    let is_arr = try { arr.kind()? is std.json.Kind.Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return out
+    }
+    let iter = arr
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try { iter.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(pair) = elem_opt else { break }
+        let pair_ok = try {
+            let p_iter = pair
+            let k_opt = p_iter.next_elem()?
+            let v_opt = p_iter.next_elem()?
+            match (k_opt, v_opt) {
+                (.Some(kc), .Some(vc)) => {
+                    let k = kc.as_str()?
+                    let v = vc.as_str()?
+                    out.push((k, v))
+                    true
+                },
+                _ => false,
+            }
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        let _ = pair_ok
+    }
+    out
+}
+
+pub fn parse_gateway_msg(text: str) -> GatewayMsg {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let kind_str: str = try { cur.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+    if kind_str == "http_req" {
+        let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+        let method = try { cur.str_or("method", "GET")? } catch { std.json.Bad { .. } => "GET" }
+        let path = try { cur.str_or("path", "/")? } catch { std.json.Bad { .. } => "/" }
+        let body_b64 = try { cur.str_or("body_b64", "")? } catch { std.json.Bad { .. } => "" }
+        let headers = parse_header_pairs(cur)
+        GatewayMsg.HttpReq {
+            req: HttpReqData { id, method, path, headers, body_b64 },
+        }
+    } else if kind_str == "agent_state" {
+        let st = try { cur.str_or("state", "idle")? } catch { std.json.Bad { .. } => "idle" }
+        let summary = try { cur.str_or("summary", "")? } catch { std.json.Bad { .. } => "" }
+        let action = try { cur.str_or("action", "")? } catch { std.json.Bad { .. } => "" }
+        let target_app = try { cur.str_or("targetApp", "")? } catch { std.json.Bad { .. } => "" }
+        let ts = try { cur.u64_or("ts", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        GatewayMsg.AgentState {
+            activity: AgentActivity { state: st, summary, action, target_app, ts },
+        }
+    } else if kind_str == "stop" {
+        GatewayMsg.Stop
+    } else if kind_str == "ping" {
+        let ts: Option<u64> = try { cur.opt_u64("ts")? } catch { std.json.Bad { .. } => .None }
+        GatewayMsg.Ping { ts }
+    } else if kind_str == "pong" {
+        let ts: Option<u64> = try { cur.opt_u64("ts")? } catch { std.json.Bad { .. } => .None }
+        GatewayMsg.Pong { ts }
+    } else {
+        GatewayMsg.Unknown
+    }
+}
+
+pub fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn encode_hello_json(wda_ready: bool, wda_authorized: bool, transport: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":")
+    push_json_bool(mut out, wda_ready)
+    out.push_str(",\"wdaAuthorized\":")
+    push_json_bool(mut out, wda_authorized)
+    out.push_str(",\"transport\":")
+    std.json.push_str(mut out, transport)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
+}
+
+pub fn encode_ping_json(ts_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"type\":\"ping\",\"ts\":")
+    out.push_u64(ts_ms)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"ping\",\"ts\":0}" }
+}
+
+pub fn encode_pong_json(ts_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"type\":\"pong\",\"ts\":")
+    out.push_u64(ts_ms)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"pong\",\"ts\":0}" }
+}
+
+pub fn encode_http_resp_json(
+    id: str,
+    status: u16,
+    headers: [(str, str)],
+    body_bytes: [u8],
+) -> str {
+    let b64 = std.enc.base64_str(body_bytes, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.with_capacity(128u64 + id.len() + b64.len())
+    out.push_str("{\"type\":\"http_resp\",\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"status\":")
+    out.push_u64(status.to_u64())
+    out.push_str(",\"headers\":[")
+    let i: u64 = 0u64
+    while i < headers.len {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let (k, v) = headers[i]
+        out.push_str("[")
+        std.json.push_str(mut out, k)
+        out.push_str(",")
+        std.json.push_str(mut out, v)
+        out.push_str("]")
+        i = i + 1u64
+    }
+    out.push_str("],\"body_b64\":")
+    std.json.push_str(mut out, b64)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"http_resp\",\"status\":500}" }
+}
+
+pub fn encode_syslog_json(lines: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + lines.len * 64u64)
+    out.push_str("{\"type\":\"syslog\",\"lines\":[")
+    let i: u64 = 0u64
+    while i < lines.len {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        std.json.push_str(mut out, lines[i])
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"syslog\",\"lines\":[]}" }
+}
+
+pub fn encode_error_body_json(err: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + err.len())
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, err)
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}

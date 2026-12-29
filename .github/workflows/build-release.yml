@@ -22,30 +22,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain (macOS + aarch64-apple-ios)
+      - name: Setup Rust toolchain (macOS gateway)
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            core -> target
             gateway -> target
 
-      - name: Test gateway and core
+      - name: Test gateway and pure-Blood iOS core
         run: |
           cargo test --manifest-path gateway/Cargo.toml
-          cargo test --manifest-path core/Cargo.toml --lib
+          (cd blood/core && blood test)
 
       - name: Build macOS gateway release
         run: cargo build --manifest-path gateway/Cargo.toml --release
 
-      - name: Build iOS ARM64 static core library
+      - name: Build pure-Blood iOS ARM64 static core library
         run: |
-          IPHONEOS_DEPLOYMENT_TARGET=18.0 \
-            cargo build --manifest-path core/Cargo.toml --release --lib --target aarch64-apple-ios
           (cd ios && ./scripts/link_core.sh)
 
       - name: Create CI Local.xcconfig

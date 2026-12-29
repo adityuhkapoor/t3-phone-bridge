@@ -1,0 +1,525 @@
+namespace t3bridge_core
+
+priv const HTTP_WORKER_COUNT: u64 = 3u64
+
+priv struct HttpWorkerArgs {
+    rx: std.sync.Receiver<HttpReqData>,
+    pool: Shared<Mutex<LocalHttpPoolState>>,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    wda_port: u16,
+}
+
+priv fn http_worker_entry(move args: HttpWorkerArgs)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PipeSys }
+{
+    let HttpWorkerArgs { rx, pool, session, metrics, wda_port } = move args
+    while true {
+        let req_opt: Option<HttpReqData> = try {
+            .Some(rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(req) = req_opt else { break }
+        if session_is_cancelled(session) {
+            break
+        }
+        let body_bytes: Vec<u8> = if req.body_b64.is_empty() {
+            []
+        } else {
+            let b64_raw = std.bytes.of_str(req.body_b64)
+            try {
+                std.enc.base64_decode_vec_with(
+                    b64_raw,
+                    std.enc.Base64.Standard,
+                    std.enc.Base64Mode.Lenient,
+                )?
+            } catch {
+                std.Malformed { .. } => [],
+            }
+        }
+        let resp_json: str = match forward_local_http(
+            pool,
+            wda_port,
+            req.method,
+            req.path,
+            req.headers,
+            body_bytes,
+        ) {
+            .Ok(r) => encode_http_resp_json(req.id, r.status, r.headers, r.body),
+            .Err(e) => {
+                let err_body = encode_error_body_json(e)
+                encode_http_resp_json(
+                    req.id,
+                    502u16,
+                    [("Content-Type", "application/json")],
+                    err_body,
+                )
+            },
+        }
+        Shared.with_mutex(metrics) { mut m =>
+            m.http_proxied = m.http_proxied + 1u64
+        }
+        session_push_ctrl(session, move resp_json)
+    }
+    std.sync.Receiver.release(move rx)
+    Shared.release_mutex(move pool)
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+}
+
+priv struct IngestThreadArgs {
+    port: u16,
+    wake_rd_fd: i32,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+}
+
+priv fn ingest_thread_entry(move args: IngestThreadArgs)
+    needs { std.sys.Net, std.sys.Poll, PipeSys }
+{
+    let IngestThreadArgs { port, wake_rd_fd, session, metrics } = move args
+    run_ingest_server(port, wake_rd_fd, session, metrics, move Option<Shared<Mutex<u16>>>.None)
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+}
+
+priv struct HealthThreadArgs {
+    wda_port: u16,
+    wake_rd_fd: i32,
+    pool: Shared<Mutex<LocalHttpPoolState>>,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+}
+
+priv fn wait_pipe_timeout(wake_rd_fd: i32, timeout_ms: u64) needs { std.sys.Poll, PipeSys } {
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = poller_opt else { return }
+    let tok = std.sys.Token { raw: 1u64 }
+    let _ = try {
+        std.sys.Poll.register(mut poller, wake_rd_fd, tok, std.sys.Interest.of(.Readable))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 0u8,
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let _ = try {
+        std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if !evs.is_empty() {
+        wake_pipe_drain(wake_rd_fd)
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+/// Battery-optimal diff-only health poller:
+/// - Polls localhost 127.0.0.1:8100/status every 15s when steady/healthy, 5s when unhealthy.
+/// - Wakes immediately on network change or cancel via `wake_rd_fd`.
+/// - ONLY notifies WSS to emit a `hello` update when (wda_ready, wda_authorized, transport, auth_error) changed!
+priv fn health_thread_entry(move args: HealthThreadArgs)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PipeSys, StatusNotify }
+{
+    let HealthThreadArgs { wda_port, wake_rd_fd, pool, session, metrics } = move args
+    let last_announced_ready = false
+    let last_announced_auth = false
+    let last_announced_transport: str = ""
+    let last_announced_err: str = ""
+    let has_announced = false
+
+    while !session_is_cancelled(session) {
+        let health = check_wda_health(pool, wda_port)
+        let new_ready = false
+        let new_auth = false
+        let new_transport: str = "screen_only"
+        let new_err: str = ""
+
+        if health.listening {
+            if health.in_process {
+                if health.ready && health.authorized {
+                    new_ready = true
+                    new_auth = true
+                    new_transport = "inproc_wda"
+                    new_err = ""
+                } else {
+                    new_ready = false
+                    new_auth = false
+                    new_transport = "inproc_unauth"
+                    new_err = if !health.auth_error.is_empty() {
+                        health.auth_error.clone()
+                    } else {
+                        "in-process WDA not authorized (XCTDaemonErrorDomain 41)"
+                    }
+                }
+            } else {
+                new_ready = health.ready
+                new_auth = health.authorized
+                new_transport = "existing_wda"
+                new_err = if health.ready { "" } else { health.auth_error.clone() }
+            }
+        }
+
+        let changed = !has_announced
+            || new_ready != last_announced_ready
+            || new_auth != last_announced_auth
+            || new_transport != last_announced_transport
+            || new_err != last_announced_err
+
+        if changed {
+            has_announced = true
+            last_announced_ready = new_ready
+            last_announced_auth = new_auth
+            last_announced_transport = new_transport.clone()
+            last_announced_err = new_err.clone()
+
+            Shared.with_mutex(metrics) { mut m =>
+                m.wda_ready = new_ready
+                m.wda_authorized = new_auth
+                m.transport = new_transport.clone()
+                if !new_err.is_empty() {
+                    m.last_error = new_err.clone()
+                } else if new_ready && !m.auth_expired {
+                    m.last_error = ""
+                }
+                if new_ready && m.ws_connected && !m.auth_expired {
+                    m.state = "connected"
+                }
+            }
+            session_notify_promo(session)
+            notify_status_changed()
+        }
+
+        if session_is_cancelled(session) {
+            break
+        }
+        let sleep_ms = if new_ready && new_auth {
+            HEALTH_POLL_STEADY_MS
+        } else {
+            HEALTH_POLL_UNHEALTHY_MS
+        }
+        wait_pipe_timeout(wake_rd_fd, sleep_ms)
+    }
+    Shared.release_mutex(move pool)
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+}
+
+pub struct SessionThreadArgs {
+    pub gateway_wss_url: str,
+    pub ws_wake: PipeFds,
+    pub ingest_wake: PipeFds,
+    pub health_wake: PipeFds,
+    pub session: Shared<Mutex<SessionShared>>,
+    pub metrics: Shared<Mutex<MetricsData>>,
+}
+
+priv fn wait_backoff_interruptible(
+    wake_rd_fd: i32,
+    session: Shared<Mutex<SessionShared>>,
+    wait_ms: u64,
+    start_net_gen: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock, PipeSys } {
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    let poller_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = poller_opt else { return false }
+    let tok = std.sys.Token { raw: 1u64 }
+    let _ = try {
+        std.sys.Poll.register(mut poller, wake_rd_fd, tok, std.sys.Interest.of(.Readable))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 0u8,
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let woken_by_net = false
+    while true {
+        let (cancelled, cur_net) = Shared.with_mutex(session) { mut s =>
+            (s.cancelled, s.net_gen)
+        }
+        if cancelled {
+            break
+        }
+        if cur_net != start_net_gen {
+            woken_by_net = true
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break
+        }
+        evs.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(deadline_ns - now))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if !evs.is_empty() {
+            wake_pipe_drain(wake_rd_fd)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    woken_by_net
+}
+
+pub fn session_main_thread(move args: SessionThreadArgs)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify }
+{
+    let SessionThreadArgs {
+        gateway_wss_url,
+        ws_wake,
+        ingest_wake,
+        health_wake,
+        session,
+        metrics,
+    } = move args
+
+    let start_ns = std.sys.Clock.now()
+    Shared.with_mutex(metrics) { mut m =>
+        m.state = "connecting"
+        m.last_error = ""
+        m.auth_expired = false
+        m.started_at_ns = .Some(start_ns)
+    }
+    notify_status_changed()
+
+    let pool = Shared.new_mutex(LocalHttpPoolState.new())
+    let req_ch = std.sync.Channel.new<HttpReqData>(64u64)
+    let req_sink = req_ch.sink()
+
+    // 1. Spawn ReplayKit ingest server on 127.0.0.1:18101
+    let ingest_args = IngestThreadArgs {
+        port: DEFAULT_INGEST_PORT,
+        wake_rd_fd: ingest_wake.rd,
+        session: session.share(),
+        metrics: metrics.share(),
+    }
+    let ingest_thread_res = std.sys.Thread.spawn(
+        move ingest_args,
+        std.sys.Thread.Options { name: .Some("t3bridge-ingest") },
+        { move a => ingest_thread_entry(move a) },
+    )
+
+    // 2. Spawn diff-only health poller on 127.0.0.1:8100/status
+    let health_args = HealthThreadArgs {
+        wda_port: DEFAULT_WDA_PORT,
+        wake_rd_fd: health_wake.rd,
+        pool: pool.share(),
+        session: session.share(),
+        metrics: metrics.share(),
+    }
+    let health_thread_res = std.sys.Thread.spawn(
+        move health_args,
+        std.sys.Thread.Options { name: .Some("t3bridge-health") },
+        { move a => health_thread_entry(move a) },
+    )
+
+    // 3. Spawn dormant HTTP proxy worker pool (3 threads, 0 idle CPU)
+    let worker_threads: Vec<std.sys.Thread<()>> = []
+    let wi: u64 = 0u64
+    while wi < HTTP_WORKER_COUNT {
+        let rx_copy = req_ch.with_receiver { r => r.share() }
+        let wargs = HttpWorkerArgs {
+            rx: move rx_copy,
+            pool: pool.share(),
+            session: session.share(),
+            metrics: metrics.share(),
+            wda_port: DEFAULT_WDA_PORT,
+        }
+        match std.sys.Thread.spawn(
+            move wargs,
+            std.sys.Thread.Options { name: .Some("t3bridge-http") },
+            { move a => http_worker_entry(move a) },
+        ) {
+            .Ok(t) => worker_threads.push(move t),
+            .Err(e) => {
+                let HttpWorkerArgs { rx: erx, pool: ep, session: es, metrics: em, wda_port: _ } = move e.arg
+                std.sync.Receiver.release(move erx)
+                Shared.release_mutex(move ep)
+                Shared.release_mutex(move es)
+                Shared.release_mutex(move em)
+            },
+        }
+        wi = wi + 1u64
+    }
+
+    // 4. Auto-reconnecting outbound WSS loop
+    let attempt: u32 = 0u32
+    while !session_is_cancelled(session) {
+        let (cur_jwt, cur_jwt_gen, cur_net_gen) = Shared.with_mutex(session) { mut s =>
+            (s.jwt.clone(), s.jwt_gen, s.net_gen)
+        }
+        let conn_start_ns = std.sys.Clock.now()
+        let outcome = run_wss_once(
+            gateway_wss_url,
+            cur_jwt,
+            cur_jwt_gen,
+            cur_net_gen,
+            ws_wake.rd,
+            session,
+            metrics,
+            req_sink,
+            load_trust_store,
+        )
+        if outcome.stop || session_is_cancelled(session) {
+            break
+        }
+
+        let now_after = std.sys.Clock.now()
+        let latest_net_gen = Shared.with_mutex(session) { mut s => s.net_gen }
+        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen)
+        if saw_net_change {
+            attempt = 0u32
+        } else if now_after > conn_start_ns && (now_after - conn_start_ns) > 10_000_000_000u64 {
+            attempt = 0u32
+        } else if attempt < 16u32 {
+            attempt = attempt + 1u32
+        }
+
+        Shared.with_mutex(metrics) { mut m =>
+            m.reconnect_count = m.reconnect_count + 1u64
+            m.state = "reconnecting"
+        }
+        notify_status_changed()
+
+        if saw_net_change {
+            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff or JWT refresh
+            continue
+        }
+
+        let wait_ms = backoff_with_jitter_ms(attempt, std.sys.Clock.now())
+        if wait_ms > 0u64 {
+            let woken = wait_backoff_interruptible(ws_wake.rd, session, wait_ms, latest_net_gen)
+            if woken {
+                attempt = 0u32
+            }
+        }
+    }
+
+    // 5. Clean teardown: cancel, close channel, join all child threads, drain pool, close pipes
+    session_cancel(session)
+    std.sync.Sink.close(req_sink)
+    std.sync.Channel.close(req_ch)
+    std.sync.Sink.release(move req_sink)
+
+    for t in move worker_threads {
+        let _ = std.sys.Thread.join(move t)
+    }
+    std.sync.Channel.release(move req_ch)
+
+    match move health_thread_res {
+        .Ok(t) => { let _ = std.sys.Thread.join(move t) },
+        .Err(e) => {
+            let HealthThreadArgs { wda_port: _, wake_rd_fd: _, pool: ep, session: es, metrics: em } = move e.arg
+            Shared.release_mutex(move ep)
+            Shared.release_mutex(move es)
+            Shared.release_mutex(move em)
+        },
+    }
+    match move ingest_thread_res {
+        .Ok(t) => { let _ = std.sys.Thread.join(move t) },
+        .Err(e) => {
+            let IngestThreadArgs { port: _, wake_rd_fd: _, session: es, metrics: em } = move e.arg
+            Shared.release_mutex(move es)
+            Shared.release_mutex(move em)
+        },
+    }
+
+    pool_clear(pool)
+    Shared.release_mutex(move pool)
+
+    wake_pipe_close(ws_wake)
+    wake_pipe_close(ingest_wake)
+    wake_pipe_close(health_wake)
+
+    Shared.with_mutex(metrics) { mut m =>
+        m.ws_connected = false
+        m.wda_ready = false
+        m.wda_authorized = false
+        m.auth_expired = false
+        m.state = "idle"
+    }
+    notify_status_changed()
+
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
+}
+
+pub struct ActiveSession {
+    pub shared: Shared<Mutex<SessionShared>>,
+    pub thread: Option<std.sys.Thread<()>>,
+}
+
+pub fn spawn_session(
+    gateway_wss_url: str,
+    jwt: str,
+    metrics: Shared<Mutex<MetricsData>>,
+) -> Result<ActiveSession, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify }
+{
+    let ws_wake = make_wake_pipe()
+    let ingest_wake = make_wake_pipe()
+    let health_wake = make_wake_pipe()
+    if ws_wake.rd < 0i32 || ingest_wake.rd < 0i32 || health_wake.rd < 0i32 {
+        wake_pipe_close(ws_wake)
+        wake_pipe_close(ingest_wake)
+        wake_pipe_close(health_wake)
+        return Result<ActiveSession, str>.Err("failed to create wakeup pipes")
+    }
+
+    let shared = Shared.new_mutex(SessionShared.new(jwt, ws_wake.wr, ingest_wake.wr, health_wake.wr))
+    let targs = SessionThreadArgs {
+        gateway_wss_url: gateway_wss_url.clone(),
+        ws_wake: ws_wake,
+        ingest_wake: ingest_wake,
+        health_wake: health_wake,
+        session: shared.share(),
+        metrics: metrics.share(),
+    }
+    match std.sys.Thread.spawn(
+        move targs,
+        std.sys.Thread.Options { name: .Some("t3bridge-session") },
+        { move a => session_main_thread(move a) },
+    ) {
+        .Ok(t) => Result<ActiveSession, str>.Ok(ActiveSession {
+            shared: move shared,
+            thread: .Some(move t),
+        }),
+        .Err(e) => {
+            let SessionThreadArgs {
+                gateway_wss_url: _,
+                ws_wake: w1,
+                ingest_wake: w2,
+                health_wake: w3,
+                session: es,
+                metrics: em,
+            } = move e.arg
+            wake_pipe_close(w1)
+            wake_pipe_close(w2)
+            wake_pipe_close(w3)
+            Shared.release_mutex(move es)
+            Shared.release_mutex(move em)
+            Shared.release_mutex(move shared)
+            Result<ActiveSession, str>.Err("failed to spawn session thread")
+        },
+    }
+}
+
+pub fn stop_active_session(move sess: ActiveSession) needs { PipeSys } {
+    let ActiveSession { shared, thread } = move sess
+    session_cancel(shared)
+    match move thread {
+        .Some(t) => {
+            let _ = std.sys.Thread.join(move t)
+        },
+        .None => (),
+    }
+    Shared.release_mutex(move shared)
+}
