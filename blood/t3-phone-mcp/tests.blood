@@ -105,14 +105,14 @@ test "http_423_locked_surfaces_cleanly_without_retry_in_observe_act_batch" {
         let raw_lf = std.os.into_raw(move lf)
         let non_status_hits = std.sync.Atomic.new(0u64)
 
-        // Expected requests across 4 calls:
-        // 1. observe(auto): GET /status (1) + GET /elements (423 -> stops immediately, no /frame.jpg or /screenshot.jpg!)
-        // 2. observe(vision): GET /frame.jpg (423 -> stops immediately, no /screenshot.jpg!)
-        // 3. act(double_tap): POST /wda/batch (423 -> stops immediately, no /wda/tap/0 fallback!)
-        // 4. batch(2 steps): POST /wda/batch (423 -> stops immediately, no sequential fallback!)
+        // Expected requests across 4 calls (1 RTT each, ZERO /status calls, ZERO retries/fallbacks):
+        // 1. observe(auto): GET /observe -> 423
+        // 2. observe(vision): GET /observe -> 423
+        // 3. act(double_tap): POST /wda/batch -> 423
+        // 4. batch(2 steps): POST /wda/batch -> 423
         scope {
             let srv = fork {
-                serve_423_requests(raw_lf, 5u64, non_status_hits)
+                serve_423_requests(raw_lf, 4u64, non_status_hits)
             }
 
             let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
@@ -152,4 +152,579 @@ test "chunked_decoder_rejects_u64_overflow_and_corrupt_terminator_without_trappi
     assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("1\r\na\r\nffffffffffffffff\r\n")) is .Bad)
     assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhelloXX0\r\n\r\n")) is .Bad)
     assert(t3_phone_mcp.http.try_decode_chunked(std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")) is .Done { .. })
+}
+
+priv fn find_hdr_end_bytes(v: [u8]) -> Option<u64> {
+    if v.len < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit = v.len - 3u64
+    while i < limit {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn read_full_http_req(cfd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt.is_none() {
+        let got = try { std.sys.Net.recv_upto(cfd, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            break
+        }
+        hdr_end_opt = find_hdr_end_bytes(buf.view_of())
+    }
+    let .Some(hdr_end) = hdr_end_opt else {
+        return try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
+    hdr_bytes.push_bytes(buf.view_of()[0u64..hdr_end])
+    let hdr_text = try { hdr_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    let clen: u64 = 0u64
+    let lines = hdr_text.split("\r\n")
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let low = t3_phone_mcp.http.ascii_lower(lines[li])
+        if low.starts_with("content-length:") {
+            let v = low[15u64..low.len()].trim()
+            clen = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        }
+        li = li + 1u64
+    }
+    let need = hdr_end + 4u64 + clen
+    while buf.len() < need {
+        let got = try { std.sys.Net.recv_upto(cfd, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            break
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn req_body_of(raw_req: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(raw_req.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+    match idx_opt {
+        .Some(pos) => raw_req[(pos + 4u64)..raw_req.len()].clone(),
+        .None => "",
+    }
+}
+
+priv fn send_json_resp(cfd: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 ${status_line}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv fn send_jpeg_resp(cfd: std.os.Fd, ts_ms: i64, w: u64, h: u64) needs { std.sys.Net } {
+    let jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8]
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nX-Frame-Ts-Ms: ${ts_ms}\r\nX-Frame-Width: ${w}\r\nX-Frame-Height: ${h}\r\nContent-Length: ${jpg.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + jpg.len())
+    out.push_str(hdr)
+    out.push_bytes(jpg.view_of())
+    let _ = try { std.sys.Net.send(cfd, out.view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+priv fn serve_compact_observe_and_404(listen_fd: i32, total_reqs: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // Call 1: GET /observe -> 200 compact elements + jpeg_b64 (1 RTT)
+    // Call 2: GET /observe -> 404 (triggers fallback)
+    // Call 3: GET /elements -> 200 compact elements
+    // Call 4: GET /frame.jpg -> 404
+    // Call 5: GET /screenshot.jpg -> 200 JPEG
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let _ = total_reqs.fetch_add(1u64, .AcqRel)
+        if served == 0u64 {
+            assert(req.starts_with("GET /observe?mode=auto&maxDim=480&q=0.55 "))
+            let body = "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Settings\",\"v\":\"Wi-Fi\",\"c\":[196,420],\"b\":[160,400,72,40]},{\"r\":\"e2\",\"t\":\"Txt\",\"l\":\"\",\"b\":[20,100,200,40]},{\"r\":\"e3\",\"t\":\"Btn\",\"l\":\"OK\",\"v\":\"OK\",\"c\":[50,700]}],\"jpeg_b64\":\"/9j/4AAQ\"}"
+            send_json_resp(cfd, "200 OK", body)
+        } else if served == 1u64 {
+            assert(req.starts_with("GET /observe?"))
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"not found\"}")
+        } else if req.starts_with("GET /elements ") {
+            let body = "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Back\",\"c\":[40,60]}]}"
+            send_json_resp(cfd, "200 OK", body)
+        } else if req.starts_with("GET /frame.jpg ") {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"no frame\"}")
+        } else if req.starts_with("GET /screenshot.jpg") {
+            send_jpeg_resp(cfd, 0i64, 480u64, 222u64)
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "parse_elements_cache_compact_keys_and_fused_observe_with_404_fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let total_reqs = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_compact_observe_and_404(raw_lf, total_reqs)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. Fused GET /observe (1 RTT, compact iOS keys, inline JPEG)
+            let obs1 = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(total_reqs.load(.Acquire) == 1u64)
+            assert(client.pts_w == 390i64 && client.pts_h == 844i64)
+            assert(client.has_observe_endpoint)
+            assert(obs1.image_b64 is .Some(b64) && b64 == "/9j/4AAQ")
+            assert(obs1.text_json.contains("\"img\":\"observe\""))
+            assert(obs1.text_json.contains("\"pts\":[390,844]"))
+            assert(client.elements.len() == 3u64)
+            assert(client.elements[0u64].ref_id == "e1")
+            assert(client.elements[0u64].elem_type == "Btn")
+            assert(client.elements[0u64].label == "Settings")
+            assert(client.elements[0u64].value == "Wi-Fi")
+            assert(client.elements[0u64].cx == 196.0 && client.elements[0u64].cy == 420.0)
+            // e2 falls back to b center: (20+100, 100+20) = (120, 120)
+            assert(client.elements[1u64].cx == 120.0 && client.elements[1u64].cy == 120.0)
+            let parsed1 = try { std.json.Value.parse(obs1.text_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let ui1 = t3_phone_mcp.bridge.jstr(parsed1, "ui") ?? ""
+            assert(ui1 == "e1 Btn \"Settings\" 196,420 val=\"Wi-Fi\"\ne2 Txt 120,120\ne3 Btn \"OK\" 50,700")
+
+            // 2. 404 on /observe sets has_observe_endpoint = false and falls back cleanly
+            let obs2 = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(!client.has_observe_endpoint)
+            assert(obs2.image_b64.is_some())
+            assert(obs2.text_json.contains("\"img\":\"screenshot.jpg\""))
+            assert(obs2.text_json.contains("e1 Btn \\\"Back\\\" 40,60"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(total_reqs.load(.Acquire) == 5u64)
+    }
+}
+
+priv fn serve_fused_act_and_batch(listen_fd: i32, total_reqs: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: act(tap)
+    // 1: act(tap_ref)
+    // 2: act(tap_and_type)
+    // 3: act(tap) returning ok:false in results
+    // 4: batch(5 ops)
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        let _ = total_reqs.fetch_add(1u64, .AcqRel)
+        assert(req.starts_with("POST /wda/batch "))
+
+        if served == 0u64 {
+            assert(body_in.contains("\"op\":\"tap\""))
+            assert(body_in.contains("\"duration\":0.02"))
+            assert(body_in.contains("\"waitSettled\":{\"minMs\":80,\"maxMs\":600}"))
+            assert(body_in.contains("\"observe\":{\"mode\":\"both\",\"maxDim\":480,\"quality\":0.55}"))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Done\",\"c\":[350,50]}],\"jpeg_b64\":\"/9j/tap\"}")
+        } else if served == 1u64 {
+            assert(body_in.contains("\"op\":\"tap_ref\",\"ref\":\"e9\""))
+            assert(body_in.contains("\"settleMs\":120"))
+            assert(!body_in.contains("\"waitSettled\""))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[],\"jpeg_b64\":\"/9j/ref\"}")
+        } else if served == 2u64 {
+            assert(body_in.contains("\"op\":\"tap_and_type\""))
+            assert(body_in.contains("\"label\":\"Search\""))
+            assert(body_in.contains("\"text\":\"hello\""))
+            assert(body_in.contains("\"delayMs\":95"))
+            assert(body_in.contains("\"submit\":true"))
+            assert(body_in.contains("\"waitSettled\""))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e2\",\"t\":\"Field\",\"l\":\"Search\",\"v\":\"hello\",\"c\":[195,120]}],\"jpeg_b64\":\"/9j/type\"}")
+        } else if served == 3u64 {
+            send_json_resp(cfd, "200 OK", "{\"ok\":false,\"results\":[{\"ok\":false,\"error\":\"ref not found\"}]}")
+        } else {
+            assert(body_in.contains("\"op\":\"tap_ref\",\"ref\":\"e4\""))
+            assert(body_in.contains("\"op\":\"tap_label\",\"label\":\"Send\""))
+            assert(body_in.contains("\"op\":\"tap_and_type\""))
+            assert(body_in.contains("\"op\":\"wait_settled\",\"minMs\":50,\"maxMs\":300"))
+            assert(body_in.contains("\"button\":\"home\",\"name\":\"home\""))
+            assert(body_in.contains("\"observe\":{\"mode\":\"both\",\"maxDim\":480,\"quality\":0.55}"))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Icon\",\"l\":\"Safari\",\"c\":[80,200]}],\"jpeg_b64\":\"/9j/batch\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "fused_act_and_batch_single_rtt" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let total_reqs = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_fused_act_and_batch(raw_lf, total_reqs)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. act(tap) -> 1 RTT POST /wda/batch with duration 0.02, waitSettled, observe
+            let a1 = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":10,\"y\":20}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r1 = t3_phone_mcp.bridge.act(mut client, a1)
+            assert(total_reqs.load(.Acquire) == 1u64)
+            assert(r1.text_json.contains("\"ok\":true"))
+            assert(r1.text_json.contains("\"img\":\"observe\""))
+            assert(r1.text_json.contains("e1 Btn \\\"Done\\\" 350,50"))
+            assert(r1.image_b64 is .Some(b1) && b1 == "/9j/tap")
+            assert(client.elements.len() == 1u64 && client.elements[0u64].label == "Done")
+
+            // 2. act(tap_ref) with explicit settleMs -> 1 RTT even for unknown ref e9
+            let a2 = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"e9\",\"settleMs\":120}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r2 = t3_phone_mcp.bridge.act(mut client, a2)
+            assert(total_reqs.load(.Acquire) == 2u64)
+            assert(r2.image_b64 is .Some(b2) && b2 == "/9j/ref")
+
+            // 3. act(tap_and_type) -> 1 RTT
+            let a3 = try { std.json.Value.parse("{\"op\":\"tap_and_type\",\"label\":\"Search\",\"text\":\"hello\",\"delayMs\":95,\"submit\":true}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r3 = t3_phone_mcp.bridge.act(mut client, a3)
+            assert(total_reqs.load(.Acquire) == 3u64)
+            assert(r3.text_json.contains("val=\\\"hello\\\""))
+            assert(r3.image_b64 is .Some(b3) && b3 == "/9j/type")
+
+            // 4. ok:false extracts failing step error from results
+            let a4 = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"missing\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r4 = t3_phone_mcp.bridge.act(mut client, a4)
+            assert(r4.text_json.contains("\"ok\":false"))
+            assert(r4.text_json.contains("ref not found"))
+            assert(r4.image_b64.is_none())
+
+            // 5. phone_batch with cold refs/labels/tap_and_type/wait_settled/button -> 1 RTT
+            let cold = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            let b_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap_ref\",\"ref\":\"e4\"},{\"op\":\"tap_label\",\"label\":\"Send\"},{\"op\":\"tap_and_type\",\"x\":100,\"y\":200,\"text\":\"hi\"},{\"op\":\"wait_settled\",\"minMs\":50,\"maxMs\":300},{\"op\":\"button\",\"button\":\"home\"}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let br = t3_phone_mcp.bridge.batch(mut cold, b_args)
+            assert(total_reqs.load(.Acquire) == 5u64)
+            assert(br.text_json.contains("\"nativeBatch\":true"))
+            assert(br.text_json.contains("\"executed\":5"))
+            assert(br.text_json.contains("Safari"))
+            assert(br.image_b64 is .Some(bb) && bb == "/9j/batch")
+
+            client.wda.close()
+            client.ctl.close()
+            cold.wda.close()
+            cold.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(total_reqs.load(.Acquire) == 5u64)
+    }
+}
+
+priv fn serve_replaykit_checks(listen_fd: i32, base_ts_ms: i64)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // Case 1 (oversized 960px when maxDim=480): GET /frame.jpg -> 960x444 (reject), GET /screenshot.jpg -> 200
+    // Case 2 (stale pre-action): GET /frame.jpg -> ts = base_ts_ms - 1000 (reject when min_ts_ms = base_ts_ms), GET /screenshot.jpg -> 200
+    // Case 3 (fresh + right-sized): GET /frame.jpg -> ts = base_ts_ms, 480x222 (accept)
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if served == 0u64 {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms, 960u64, 444u64)
+        } else if served == 1u64 {
+            assert(req.starts_with("GET /screenshot.jpg?maxDim=480&q=0.55 "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        } else if served == 2u64 {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms - 1000i64, 480u64, 222u64)
+        } else if served == 3u64 {
+            assert(req.starts_with("GET /screenshot.jpg?maxDim=480&q=0.55 "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        } else {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "replaykit_rejects_oversized_and_stale_frames_falls_back_to_screenshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+
+        scope {
+            let srv = fork {
+                serve_replaykit_checks(raw_lf, now_ms)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            client.has_observe_endpoint = false
+            client.pts_w = 390i64
+            client.pts_h = 844i64
+
+            // Case 1: oversized 960px frame rejected in favor of /screenshot.jpg
+            let o1 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 480i64, 0.55, "", 0i64)
+            assert(o1.image_b64.is_some())
+            assert(o1.text_json.contains("\"img\":\"screenshot.jpg\""))
+
+            // Case 2: stale pre-action frame rejected in favor of /screenshot.jpg
+            let o2 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 480i64, 0.55, "", now_ms)
+            assert(o2.image_b64.is_some())
+            assert(o2.text_json.contains("\"img\":\"screenshot.jpg\""))
+
+            // Case 3: fresh, post-action, right-sized frame accepted from replaykit
+            let o3 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 480i64, 0.55, "", now_ms - 50i64)
+            assert(o3.image_b64.is_some())
+            assert(o3.text_json.contains("\"img\":\"replaykit\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv fn serve_v61_review_fixes(listen_fd: i32, base_ts_ms: i64)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: act(keys, submit:true, observe:"vision") -> wire mode "jpeg", text ends with "\n"
+    // 1: act(keys, text:"ok\n", submit:true, observe:"auto") -> wire mode "both", text NOT double-newline
+    // 2: batch(tap_and_type with empty ref/label + delayMs:9999) -> falls through to x/y, delayMs clamped to 2000
+    while served < 3u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        assert(req.starts_with("POST /wda/batch "))
+        if served == 0u64 {
+            assert(body_in.contains("\"op\":\"keys\",\"text\":\"hi\\n\",\"submit\":true"))
+            assert(body_in.contains("\"observe\":{\"mode\":\"jpeg\",\"maxDim\":480,\"quality\":0.55}"))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"jpeg_b64\":\"/9j/k1\"}")
+        } else if served == 1u64 {
+            assert(body_in.contains("\"op\":\"keys\",\"text\":\"ok\\n\",\"submit\":true"))
+            assert(!body_in.contains("\\n\\n"))
+            assert(body_in.contains("\"observe\":{\"mode\":\"both\",\"maxDim\":480,\"quality\":0.55}"))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"jpeg_b64\":\"/9j/k2\"}")
+        } else {
+            assert(body_in.contains("\"op\":\"tap_and_type\",\"x\":10,\"y\":20,\"text\":\"hi\",\"delayMs\":2000"))
+            assert(!body_in.contains("\"ref\":"))
+            assert(!body_in.contains("\"label\":"))
+            assert(body_in.contains("\"observe\":{\"mode\":\"both\",\"maxDim\":480,\"quality\":0.55}"))
+            send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e7\",\"t\":\"Btn\",\"l\":\"Keep\",\"c\":[100,200]}],\"jpeg_b64\":\"/9j/tt\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "batch_envelope_mode_compat_keys_submit_and_tap_and_type_empty_selectors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+
+        scope {
+            let srv = fork {
+                serve_v61_review_fixes(raw_lf, now_ms)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. keys + submit:true + observe:"vision" -> wire "jpeg" and "\n" appended
+            let k1 = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"hi\",\"submit\":true,\"observe\":\"vision\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r1 = t3_phone_mcp.bridge.act(mut client, k1)
+            assert(r1.text_json.contains("\"ok\":true"))
+            assert(r1.image_b64 is .Some(b1) && b1 == "/9j/k1")
+
+            // 2. keys already ending in "\n" + submit:true + observe:"auto" -> wire "both", no double "\n"
+            let k2 = try { std.json.Value.parse("{\"op\":\"keys\",\"text\":\"ok\\n\",\"submit\":true,\"observe\":\"auto\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let r2 = t3_phone_mcp.bridge.act(mut client, k2)
+            assert(r2.text_json.contains("\"ok\":true"))
+
+            // 3. tap_and_type with empty ref/label falls through to x/y and clamps delayMs to 2000
+            let b_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap_and_type\",\"ref\":\"\",\"label\":\"\",\"x\":10,\"y\":20,\"text\":\"hi\",\"delayMs\":9999}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let br = t3_phone_mcp.bridge.batch(mut client, b_args)
+            assert(br.text_json.contains("\"ok\":true"))
+
+            // 4. empty ref/label in tap_ref/tap_label rejected client-side (0 extra HTTP calls)
+            let er_args = try { std.json.Value.parse("{\"op\":\"tap_ref\",\"ref\":\"\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let er = t3_phone_mcp.bridge.act(mut client, er_args)
+            assert(er.text_json.contains("\"ok\":false"))
+            assert(er.text_json.contains("missing ref"))
+
+            let el_args = try { std.json.Value.parse("{\"op\":\"tap_label\",\"label\":\"\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let el = t3_phone_mcp.bridge.act(mut client, el_args)
+            assert(el.text_json.contains("\"ok\":false"))
+            assert(el.text_json.contains("missing label"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv fn serve_replaykit_zero_dims(listen_fd: i32, base_ts_ms: i64)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: GET /frame.jpg -> 0x0 (reject)
+    // 1: GET /screenshot.jpg -> 200
+    // 2: GET /frame.jpg -> 480x0 (reject)
+    // 3: GET /screenshot.jpg -> 200
+    // 4: GET /frame.jpg -> 480x222 with huge max_dim (accept without i64 overflow)
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if served == 0u64 {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms, 0u64, 0u64)
+        } else if served == 1u64 {
+            assert(req.starts_with("GET /screenshot.jpg?maxDim=480&q=0.55 "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        } else if served == 2u64 {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 0u64)
+        } else if served == 3u64 {
+            assert(req.starts_with("GET /screenshot.jpg?maxDim=480&q=0.55 "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        } else {
+            assert(req.starts_with("GET /frame.jpg "))
+            send_jpeg_resp(cfd, base_ts_ms, 480u64, 222u64)
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "replaykit_rejects_zero_dimensions_and_clamps_max_dim" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+
+        scope {
+            let srv = fork {
+                serve_replaykit_zero_dims(raw_lf, now_ms)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+            client.has_observe_endpoint = false
+            client.pts_w = 390i64
+            client.pts_h = 844i64
+
+            // 0x0 frame rejected in favor of /screenshot.jpg
+            let o1 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 480i64, 0.55, "", 0i64)
+            assert(o1.image_b64.is_some())
+            assert(o1.text_json.contains("\"img\":\"screenshot.jpg\""))
+
+            // 480x0 frame rejected in favor of /screenshot.jpg
+            let o2 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 480i64, 0.55, "", 0i64)
+            assert(o2.image_b64.is_some())
+            assert(o2.text_json.contains("\"img\":\"screenshot.jpg\""))
+
+            // huge max_dim clamps safely without overflow
+            let o3 = t3_phone_mcp.bridge.observe_with_min_ts(mut client, "vision", 9223372036854775807i64, 0.55, "", 0i64)
+            assert(o3.image_b64.is_some())
+            assert(o3.text_json.contains("\"img\":\"replaykit\""))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv fn serve_observe_vision_preserves_cache(listen_fd: i32)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    while served < 2u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        if served == 0u64 {
+            assert(req.starts_with("GET /observe?mode=auto&"))
+            send_json_resp(cfd, "200 OK", "{\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Save\",\"c\":[200,400]}],\"jpeg_b64\":\"/9j/a1\"}")
+        } else {
+            assert(req.starts_with("GET /observe?mode=vision&"))
+            send_json_resp(cfd, "200 OK", "{\"pts\":[390,844],\"elements\":[],\"jpeg_b64\":\"/9j/v1\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "observe_vision_preserves_cached_elements" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+
+        scope {
+            let srv = fork {
+                serve_observe_vision_preserves_cache(raw_lf)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let o1 = t3_phone_mcp.bridge.observe(mut client, "auto", 480i64, 0.55, "")
+            assert(o1.image_b64 is .Some(b1) && b1 == "/9j/a1")
+            assert(client.elements.len() == 1u64)
+            assert(client.elements[0u64].ref_id == "e1")
+            assert(client.elements[0u64].label == "Save")
+
+            // vision-only observe must NOT wipe previously cached elements
+            let o2 = t3_phone_mcp.bridge.observe(mut client, "vision", 480i64, 0.55, "")
+            assert(o2.image_b64 is .Some(b2) && b2 == "/9j/v1")
+            assert(client.elements.len() == 1u64)
+            assert(client.elements[0u64].ref_id == "e1")
+            assert(client.elements[0u64].label == "Save")
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
 }
