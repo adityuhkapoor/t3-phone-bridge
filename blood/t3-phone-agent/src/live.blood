@@ -8,25 +8,43 @@ pub fn outcome(op: t3_phone_agent.phone.CallOpResult) -> str {
     }
 }
 
-priv fn active(g: t3_phone_agent.phone.GatewayClient, continuity: bool) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
-{
-    if !continuity { return outcome(g.active()) }
-    if t3_phone_agent.continuity.snapshot("").active() { "" } else { "no_active_call" }
-}
-
-priv fn hangup(g: t3_phone_agent.phone.GatewayClient, continuity: bool) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
-{
-    if continuity { t3_phone_agent.continuity.hangup() } else { outcome(g.hangup()) }
+// Only a missing banner is inconclusive. A positive observation clears
+// the streak, and explicit end/lock signals always propagate immediately.
+pub fn continuity_check(mut misses: u64, status: str) -> str {
+    if status == "no_active_call" {
+        misses = misses+1u64
+        if misses < 3u64 { return "" }
+    } else { misses = 0u64 }
+    status.clone()
 }
 
 pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.ivr.IvrAction,
     v: t3_phone_agent.vault.SecretVault, inband: bool, continuity: bool) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
 {
-    let check = active(g,continuity)
-    if !check.is_empty() { return check }
+    // A redraw can outlast the short per-control retry window. Apply the
+    // same live-call threshold here, resuming only at the first unsent key.
+    let sent = 0u64
+    let misses = 0u64
+    let err = try_dispatch(g,action,v,inband,continuity,mut sent)
+    while continuity && err == "no_active_call" && continuity_check(mut misses,err).is_empty() {
+        std.time.sleep(std.time.millis(1000i64))
+        let before = sent
+        err = try_dispatch(g,action,v,inband,continuity,mut sent)
+        if sent > before { misses = 0u64 }
+    }
+    err
+}
+
+priv fn try_dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.ivr.IvrAction,
+    v: t3_phone_agent.vault.SecretVault, inband: bool, continuity: bool, mut sent: u64) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    // Continuity DTMF and hangup each verify their own fresh snapshot.
+    if !continuity {
+        let check = outcome(g.active())
+        if !check.is_empty() { return check }
+    }
     let keys = ""
     let text = ""
     match action {
@@ -40,13 +58,17 @@ pub fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.iv
             let .Some(raw) = v.get(slot) else { return "missing_secret" }
             text = if as_digits { t3_phone_agent.vault.spoken_digits(raw) } else { raw }
         }
-        .Hangup => { return hangup(g,continuity) }
+        .Hangup => { return if continuity { t3_phone_agent.continuity.hangup() } else { outcome(g.hangup()) } }
         .Wait | .Handoff => { return "" }
     }
     if !text.is_empty() {
+        if continuity {
+            let check = t3_phone_agent.continuity.control_snapshot(false).call_status()
+            if !check.is_empty() { return check }
+        }
         return if t3_phone_agent.macos.begin(text) { "" } else { "tts_failed" }
     }
-    if continuity { return t3_phone_agent.continuity.dial_dtmf(keys) }
+    if continuity { return t3_phone_agent.continuity.dial_dtmf(keys,mut sent) }
     if !inband { return outcome(g.dial_dtmf(keys,240i64)) }
     // Recheck privacy between in-band tones, including secret sequences.
     let i = 0u64
@@ -108,7 +130,9 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
     t3_phone_agent.macos.stt_reset()
     let clock = std.time.Timer.start()
     let vad = t3_phone_agent.vad.Detector.new()
-    let check_at = 0i64
+    // dial_number just confirmed an active banner. Sample at 1, 2, 3 seconds.
+    let check_at = if continuity { 1000i64 } else { 0i64 }
+    let misses = 0u64
     let speaking = false
     let guard_at = 0i64
     let speak_start = 0i64
@@ -117,25 +141,43 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
     while m.status.is_empty() {
         let now = clock.elapsed_ms().to_i64()
         if (lock.with { mut s => s.hangup }) {
-            let end = hangup(gw,continuity)
+            let end = if continuity { dispatch(gw,.Hangup,v,inband,true) } else { outcome(gw.hangup()) }
             m.status = if end.is_empty() { "hung_up" } else { end }
             break
         }
         if now >= seconds*1000i64 { m.status = "timeout"; break }
-        if now >= check_at {
+        let poll = now >= check_at
+        if poll {
             t3_phone_agent.status.update(lock,m,source,t3_phone_agent.macos.AudioSys.overflow_drops(),false)
-            let check = active(gw,continuity)
-            if !check.is_empty() { m.status = check; break }
             check_at = now + 1000i64
         }
-        if speaking && now >= guard_at {
-            let check = if continuity { active(gw,true) } else { outcome(gw.guard()) }
+        if continuity && (poll || (speaking && now >= guard_at)) {
+            let state = t3_phone_agent.continuity.snapshot("").call_status()
+            let check = continuity_check(mut misses,state)
             if !check.is_empty() { m.status = check; break }
             guard_at = now+100i64
+            if misses > 0u64 {
+                // Stop speech immediately. A 100 ms speech guard must never
+                // count as a second miss within the same one-second sample.
+                if speaking { t3_phone_agent.macos.AudioSys.tts_stop(); speaking = false }
+                check_at = now+1000i64
+            }
+        } else if !continuity {
+            if poll {
+                let check = outcome(gw.active())
+                if !check.is_empty() { m.status = check; break }
+            }
+            if speaking && now >= guard_at {
+                let check = outcome(gw.guard())
+                if !check.is_empty() { m.status = check; break }
+                guard_at = now+100i64
+            }
         }
         // Check independently of capture so an empty input ring cannot
         // starve operator controls. A digit batch runs to completion.
-        let manual = t3_phone_agent.status.take(lock)
+        // Keep draining audio during a redraw without consuming queued
+        // controls or advancing the playbook on an unverified call.
+        let manual: Option<t3_phone_agent.ivr.IvrAction> = if misses == 0u64 { t3_phone_agent.status.take(lock) } else { .None }
         let selected: Option<t3_phone_agent.ivr.IvrAction> = if manual is .Some(op) {
             if speaking { t3_phone_agent.macos.AudioSys.tts_stop() }
             m.record_manual(op)
@@ -158,6 +200,7 @@ pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVau
             }
             last_frame = now
             let _ = vad.feed(pcm,8000u64)
+            if misses > 0u64 { continue }
             let tone = t3_phone_agent.dtmf_dsp.progress(pcm,8000u64)
             beeps = if tone == "voicemail_beep" { beeps + 1i64 } else { 0i64 }
             if speaking {
