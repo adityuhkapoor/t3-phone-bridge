@@ -363,7 +363,7 @@ enum ControlAccess: Equatable {
     case ready
 }
 
-/// Why the agent may not touch the phone right now. Reading the screen stays allowed.
+/// Why the agent may neither touch the phone nor look at it right now.
 enum AgentHold: Error, Equatable {
     /// "My Turn": the person paused the session.
     case paused
@@ -379,7 +379,7 @@ enum AgentHold: Error, Equatable {
 
     var message: String {
         switch self {
-        case .paused: return "The user paused control. Wait until they resume."
+        case .paused: return "The user paused the session. Wait until they resume."
         case .locked: return "The phone is locked. Wait until the user unlocks it."
         }
     }
@@ -393,8 +393,8 @@ enum AgentHold: Error, Equatable {
     }
 }
 
-/// The one place that decides whether agent input may reach the phone. Written on the main actor
-/// and read from the WDA queue immediately before every synthesized event.
+/// The one place that decides whether the agent may use the phone. Written on the main actor and read
+/// from the WDA queue around every synthesized event and every look at the screen.
 final class AgentGate: @unchecked Sendable {
     struct Snapshot: Equatable {
         var isPaused = false

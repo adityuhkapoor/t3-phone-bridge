@@ -73,6 +73,25 @@ private enum WDAResponse {
     case binary(Int, String, Data)
 }
 
+/// `observe` in `/wda/batch`: {"mode":..., "maxDim":..., "quality":...} or just the mode.
+private struct BatchObserve {
+    var wantsJPEG = false
+    var wantsElements = false
+    var maxDim = 480
+    var quality = 0.55
+
+    var wantsScreen: Bool { wantsJPEG || wantsElements }
+
+    init(_ raw: Any?) {
+        let options = raw as? [String: Any]
+        let mode = ((options?["mode"] as? String) ?? (raw as? String) ?? "none").lowercased()
+        wantsJPEG = ["jpeg", "jpg", "both"].contains(mode)
+        wantsElements = ["elements", "both"].contains(mode)
+        if let value = (options?["maxDim"] as? NSNumber)?.intValue { maxDim = value }
+        if let value = ((options?["quality"] as? NSNumber) ?? (options?["q"] as? NSNumber))?.doubleValue { quality = value }
+    }
+}
+
 private struct CachedElementRef {
     let ref: String
     let label: String
@@ -306,8 +325,12 @@ final class InProcessWDAServer {
         .json(423, ["error": hold.code, "message": hold.message])
     }
 
-    /// Requests that would move something on screen. `/wda/batch` decides step by step.
-    private static func isMutating(method: String, path: String) -> Bool {
+    private static let observingPaths: Set<String> = ["/screenshot", "/screenshot.jpg", "/elements", "/source"]
+
+    /// Requests that move something on screen or reveal what is on it. `/wda/batch` and
+    /// `/wda/screen` decide for themselves.
+    private static func needsControl(method: String, path: String) -> Bool {
+        if method == "GET" { return observingPaths.contains(path) }
         guard method == "POST" else { return false }
         return path == "/actions"
             || ["/wda/tap", "/wda/drag", "/wda/keys", "/wda/homescreen", "/wda/pressButton", "/wda/apps/"]
@@ -423,6 +446,7 @@ final class InProcessWDAServer {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
             _ = try? await fetchAndCacheElements()
+            try gate.check()
             if let hit = lookupRef(ref) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
@@ -433,6 +457,7 @@ final class InProcessWDAServer {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
             _ = try? await fetchAndCacheElements()
+            try gate.check()
             if let hit = lookupLabel(label) {
                 return (hit.x, hit.y, hit.ref, hit.label)
             }
@@ -534,8 +559,8 @@ final class InProcessWDAServer {
         let json = decodeJSON(body)
         let qParams = parseQuery(query)
 
-        // Answer before any driver work. The driver checks again right before each event.
-        if Self.isMutating(method: method, path: normalizedPath), let hold = gate.snapshot.hold {
+        // Answer before any driver work. The driver checks again around each event and capture.
+        if Self.needsControl(method: method, path: normalizedPath), let hold = gate.snapshot.hold {
             return held(hold)
         }
 
@@ -611,6 +636,19 @@ final class InProcessWDAServer {
                 return ok(b64, sessionId: sid)
 
             case ("GET", "/elements"), ("GET", "/wda/screen"):
+                let gateState = gate.snapshot
+                if let hold = gateState.hold {
+                    // Only `/wda/screen` gets here while held: its size stays readable, its content does not.
+                    let size = driver.windowSizePoints()
+                    return .json(200, [
+                        "pts": [Int(size.width.rounded()), Int(size.height.rounded())],
+                        "elements": [],
+                        "timedOut": false,
+                        "paused": gateState.isPaused,
+                        "locked": gateState.isLocked,
+                        "state": hold.state
+                    ])
+                }
                 try await driver.ensureSession()
                 let maxDepth = Int(qParams["maxdepth"] ?? "") ?? 10
                 let maxChildren = Int(qParams["maxchildren"] ?? "") ?? 48
@@ -712,12 +750,13 @@ final class InProcessWDAServer {
 
             case ("POST", "/wda/batch"):
                 let steps = (json["steps"] as? [[String: Any]]) ?? []
+                let observe = BatchObserve(json["observe"])
                 if let hold = gate.snapshot.hold,
-                   steps.contains(where: { !Self.passiveBatchOps.contains(Self.batchOp($0)) }) {
+                   observe.wantsScreen || steps.contains(where: { !Self.passiveBatchOps.contains(Self.batchOp($0)) }) {
                     return held(hold)
                 }
                 try await driver.ensureSession()
-                return await handleBatch(json: json, steps: steps)
+                return await handleBatch(json: json, steps: steps, observe: observe)
 
             case ("POST", "/wda/authorize"):
                 try await driver.ensureSession()
@@ -850,7 +889,7 @@ final class InProcessWDAServer {
         }
     }
 
-    private func handleBatch(json: [String: Any], steps: [[String: Any]]) async -> WDAResponse {
+    private func handleBatch(json: [String: Any], steps: [[String: Any]], observe: BatchObserve) async -> WDAResponse {
         let batchStart = CFAbsoluteTimeGetCurrent()
         let continueOnError = (json["continueOnError"] as? Bool) ?? false
 
@@ -989,18 +1028,6 @@ final class InProcessWDAServer {
             }
         }
 
-        // Parse optional observe block (supports object {"mode":..., "maxDim":..., "quality":...} or string shorthand).
-        var observeMode = "none"
-        var maxDim = 480
-        var quality = 0.55
-        if let obsDict = json["observe"] as? [String: Any] {
-            observeMode = ((obsDict["mode"] as? String) ?? "none").lowercased()
-            if let md = (obsDict["maxDim"] as? NSNumber)?.intValue { maxDim = md }
-            if let q = ((obsDict["quality"] as? NSNumber) ?? (obsDict["q"] as? NSNumber))?.doubleValue { quality = q }
-        } else if let obsStr = json["observe"] as? String {
-            observeMode = obsStr.lowercased()
-        }
-
         let size = driver.windowSizePoints()
         var response: [String: Any] = [
             "ok": allOK,
@@ -1008,12 +1035,12 @@ final class InProcessWDAServer {
             "pts": [Int(size.width.rounded()), Int(size.height.rounded())]
         ]
 
-        if observeMode == "jpeg" || observeMode == "jpg" || observeMode == "both" {
-            if let jpegData = try? await driver.screenshotJPEG(maxDim: maxDim, quality: quality) {
+        if observe.wantsJPEG {
+            if let jpegData = try? await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality) {
                 response["jpeg_b64"] = jpegData.base64EncodedString()
             }
         }
-        if observeMode == "elements" || observeMode == "both" {
+        if observe.wantsElements {
             if let elemPayload = try? await fetchAndCacheElements() {
                 response["elements"] = elemPayload["elements"] ?? []
                 response["timedOut"] = elemPayload["timedOut"] ?? false
@@ -1021,6 +1048,11 @@ final class InProcessWDAServer {
                 response["elements"] = []
                 response["timedOut"] = true
             }
+        }
+
+        if observe.wantsScreen, let hold = gate.snapshot.hold {
+            // Taken over while looking: the steps count, what was seen does not leave the phone.
+            return .json(423, ["error": hold.code, "message": hold.message, "results": results])
         }
 
         response["elapsedMs"] = Int(((CFAbsoluteTimeGetCurrent() - batchStart) * 1000.0).rounded())

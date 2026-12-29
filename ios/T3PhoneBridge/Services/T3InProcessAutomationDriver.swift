@@ -6,8 +6,8 @@ import UIKit
 final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     static let interactiveAuthTimeout: TimeInterval = 65.0
 
-    /// Every synthesized event passes through here last, so a pause also stops a multi-step
-    /// request that was already running when the person took over.
+    /// Every synthesized event and every look at the screen passes through here last, so a pause also
+    /// stops a multi-step request that was already running when the person took over.
     private let gate: AgentGate
 
     private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
@@ -142,8 +142,21 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         return (Double(size.width), Double(size.height))
     }
 
+    /// Checks again once the capture is done: one that straddles the moment of a pause may already
+    /// show what the person paused to keep private.
+    private func observe<T>(_ read: () async throws -> T) async throws -> T {
+        try gate.check()
+        let result = try await read()
+        try gate.check()
+        return result
+    }
+
     func screenshotBase64PNG() async throws -> String {
-        let data: Data = try await withCheckedThrowingContinuation { continuation in
+        try await observe { try await capturePNG() }.base64EncodedString()
+    }
+
+    private func capturePNG() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.captureScreenshotPNG(.null) { data, error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -154,10 +167,13 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                 }
             }
         }
-        return data.base64EncodedString()
     }
 
     func screenshotJPEG(maxDim: Int, quality: Double) async throws -> Data {
+        try await observe { try await captureJPEG(maxDim: maxDim, quality: quality) }
+    }
+
+    private func captureJPEG(maxDim: Int, quality: Double) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.captureScreenshotJPEG(withMaxDim: maxDim, quality: CGFloat(quality)) { data, error in
                 if let error {
@@ -172,6 +188,12 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func elementsJSON(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any] {
+        try await observe {
+            try await readElements(maxDepth: maxDepth, maxChildren: maxChildren, maxNodes: maxNodes, timeout: timeout)
+        }
+    }
+
+    private func readElements(maxDepth: Int, maxChildren: Int, maxNodes: Int, timeout: TimeInterval) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.fetchElements(
                 withTimeout: timeout,
@@ -358,6 +380,10 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     }
 
     func pageSourceXML() async throws -> String {
+        try await observe { try await readPageSource() }
+    }
+
+    private func readPageSource() async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             T3InProcessAutomation.fetchPageSourceXML { xml, error in
                 if let error {
