@@ -1,0 +1,530 @@
+namespace t3_phone_agent.phone
+
+// Pure-Blood iPhone call controller communicating directly with t3-bridge-gateway
+// (127.0.0.1:8100 WDA / 127.0.0.1:8101 CTL). Respects 423 Locked fail-closed.
+
+pub struct UiElement {
+    pub elem_type: str,
+    pub label: str,
+    pub name: str,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+pub enum CallOpResult {
+    Ok
+    Locked { msg: str }
+    Err { msg: str }
+}
+
+pub struct GatewayClient {
+    pub wda: t3_phone_agent.http.Endpoint,
+    pub ctl: t3_phone_agent.http.Endpoint,
+}
+
+pub fn GatewayClient.from_env() -> GatewayClient needs { std.sys.Env } {
+    let wda_raw = std.sys.Env.var("T3_PHONE_WDA_URL") ?? "http://127.0.0.1:8100"
+    let ctl_raw = std.sys.Env.var("T3_PHONE_CTL_URL") ?? "http://127.0.0.1:8101"
+    let wda = t3_phone_agent.http.parse_endpoint(wda_raw, 8100u16)
+        ?? t3_phone_agent.http.Endpoint { host: "127.0.0.1", port: 0u16 }
+    let ctl = t3_phone_agent.http.parse_endpoint(ctl_raw, 8101u16)
+        ?? t3_phone_agent.http.Endpoint { host: "127.0.0.1", port: 0u16 }
+    GatewayClient { wda: wda, ctl: ctl }
+}
+
+pub fn shield(status: u16, raw: str) -> CallOpResult {
+    if status == 423u16 { return .Locked { msg: "device_locked" } }
+    let v = try { std.json.Value.parse(raw)? } catch { _ => { return .Err { msg: "gateway_unavailable" } } }
+    // A status response with conflicting copies of a privacy flag is ambiguous.
+    let .Object { keys, .. } = v else { return .Err { msg: "gateway_unavailable" } }
+    let fields: Vec<str> = []
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys.get(i)
+        if k == "paused" || k == "locked" || k == "bridgeConnected" {
+            if fields.contains(k) { return .Locked { msg: "device_locked" } }
+            fields.push(k.clone())
+        }
+        i = i + 1u64
+    }
+    if t3_phone_agent.json.flag(v,"locked",true) || t3_phone_agent.json.flag(v,"paused",true) {
+        return .Locked { msg: "device_locked" }
+    }
+    if status != 200u16 || !t3_phone_agent.json.flag(v,"bridgeConnected",false) {
+        return .Err { msg: "gateway_unavailable" }
+    }
+    .Ok
+}
+
+pub fn GatewayClient.guard(g: GatewayClient) -> CallOpResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match t3_phone_agent.http.request(g.ctl,"GET","/status","",1000u64) {
+        .Some(r) => shield(r.status,r.body),
+        .None => .Err { msg: "gateway_unavailable" },
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(fv) => match fv.as_f64() {
+            .Some(f) => .Some(f),
+            .None => match fv.as_i64() {
+                .Some(n) => .Some(n.to_f64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn coord(v: std.json.Value, i: u64) -> f64 {
+    match v.at_view(i) { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }
+}
+
+pub fn parse_elements_json(body: str) -> Vec<UiElement> {
+    let out: Vec<UiElement> = []
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(body)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(parsed) = parsed_opt else { return out }
+    let arr = parsed
+    arr = try { arr.get("value")? } catch { std.NotFound { .. } => arr }
+    arr = try { arr.get("elements")? } catch { std.NotFound { .. } => arr }
+    if !arr.is_array() { return out }
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(it) {
+            let et = jstr(it, "type") ?? jstr(it, "t") ?? ""
+            let lbl = jstr(it, "label") ?? jstr(it, "l") ?? ""
+            let nm = jstr(it, "name") ?? jstr(it, "n") ?? ""
+            let cx = jf64(it, "cx") ?? jf64(it, "x") ?? 0.0
+            let cy = jf64(it, "cy") ?? jf64(it, "y") ?? 0.0
+            if it.get_view("c") is .Some(c) && c.len() == 2u64 {
+                cx = coord(c,0u64)
+                cy = coord(c,1u64)
+            } else if it.get_view("b") is .Some(b) && b.len() == 4u64 {
+                cx = coord(b,0u64) + 0.5 * coord(b,2u64)
+                cy = coord(b,1u64) + 0.5 * coord(b,3u64)
+            }
+            if cx > 0.0 && cy > 0.0 {
+                out.push(UiElement { elem_type: et, label: lbl, name: nm, cx: cx, cy: cy })
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub enum ElementsResult {
+    Ok { elements: Vec<UiElement> }
+    Locked { msg: str }
+    Err { msg: str }
+}
+
+priv fn observation(body: str) -> ElementsResult {
+    let elements = parse_elements_json(body)
+    if elements.is_empty() { return .Err { msg: "missing_elements" } }
+    .Ok { elements: elements }
+}
+
+pub fn GatewayClient.fetch_elements(g: GatewayClient) -> ElementsResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.guard() {
+        .Locked { msg } => { return .Locked { msg: msg } }
+        .Err { msg } => { return .Err { msg: msg } }
+        .Ok => ()
+    }
+    match t3_phone_agent.http.request(g.wda, "GET", "/observe?mode=elements", "", 5000u64) {
+        .Some(r) if r.status == 423u16 => .Locked { msg: "phone is locked or paused (423)" },
+        .Some(r) if r.status == 200u16 => observation(r.body),
+        .Some(r) if r.status == 404u16 => {
+            match t3_phone_agent.http.request(g.wda, "GET", "/elements", "", 5000u64) {
+                .Some(r2) if r2.status == 423u16 => .Locked { msg: "phone is locked or paused (423)" },
+                .Some(r2) if r2.status == 200u16 => observation(r2.body),
+                _ => .Err { msg: "failed to fetch /elements" },
+            }
+        }
+        .Some(r) => .Err { msg: "wda HTTP ${r.status}" },
+        .None => .Err { msg: "wda unreachable" },
+    }
+}
+
+pub struct MirrorWindow {
+    pub wid: i64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub fn parse_mirror_window_json(windows_json: str) -> Option<MirrorWindow> {
+    let parsed = try {
+        std.json.Value.parse(windows_json)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if !parsed.is_array() {
+        return .None
+    }
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(win) {
+            let bundle_id = jstr(win, "bundleId") ?? ""
+            let title = jstr(win, "title") ?? ""
+            let w = jf64(win, "w") ?? 0.0
+            let h = jf64(win, "h") ?? 0.0
+            let wid = t3_phone_agent.json.integer(win,"wid",0i64)
+            if bundle_id == "com.apple.ScreenContinuity"
+                && title == "iPhone Mirroring"
+                && wid > 0i64
+                && w > 0.0
+                && h > 0.0
+            {
+                return .Some(MirrorWindow { wid: wid, w: w, h: h })
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn round_tenths(x: f64) -> f64 {
+    let scaled = x * 10.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_f64()
+    } else {
+        (scaled - 0.5).to_i64().to_f64()
+    }
+    rounded / 10.0
+}
+
+priv fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        (x + 0.5).to_i64()
+    } else {
+        (x - 0.5).to_i64()
+    }
+}
+
+priv fn fmt_tenths(x: f64) -> str {
+    let scaled = round_i64(x * 10.0)
+    let neg = scaled < 0i64
+    let abs_v = if neg { -scaled } else { scaled }
+    let whole = abs_v / 10i64
+    let frac = abs_v % 10i64
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0i64 {
+        "${prefix}${whole}"
+    } else {
+        "${prefix}${whole}.${frac}"
+    }
+}
+
+pub fn map_ios_pt_to_mirror(
+    x: f64,
+    y: f64,
+    pts_w: f64,
+    pts_h: f64,
+    win_w: f64,
+    win_h: f64,
+) -> (f64, f64) {
+    let pw = if pts_w > 0.0 { pts_w } else { 402.0 }
+    let ph = if pts_h > 0.0 { pts_h } else { 874.0 }
+    let cx = if x < 0.0 { 0.0 } else if x > pw { pw } else { x }
+    let cy = if y < 0.0 { 0.0 } else if y > ph { ph } else { y }
+    let rx = (cx / pw) * win_w
+    let ry = (cy / ph) * win_h
+    if win_w > 40.0 && win_h > 80.0 && win_h > win_w && ph > pw {
+        let bezel = 7.0
+        let content_w = win_w - 2.0 * bezel
+        let content_h = content_w * (ph / pw)
+        let top_bar = win_h - content_h - bezel
+        if top_bar >= 12.0 && top_bar <= win_h * 0.20 {
+            rx = bezel + (cx / pw) * content_w
+            ry = top_bar + (cy / ph) * content_h
+        }
+    }
+    (round_tenths(rx), round_tenths(ry))
+}
+
+priv fn run_bgcua_cmd(
+    bgcua_bin: str,
+    subcmd: str,
+    arg_json_opt: Option<str>,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bgcua_bin)
+    std.sys.arg(mut cmd, subcmd)
+    if arg_json_opt is .Some(arg_json) {
+        std.sys.arg(mut cmd, arg_json)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } if code == 0u8 => .Some(o.stdout.trim().clone()),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+
+// Mirroring is optional. Require the connected AX shape and fresh geometry.
+// Do not attempt to reconnect, unlock or replay a failed click via WDA.
+priv fn mirror(bin: str) -> Option<MirrorWindow> needs { std.sys.Process } {
+    let .Some(raw) = run_bgcua_cmd(bin,"windows",.None,1000u64) else { return .None }
+    let .Some(win) = parse_mirror_window_json(raw) else { return .None }
+    let .Some(body) = run_bgcua_cmd(bin,"tree",.Some("{\"wid\":${win.wid}}"),1000u64) else { return .None }
+    let tree = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { return .None } }
+    let .Some(nodes) = tree.get_view("nodes") else { return .None }
+    if nodes.len() != 1u64 { return .None }
+    let .Some(node) = nodes.at_view(0u64) else { return .None }
+    if t3_phone_agent.json.string(node,"role") == "AXWindow" { .Some(win) } else { .None }
+}
+
+pub fn GatewayClient.tap_xy(g: GatewayClient, x: f64, y: f64) -> CallOpResult
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.guard() { .Ok => (), other => { return other } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let bin = std.sys.Env.var("T3_PHONE_BGCUA_BIN") ?? "${home}/.local/bin/bgcua"
+    if mirror(bin) is .Some(win) {
+        let .Some(obs) = t3_phone_agent.http.request(g.wda,"GET","/observe?mode=elements","",2000u64) else { return .Err { msg: "observe_failed" } }
+        if obs.status == 423u16 { return .Locked { msg: "device_locked" } }
+        if obs.status != 200u16 { return .Err { msg: "observe_failed" } }
+        let v = try { std.json.Value.parse(obs.body)? } catch { _ => { return .Err { msg: "observe_failed" } } }
+        let .Some(pts) = v.get_view("pts") else { return .Err { msg: "geometry_unavailable" } }
+        let w = coord(pts,0u64)
+        let h = coord(pts,1u64)
+        let fresh = parse_elements_json(obs.body)
+        let seen = false
+        let i = 0u64
+        while i < fresh.len() {
+            if fresh[i].cx == x && fresh[i].cy == y { seen = true; break }
+            i = i + 1u64
+        }
+        if !seen || w < x || h < y { return .Err { msg: "invalid_geometry" } }
+        let (rx,ry) = map_ios_pt_to_mirror(x,y,w,h,win.w,win.h)
+        let arg = "{\"wid\":${win.wid},\"op\":\"click_at\",\"x\":${fmt_tenths(rx)},\"y\":${fmt_tenths(ry)}}"
+        match g.guard() { .Ok => (), other => { return other } }
+        if run_bgcua_cmd(bin,"act",.Some(arg),3000u64) is .Some(raw) {
+            let result = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            if t3_phone_agent.json.flag(result,"ok",false) { return .Ok }
+        }
+        return .Err { msg: "mirror_click_failed" }
+    }
+    let body = "{\"x\":${x.to_i64()},\"y\":${y.to_i64()},\"duration\":0.02}"
+    match t3_phone_agent.http.request(g.wda, "POST", "/wda/tap/0", body, 6000u64) {
+        .Some(r) if r.status == 423u16 => .Locked { msg: "phone is locked or paused (423)" },
+        .Some(r) if r.status >= 200u16 && r.status < 300u16 => .Ok,
+        .Some(r) => .Err { msg: "tap HTTP ${r.status}" },
+        .None => .Err { msg: "wda unreachable" },
+    }
+}
+
+pub fn GatewayClient.open_url(g: GatewayClient, url: str) -> CallOpResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.guard() { .Ok => (), other => { return other } }
+    let body = "{\"url\":${std.json.encode(url)}}"
+    match t3_phone_agent.http.request(g.wda, "POST", "/wda/url", body, 8000u64) {
+        .Some(r) if r.status == 423u16 => .Locked { msg: "phone is locked or paused (423)" },
+        .Some(r) if r.status >= 200u16 && r.status < 300u16 => .Ok,
+        .Some(r) => .Err { msg: "open_url HTTP ${r.status}" },
+        .None => .Err { msg: "wda unreachable" },
+    }
+}
+
+pub fn find_label_any(elements: Vec<UiElement>, pattern: str) -> Option<(str, f64, f64)> {
+    // Pipe-separated alternatives, exact match only.
+    let pats = pattern.split("|")
+    let pi: u64 = 0u64
+    while pi < pats.len() {
+        let low = t3_phone_agent.http.ascii_lower(pats[pi])
+        let ei: u64 = 0u64
+        while ei < elements.len() {
+            let el = elements[ei]
+            if t3_phone_agent.http.ascii_lower(el.label) == low || t3_phone_agent.http.ascii_lower(el.name) == low {
+                return .Some((if !el.label.is_empty() { el.label.clone() } else { el.name.clone() }, el.cx, el.cy))
+            }
+            ei = ei + 1u64
+        }
+        pi = pi + 1u64
+    }
+    .None
+}
+
+priv fn keypad_text_matches(text: str, ch: u8) -> bool {
+    let low = t3_phone_agent.http.ascii_lower(text.trim().clone())
+    if low.is_empty() || low.len() > 14u64 { return false }
+    if ch >= 48u8 && ch <= 57u8 {
+        let ds = "${ch - 48u8}"
+        return low == ds || low.starts_with("${ds},") || low.starts_with("${ds} ")
+    }
+    if ch == 42u8 {
+        return low == "*" || low == "star" || low == "asterisk" || low.starts_with("*,") || low.starts_with("* ")
+    }
+    if ch == 35u8 {
+        return low == "#" || low == "pound" || low == "hash" || low == "number sign" || low.starts_with("#,") || low.starts_with("# ")
+    }
+    false
+}
+
+pub fn find_keypad_digit(elements: Vec<UiElement>, ch: u8) -> Option<(f64, f64)> {
+    let i: u64 = 0u64
+    while i < elements.len() {
+        let el = elements[i]
+        let is_btn = el.elem_type == "Btn" || el.elem_type == "Key" || el.elem_type == "XCUIElementTypeButton" || el.elem_type == "XCUIElementTypeKey"
+        if is_btn && (keypad_text_matches(el.label, ch) || keypad_text_matches(el.name, ch)) {
+            return .Some((el.cx, el.cy))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn classify(elems: Vec<UiElement>) -> str {
+    if find_label_any(elems,"Call Ended|Call Failed|Disconnected").is_some() { return "ended" }
+    if find_label_any(elems,"Calling|Calling…|Ringing|Incoming Call|Answer").is_some() { return "ringing" }
+    if find_label_any(elems,"End|End Call|Hang Up").is_some() {
+        if find_keypad_digit(elems,49u8).is_some() && find_keypad_digit(elems,48u8).is_some() { return "keypad_open" }
+        if find_label_any(elems,"Audio|Speaker|Mute|Keypad|Dialpad").is_some() { return "in_call" }
+    }
+    "unknown"
+}
+
+pub fn GatewayClient.state(g: GatewayClient) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.fetch_elements() {
+        .Ok { elements } => classify(elements),
+        .Locked { .. } => "locked",
+        .Err { .. } => "unavailable",
+    }
+}
+
+pub fn GatewayClient.active(g: GatewayClient) -> CallOpResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.state() {
+        "in_call" | "keypad_open" => .Ok,
+        "locked" => .Locked { msg: "device_locked" },
+        _ => .Err { msg: "no_active_call" },
+    }
+}
+
+pub fn GatewayClient.dial_number(g: GatewayClient, digits: str) -> CallOpResult
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if !t3_phone_agent.ivr.valid_dial(digits) { return .Err { msg: "invalid_number" } }
+    match g.open_url("tel://${digits}") { .Ok => (), other => { return other } }
+    let timer = std.time.Timer.start()
+    let confirmed = false
+    while timer.elapsed_ms() < 30000u64 {
+        match g.fetch_elements() {
+            .Locked { msg } => { return .Locked { msg: msg } }
+            .Err { msg } => { return .Err { msg: msg } }
+            .Ok { elements } => {
+                let state = classify(elements)
+                if state == "in_call" || state == "keypad_open" { return .Ok }
+                if state == "ended" { return .Err { msg: "ended" } }
+                if !confirmed && state == "unknown" {
+                    let i = 0u64
+                    while i < elements.len() {
+                        let e = elements[i]
+                        let label = t3_phone_agent.http.ascii_lower(e.label)
+                        let button = e.elem_type == "Btn" || e.elem_type == "XCUIElementTypeButton"
+                        if button && (label == "call" || (label.starts_with("call ") && t3_phone_agent.vault.digits_only(label) == digits)) {
+                            match g.tap_xy(e.cx,e.cy) { .Ok => (), other => { return other } }
+                            confirmed = true
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(250i64))
+    }
+    .Err { msg: "dial_timeout" }
+}
+
+pub fn GatewayClient.dial_dtmf(g: GatewayClient, raw_digits: str, digit_delay_ms: i64) -> CallOpResult
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // The iPhone keypad has twelve keys. Reject unsupported sequences
+    // up front, before dispatching any prefix.
+    if !t3_phone_agent.ivr.valid_keys(raw_digits) { return .Err { msg: "invalid_keys" } }
+    let elems = match g.fetch_elements() {
+        .Ok { elements } => elements,
+        .Locked { msg } => { return .Locked { msg: msg } }
+        .Err { msg } => { return .Err { msg: msg } }
+    }
+    let state = classify(elems)
+    if state != "in_call" && state != "keypad_open" { return .Err { msg: "no_active_call" } }
+    if state != "keypad_open" {
+        if find_label_any(elems, "Keypad|Dialpad") is .Some((_, kx, ky)) {
+            match g.tap_xy(kx, ky) {
+                .Ok => ()
+                other => { return other }
+            }
+            std.time.sleep(std.time.millis(500i64))
+            elems = match g.fetch_elements() {
+                .Ok { elements } => elements,
+                .Locked { msg } => { return .Locked { msg: msg } }
+                .Err { msg } => { return .Err { msg: msg } }
+            }
+        }
+    }
+    if classify(elems) != "keypad_open" { return .Err { msg: "keypad_closed" } }
+    let dbytes = std.bytes.of_str(raw_digits)
+    let i: u64 = 0u64
+    while i < dbytes.len() {
+        let ch = dbytes[i]
+        if i > 0u64 {
+            elems = match g.fetch_elements() {
+                .Ok { elements } => elements,
+                .Locked { msg } => { return .Locked { msg: msg } }
+                .Err { msg } => { return .Err { msg: msg } }
+            }
+            if classify(elems) != "keypad_open" { return .Err { msg: "keypad_closed" } }
+        }
+        let .Some((dx, dy)) = find_keypad_digit(elems, ch) else {
+            return .Err { msg: "keypad button not found for digit" }
+        }
+        match g.tap_xy(dx, dy) {
+            .Ok => ()
+            other => { return other }
+        }
+        if i + 1u64 < dbytes.len() {
+            std.time.sleep(std.time.millis(digit_delay_ms))
+        }
+        i = i + 1u64
+    }
+    .Ok
+}
+
+pub fn GatewayClient.hangup(g: GatewayClient) -> CallOpResult
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match g.fetch_elements() {
+        .Locked { msg } => .Locked { msg: msg },
+        .Err { msg } => .Err { msg: msg },
+        .Ok { elements } => {
+            if find_label_any(elements,"End|End Call|Hang Up") is .Some((_,x,y)) { return g.tap_xy(x,y) }
+            .Err { msg: "no_active_call" }
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace t3_phone_agent.mcp
+
+pub const SCHEMA: str = r#"[
+{"name":"call_doctor","description":"Report local audio permissions and call state.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},
+{"name":"call_list_playbooks","description":"List available playbook aliases.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},
+{"name":"call_dry_run","description":"Simulate the selected playbook locally.","inputSchema":{"type":"object","properties":{"playbook":{"type":"string"}},"required":["playbook"],"additionalProperties":false}},
+{"name":"call_start","description":"Place a real call. Use only with authorization. Slot values are bound locally at server startup.","inputSchema":{"type":"object","properties":{"playbook":{"type":"string"}},"required":["playbook"],"additionalProperties":false}},
+{"name":"call_send_dtmf","description":"Send non-sensitive keypad input on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"digits":{"type":"string"}},"required":["digits"],"additionalProperties":false}},
+{"name":"call_send_secret_dtmf","description":"Send a locally bound numeric slot by name on an active call.","inputSchema":{"type":"object","properties":{"slot":{"type":"string"}},"required":["slot"],"additionalProperties":false}},
+{"name":"call_speak","description":"Speak public text locally on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
+{"name":"call_hangup","description":"End the active call.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}
+]"#
+
+// Paths, Keychain selectors and custom destinations are local launch options,
+// never model-controlled arguments. The external playbook has a fixed alias.
+pub struct Config {
+    pub vault: t3_phone_agent.vault.SecretVault,
+    pub custom: Option<t3_phone_agent.ivr.IvrPlaybook>,
+    pub dial: str,
+    pub inband: bool,
+    pub timeout: i64,
+}
+
+pub fn Config.empty() -> Config {
+    Config { vault: t3_phone_agent.vault.SecretVault.empty(), custom: .None,
+        dial: "", inband: false, timeout: 180i64 }
+}
+
+pub fn Config.select(c: Config, name: str) -> Option<t3_phone_agent.ivr.IvrPlaybook> {
+    if name == "external" { return c.custom.clone() }
+    let .Some(pb) = t3_phone_agent.ivr.resolve_builtin(name) else { return .None }
+    if pb.name == "ivr-navigator" { pb.dial_number = c.dial.clone() }
+    .Some(pb)
+}
+
+pub fn list(c: Config) -> str {
+    let names: Vec<str> = ["chexsystems","transunion","ivr-navigator"]
+    if c.custom.is_some() { names.push("external") }
+    "{\"ok\":true,\"playbooks\":${std.json.encode(names)}}"
+}
+
+pub fn doctor() -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let g = t3_phone_agent.phone.GatewayClient.from_env()
+    let status = g.state()
+    "{\"ok\":true,\"audio\":${t3_phone_agent.macos.doctor_json()},\"callState\":${std.json.encode(status)}}"
+}
+
+pub fn execute(c: Config, pb: t3_phone_agent.ivr.IvrPlaybook, dry: bool) -> (bool,str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let m = if dry {
+        let v = if c.vault.entries.is_empty() { t3_phone_agent.ivr.fixture() } else { c.vault.clone() }
+        t3_phone_agent.ivr.simulate(pb,v,pb.prompts)
+    } else {
+        t3_phone_agent.live.run(pb,c.vault,c.inband,c.timeout)
+    }
+    (m.ok(),m.report())
+}
+
+priv fn result(op: t3_phone_agent.phone.CallOpResult) -> (bool,str) {
+    match op {
+        .Ok => (true,"{\"ok\":true}"),
+        .Locked { .. } => (false,"{\"ok\":false,\"status\":\"device_locked\",\"httpStatus\":423}"),
+        .Err { .. } => (false,"{\"ok\":false,\"status\":\"gateway_failed\"}"),
+    }
+}
+
+priv fn invoke(c: Config, name: str, args: std.json.Value) -> (bool,str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let invalid = (false,"{\"ok\":false,\"status\":\"invalid_arguments\"}")
+    let allowed = match name {
+        "call_dry_run" | "call_start" => "|playbook|",
+        "call_send_dtmf" => "|digits|",
+        "call_send_secret_dtmf" => "|slot|",
+        "call_speak" => "|text|",
+        _ => "",
+    }
+    if !t3_phone_agent.json.fields(args,allowed,"","","") { return invalid }
+    let gw = t3_phone_agent.phone.GatewayClient.from_env()
+    match name {
+        "call_doctor" => (true,doctor()),
+        "call_list_playbooks" => (true,list(c)),
+        "call_dry_run" | "call_start" => {
+            let .Some(pb) = c.select(t3_phone_agent.json.string(args,"playbook")) else { return invalid }
+            execute(c,pb,name == "call_dry_run")
+        }
+        "call_send_dtmf" => {
+            let digits = t3_phone_agent.json.string(args,"digits")
+            if !t3_phone_agent.ivr.valid_keys(digits) { return invalid }
+            result(gw.dial_dtmf(digits,240i64))
+        }
+        "call_send_secret_dtmf" => {
+            let slot = t3_phone_agent.json.string(args,"slot")
+            let .Some(value) = c.vault.get(slot) else { return (false,"{\"ok\":false,\"status\":\"missing_secret\"}") }
+            if !t3_phone_agent.vault.numeric(value) { return invalid }
+            result(gw.dial_dtmf(t3_phone_agent.vault.digits_only(value),240i64))
+        }
+        "call_speak" => {
+            let text = t3_phone_agent.json.string(args,"text")
+            if text.is_empty() || text.len() > 512u64 { return invalid }
+            match gw.active() { .Ok => (), other => { return result(other) } }
+            if !t3_phone_agent.macos.begin(text) { return (false,"{\"ok\":false,\"status\":\"tts_failed\"}") }
+            defer t3_phone_agent.macos.AudioSys.tts_stop()
+            let timer = std.time.Timer.start()
+            while t3_phone_agent.macos.AudioSys.tts_busy() != 0i32 {
+                if timer.elapsed_ms() > 15000u64 { return (false,"{\"ok\":false,\"status\":\"tts_timeout\"}") }
+                match gw.guard() { .Ok => (), other => { return result(other) } }
+                std.time.sleep(std.time.millis(100i64))
+            }
+            (true,"{\"ok\":true}")
+        }
+        "call_hangup" => result(gw.hangup()),
+        _ => invalid,
+    }
+}
+
+pub fn rpc(c: Config, line: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let msg = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => {
+        return .Some(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#)
+    } }
+    let bad = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}"#
+    if t3_phone_agent.json.string(msg,"jsonrpc") != "2.0" { return .Some(bad) }
+    let .Some(id) = msg.get_view("id") else { return .None }
+    if id.as_str().is_none() && id.as_i64().is_none() { return .Some(bad) }
+    let prefix = "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},"
+    let method = t3_phone_agent.json.string(msg,"method")
+    let body = match method {
+        "initialize" => {
+            let version = match msg.get_view("params") {
+                .Some(p) => t3_phone_agent.json.string(p,"protocolVersion"),
+                .None => "",
+            }
+            let proto = match version {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => version,
+                _ => "2025-06-18",
+            }
+            "{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"t3-phone-agent\",\"version\":\"1.0.0\"}}"
+        }
+        "ping" => "{}",
+        "tools/list" => {
+            let compact = SCHEMA.replace("\n","")
+            "{\"tools\":${compact}}"
+        }
+        "tools/call" => {
+            let .Some(p) = msg.get_view("params") else { return .Some(bad) }
+            let name = t3_phone_agent.json.string(p,"name")
+            let args = try { p.get("arguments")? } catch { std.NotFound { .. } => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null } }
+            let (ok,data) = invoke(c,name,args)
+            "{\"isError\":${!ok},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(data)}}]}"
+        }
+        _ => { return .Some("${prefix}\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}") }
+    }
+    .Some("${prefix}\"result\":${body}}")
+}
+
+pub fn serve(c: Config)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        let i = 0u64
+        while i < n || (n == 0u64 && !pending.is_empty()) {
+            let ch = if n == 0u64 { 10u8 } else { chunk.view_of()[i] }
+            i = i + 1u64
+            if ch != 10u8 {
+                if pending.len() >= 65536u64 { return }
+                pending.push_byte(ch)
+                continue
+            }
+            let line = try { pending.to_str()? } catch { std.Malformed { .. } => { return } }
+            pending.clear()
+            if !line.trim().is_empty() && rpc(c,line) is .Some(resp) {
+                let out = std.bytes.Bytes.with_capacity(resp.len()+1u64)
+                out.push_str(resp)
+                out.push_byte(10u8)
+                try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => { return } }
+            }
+        }
+        if n == 0u64 { break }
+    }
+}

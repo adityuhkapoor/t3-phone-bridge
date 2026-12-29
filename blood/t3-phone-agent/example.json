@@ -1,0 +1,38 @@
+{
+  "name": "menu-example",
+  "initialState": "language",
+  "maxActions": 5,
+  "rules": [
+    {
+      "id": "english",
+      "state": "language",
+      "nextState": "queue",
+      "anyOf": "for english|english menu",
+      "action": "dtmf",
+      "digits": "1",
+      "minSilenceMs": 450
+    },
+    {
+      "id": "operator",
+      "state": "queue",
+      "anyOf": "press zero|press 0",
+      "allOf": "operator",
+      "action": "dtmf",
+      "digits": "0",
+      "cooldownMs": 3000,
+      "maxRetries": 1
+    },
+    {
+      "id": "reprompt",
+      "state": "*",
+      "action": "speak",
+      "text": "Please repeat the options.",
+      "minSilenceMs": 10000
+    }
+  ],
+  "prompts": [
+    "For English press one.",
+    "Press zero for an operator.",
+    "How may I help you?"
+  ]
+}

@@ -1,0 +1,174 @@
+namespace t3_phone_agent.vault
+
+// Validate a whole local bundle before replacing any bindings. The public
+// report contains action kinds only. No value or transcript is serialized.
+pub struct SecretEntry {
+    pub slot: str,
+    pub value: str,
+}
+
+pub struct SecretVault {
+    pub entries: Vec<SecretEntry>,
+}
+
+pub fn SecretVault.empty() -> SecretVault {
+    SecretVault { entries: [] }
+}
+
+pub fn SecretVault.put(mut v: SecretVault, slot: str, value: str) {
+    if slot.is_empty() || value.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < v.entries.len() {
+        if v.entries[i].slot == slot {
+            v.entries[i] = SecretEntry { slot: slot.clone(), value: value.clone() }
+            return
+        }
+        i = i + 1u64
+    }
+    v.entries.push(SecretEntry { slot: slot.clone(), value: value.clone() })
+}
+
+pub fn SecretVault.get(v: SecretVault, slot: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < v.entries.len() {
+        if v.entries[i].slot == slot {
+            return .Some(v.entries[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn SecretVault.load_json_str(mut v: SecretVault, raw_json: str) -> bool {
+    let parsed = try { std.json.Value.parse(raw_json)? } catch { std.json.Bad { .. } => { return false } }
+    if parsed.len() == 0u64 || parsed.len() > 64u64 { return false }
+    let .Object { keys, values } = parsed else { return false }
+    let staged = SecretVault.empty()
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys.get(i)
+        let .Some(value) = values.get(i).as_str() else { return false }
+        if !valid_slot(key) || value.trim().is_empty() || value.len() > 256u64
+            || staged.get(key).is_some() || !valid_value(key, value) { return false }
+        staged.put(key, value)
+        i = i + 1u64
+    }
+    v.entries = staged.entries
+    true
+}
+
+pub fn valid_slot(slot: str) -> bool {
+    if slot.is_empty() || slot.len() > 48u64 { return false }
+    let i = 0u64
+    while i < slot.len() {
+        let c = slot.byte(i)
+        if c != 95u8 && !(c >= 97u8 && c <= 122u8) && !(i > 0u64 && c >= 48u8 && c <= 57u8) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn numeric(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && c != 32u8 && c != 45u8 && c != 47u8 && c != 40u8 && c != 41u8 && c != 43u8 { return false }
+        i = i + 1u64
+    }
+    let n = digits_only(value).len()
+    n > 0u64 && n <= 32u64
+}
+
+priv fn valid_date(value: str) -> bool {
+    let d = digits_only(value)
+    if !numeric(value) || d.len() != 8u64 { return false }
+    let month = try { std.num.parse_u64(d[0u64..2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+    let day = try { std.num.parse_u64(d[2u64..4u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+    let year = try { std.num.parse_u64(d[4u64..8u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+    if year == 0u64 || month < 1u64 || month > 12u64 { return false }
+    let leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let limit = match month {
+        2u64 => if leap { 29u64 } else { 28u64 },
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64,
+        _ => 31u64,
+    }
+    day >= 1u64 && day <= limit
+}
+
+priv fn valid_value(slot: str, value: str) -> bool {
+    let n = digits_only(value).len()
+    match slot {
+        "ssn" => numeric(value) && n == 9u64,
+        "ssn_last4" => numeric(value) && n == 4u64,
+        "dob_mmddyyyy" | "dob" => valid_date(value),
+        "zip" => numeric(value) && n == 5u64,
+        "pin" => numeric(value) && n >= 4u64 && n <= 16u64,
+        "phone" => numeric(value) && n >= 7u64 && n <= 15u64,
+        _ => true,
+    }
+}
+
+pub fn SecretVault.load_from_keychain(mut v: SecretVault, service: str, account: str) -> bool
+    needs { t3_phone_agent.macos.AudioSys }
+{
+    let .Some(raw) = t3_phone_agent.macos.read_keychain_secret(service, account) else {
+        return false
+    }
+    v.load_json_str(raw)
+}
+
+pub fn SecretVault.load_from_file(mut v: SecretVault, path: str) -> bool
+    needs { t3_phone_agent.macos.AudioSys }
+{
+    let .Some(raw) = t3_phone_agent.macos.read_file_secret(path) else {
+        return false
+    }
+    v.load_json_str(raw)
+}
+
+/// Strip formatting from a validated numeric slot.
+pub fn digits_only(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { return "" } }
+}
+
+/// Formats digits with spoken pauses for clear IVR ASR recognition ("1234" -> "1, 2, 3, 4").
+pub fn spoken_digits(s: str) -> str {
+    let d = digits_only(s)
+    let bytes = std.bytes.of_str(d)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => d }
+}
+
+// Redact whole utterances to cover overlap, split slots, punctuation and
+// recognizer regrouping. Live reports never serialize recognition text.
+pub fn redact_text(v: SecretVault, input: str) -> str {
+    if t3_phone_agent.numbers.has_number(input) { return "[REDACTED]" }
+    let low = t3_phone_agent.http.ascii_lower(input)
+    let i = 0u64
+    while i < v.entries.len() {
+        let val = t3_phone_agent.http.ascii_lower(v.entries[i].value)
+        if low.contains(val) || !numeric(val) { return "[REDACTED]" }
+        i = i + 1u64
+    }
+    input.clone()
+}

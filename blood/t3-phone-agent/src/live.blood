@@ -1,0 +1,122 @@
+namespace t3_phone_agent.live
+
+pub fn outcome(op: t3_phone_agent.phone.CallOpResult) -> str {
+    match op {
+        .Ok => "",
+        .Locked { .. } => "device_locked",
+        .Err { .. } => "gateway_failed",
+    }
+}
+
+priv fn dispatch(g: t3_phone_agent.phone.GatewayClient, action: t3_phone_agent.ivr.IvrAction,
+    v: t3_phone_agent.vault.SecretVault, inband: bool) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let check = outcome(g.active())
+    if !check.is_empty() { return check }
+    let keys = ""
+    let text = ""
+    match action {
+        .Dtmf { digits } => { keys = digits.clone() }
+        .DtmfSecret { slot, suffix } => {
+            let .Some(raw) = v.get(slot) else { return "missing_secret" }
+            keys = "${t3_phone_agent.vault.digits_only(raw)}${suffix}"
+        }
+        .Speak { text: phrase } => { text = phrase.clone() }
+        .SpeakSecret { slot, as_digits } => {
+            let .Some(raw) = v.get(slot) else { return "missing_secret" }
+            text = if as_digits { t3_phone_agent.vault.spoken_digits(raw) } else { raw }
+        }
+        .Hangup => { return outcome(g.hangup()) }
+        .Handoff => { return "" }
+    }
+    if !text.is_empty() {
+        return if t3_phone_agent.macos.begin(text) { "" } else { "tts_failed" }
+    }
+    if !inband { return outcome(g.dial_dtmf(keys,240i64)) }
+    // Recheck privacy between in-band tones, including secret sequences.
+    let i = 0u64
+    while i < keys.len() {
+        let hold = outcome(g.active())
+        if !hold.is_empty() { return hold }
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(keys[i..(i+1u64)],16000u64,140u64,0u64,0.65)
+        if !t3_phone_agent.macos.play_pcm_i16(pcm,16000i32) { return "playback_failed" }
+        std.time.sleep(std.time.millis(100i64))
+        i = i + 1u64
+    }
+    ""
+}
+
+pub fn run(pb: t3_phone_agent.ivr.IvrPlaybook, v: t3_phone_agent.vault.SecretVault,
+    inband: bool, seconds: i64) -> t3_phone_agent.ivr.Machine
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    let m = t3_phone_agent.ivr.Machine.new(pb)
+    let i = 0u64
+    while i < pb.rules.len() {
+        if !t3_phone_agent.ivr.bound(pb.rules[i].action,v) { m.status = "missing_secret"; return m }
+        i = i + 1u64
+    }
+    let gw = t3_phone_agent.phone.GatewayClient.from_env()
+    let state = gw.state()
+    if state == "locked" { m.status = "device_locked"; return m }
+    if state == "unavailable" { m.status = "gateway_failed"; return m }
+    if state == "in_call" || state == "ringing" || state == "keypad_open" { m.status = "already_in_call"; return m }
+    if !t3_phone_agent.ivr.valid_dial(pb.dial_number) { m.status = "missing_dial"; return m }
+    if !t3_phone_agent.macos.stt_start(true) { m.status = "stt_unavailable"; return m }
+    defer t3_phone_agent.macos.stt_stop()
+    let result = outcome(gw.dial_number(pb.dial_number))
+    if !result.is_empty() { m.status = result; return m }
+    t3_phone_agent.macos.stt_reset()
+    let clock = std.time.Timer.start()
+    let vad = t3_phone_agent.vad.Detector.new()
+    let check_at = 0i64
+    let speaking = false
+    let speak_start = 0i64
+    let beeps = 0i64
+    let last_frame = 0i64
+    while m.status.is_empty() {
+        let now = clock.elapsed_ms().to_i64()
+        if now >= seconds*1000i64 { m.status = "timeout"; break }
+        if now >= check_at {
+            let check = outcome(gw.active())
+            if !check.is_empty() { m.status = check; break }
+            check_at = now + 1000i64
+        }
+        let .Some(pcm) = t3_phone_agent.macos.frame() else { m.status = "audio_failed"; break }
+        if pcm.is_empty() {
+            if now - last_frame > 6000i64 { m.status = "audio_stalled"; break }
+            std.time.sleep(std.time.millis(8i64))
+            continue
+        }
+        last_frame = now
+        let _ = vad.feed(pcm,8000u64)
+        let tone = t3_phone_agent.dtmf_dsp.progress(pcm,8000u64)
+        beeps = if tone == "voicemail_beep" { beeps + 1i64 } else { 0i64 }
+        if speaking {
+            if now - speak_start > 15000i64 { m.status = "tts_timeout"; break }
+            if t3_phone_agent.macos.AudioSys.tts_busy() == 0i32 { speaking = false }
+            else if vad.barge_in() {
+                t3_phone_agent.macos.AudioSys.tts_stop()
+                speaking = false
+            } else { continue }
+        }
+        let text = t3_phone_agent.macos.transcript()
+        let silence = if vad.end_of_turn(0i64) { vad.silence_ms } else { -1i64 }
+        if m.decide(pb,v,text,now,silence,beeps >= 3i64) is .Some(idx) {
+            let action = pb.rules[idx].action
+            if action is .Handoff { break }
+            t3_phone_agent.macos.stt_reset()
+            let err = dispatch(gw,action,v,inband)
+            if !err.is_empty() { m.status = err; break }
+            speaking = action is .Speak { .. } || action is .SpeakSecret { .. }
+            speak_start = clock.elapsed_ms().to_i64()
+            if !speaking { t3_phone_agent.macos.stt_reset() }
+            let noise = vad.floor
+            vad = t3_phone_agent.vad.Detector.new()
+            vad.floor = noise
+            last_frame = speak_start
+        }
+    }
+    m
+}

@@ -1,0 +1,223 @@
+namespace t3_phone_agent.tests
+
+test "dtmf_dsp_synthesize_and_goertzel_decode_roundtrip" {
+    let keys: [u8; 12] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 42u8, 48u8, 35u8]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let ch = keys[i]
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(ch)
+        let s = b.to_str()?
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(s, 8000u64, 80u64, 0u64, 0.8)
+        assert(pcm.len() == 8000u64 * 80u64 / 1000u64 * 2u64)
+        let rms = t3_phone_agent.dtmf_dsp.rms_pcm16(pcm)
+        assert(rms > 0.3 && rms < 0.7)
+        assert(t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(pcm, 8000u64) is .Some(dec) && dec == ch)
+        i = i + 1u64
+    }
+
+    // Silence must decode as None with ~0 RMS
+    let silence: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 320u64 {
+        silence.push(0u8)
+        k = k + 1u64
+    }
+    assert(t3_phone_agent.dtmf_dsp.rms_pcm16(silence) == 0.0)
+    assert(t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(silence, 8000u64).is_none())
+}
+
+test "dtmf_normalize_digits_validation" {
+    assert(t3_phone_agent.dtmf_dsp.normalize_digits(" 1 (23) 45-6 *#, ") is .Ok(d) && d == "123456*#,")
+    assert(t3_phone_agent.dtmf_dsp.normalize_digits("") is .Err(_))
+    assert(t3_phone_agent.dtmf_dsp.normalize_digits(",,,") is .Err(_))
+    assert(t3_phone_agent.dtmf_dsp.normalize_digits("12x4") is .Err(_))
+}
+
+test "vault_redaction_and_digit_helpers" {
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    assert(v.load_json_str("{\"ssn\":\"000-00-0000\",\"dob_mmddyyyy\":\"01/02/2000\",\"zip\":\"10001\"}"))
+    assert(v.get("ssn") is .Some(s) && s == "000-00-0000")
+    assert(t3_phone_agent.vault.digits_only("000-00-0000") == "000000000")
+    assert(t3_phone_agent.vault.spoken_digits("01/02") == "0, 1, 0, 2")
+
+    let raw_log = "You entered 000-00-0000 (000000000) and zip 10001."
+    let red = t3_phone_agent.vault.redact_text(v, raw_log)
+    assert(!red.contains("000-00-0000"))
+    assert(!red.contains("000000000"))
+    assert(!red.contains("10001"))
+    assert(red.contains("[REDACTED]"))
+}
+
+test "phone_strict_keypad_matching_ignores_timers_and_numbers" {
+    let elems: Vec<t3_phone_agent.phone.UiElement> = [
+        t3_phone_agent.phone.UiElement { elem_type: "Txt", label: "01:23", name: "01:23", cx: 201.0, cy: 80.0 },
+        t3_phone_agent.phone.UiElement { elem_type: "Txt", label: "+1 (78) 76", name: "", cx: 201.0, cy: 120.0 },
+        t3_phone_agent.phone.UiElement { elem_type: "Btn", label: "1", name: "1", cx: 90.0, cy: 360.0 },
+        t3_phone_agent.phone.UiElement { elem_type: "Btn", label: "2, ABC", name: "2", cx: 201.0, cy: 360.0 },
+        t3_phone_agent.phone.UiElement { elem_type: "Btn", label: "0, +", name: "0", cx: 201.0, cy: 620.0 },
+        t3_phone_agent.phone.UiElement { elem_type: "Btn", label: "Pound", name: "#", cx: 312.0, cy: 620.0 },
+    ]
+    assert(t3_phone_agent.phone.find_keypad_digit(elems.clone(), 49u8) is .Some((x1, _)) && x1 == 90.0)
+    assert(t3_phone_agent.phone.find_keypad_digit(elems.clone(), 50u8) is .Some((x2, _)) && x2 == 201.0)
+    assert(t3_phone_agent.phone.find_keypad_digit(elems.clone(), 35u8) is .Some((xp, _)) && xp == 312.0)
+    // '7' and '8' only appear in "+1 (78) 76", never on a keypad button
+    assert(t3_phone_agent.phone.find_keypad_digit(elems.clone(), 55u8).is_none())
+    assert(t3_phone_agent.phone.find_keypad_digit(elems, 56u8).is_none())
+}
+
+test "ivr_chexsystems_end_to_end_dry_run_and_redaction" {
+    let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    v.put("ssn", "000-00-0000")
+    v.put("dob_mmddyyyy", "01022000")
+    v.put("zip", "10001")
+
+    let chunks: Vec<str> = [
+        "Welcome to ChexSystems. Press 1 for English.",
+        "If you are calling for yourself, press 1.",
+        "To place a security freeze on your file, press 1.",
+        "Please enter your nine digit Social Security number. Echo 000000000.",
+        "Please enter your date of birth.",
+        "Please enter your five digit zip code.",
+        "If this is correct, press 1 to confirm.",
+        "Your security freeze has been placed. Your confirmation PIN 98421055 will be mailed.",
+    ]
+    let rep = t3_phone_agent.ivr.simulate(pb, v, chunks)
+    assert(rep.ok())
+    assert(rep.status == "freeze_confirmed")
+    assert(rep.confirmed)
+    assert(rep.actions.len() == 8u64)
+    assert(!rep.report().contains("000000000"))
+    assert(!rep.report().contains("98421055"))
+}
+
+test "ivr_human_agent_handoff_stops_immediately" {
+    let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    v.put("ssn", "000-00-0000")
+    let chunks: Vec<str> = [
+        "Press 1 for English.",
+        "Hello, how can I help you today?",
+        "Please enter your Social Security number.",
+    ]
+    let rep = t3_phone_agent.ivr.simulate(pb, v, chunks)
+    assert(rep.status == "human_handoff")
+    assert(rep.actions.len() == 1u64)
+}
+
+test "noisy_q23_keys_repeats_and_rejection" {
+    assert(t3_phone_agent.bench.tones(1.995262315) == 16u64)
+    assert(t3_phone_agent.bench.sequences() == 8u64)
+    let twisted = t3_phone_agent.bench.wave(770.0,1336.0,0.15,0.0)
+    let harmonic = t3_phone_agent.bench.wave(770.0,1336.0,1.0,0.7)
+    assert(t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(twisted,8000u64).is_none())
+    assert(t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(harmonic,8000u64).is_none())
+    let (hits,fp) = t3_phone_agent.bench.progress()
+    assert(hits == 9u64 && fp == 0u64)
+}
+
+test "g711_reference_codes_and_full_scale" {
+    assert(t3_phone_agent.dtmf_dsp.g711_encode(0i32,false) == 255u8)
+    assert(t3_phone_agent.dtmf_dsp.g711_decode(0u8,false) == -32124i32)
+    assert(t3_phone_agent.dtmf_dsp.g711_decode(128u8,false) == 32124i32)
+    assert(t3_phone_agent.dtmf_dsp.g711_encode(0i32,true) == 213u8)
+    assert(t3_phone_agent.dtmf_dsp.g711_decode(85u8,true) == -8i32)
+    assert(t3_phone_agent.dtmf_dsp.g711_decode(170u8,true) == 32256i32)
+    let (a,snr_a) = t3_phone_agent.bench.codec(true)
+    let (u,snr_u) = t3_phone_agent.bench.codec(false)
+    assert(a == 256u64 && u == 256u64 && snr_a > 35.0 && snr_u > 35.0)
+}
+
+test "adaptive_vad_hangover_and_end_of_turn" {
+    let v = t3_phone_agent.vad.Detector.new()
+    let silence = t3_phone_agent.bench.wave(0.0,0.0,0.0,0.0)
+    let voice = t3_phone_agent.bench.wave(220.0,660.0,0.55,0.4)
+    assert(!v.feed(silence,8000u64) && v.floor < 0.003)
+    assert(v.feed(voice,8000u64) && v.barge_in())
+    assert(v.feed(silence,8000u64) && !v.barge_in())
+    assert(!v.end_of_turn(40i64))
+    let i = 0u64
+    while i < 4u64 { let _ = v.feed(silence,8000u64); i = i+1u64 }
+    assert(v.end_of_turn(200i64) && !v.end_of_turn(240i64))
+}
+
+test "secret_bundles_are_validated_atomically" {
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    assert(!v.load_json_str("not json"))
+    assert(!v.load_json_str("{}"))
+    assert(!v.load_json_str(r#"{"pin":"1111","pin":"2222"}"#))
+    assert(!v.load_json_str(r#"{"pin":"1111","ssn":"123"}"#))
+    assert(!v.load_json_str(r#"{"pin":1234}"#))
+    assert(v.entries.is_empty())
+    assert(v.load_json_str(r#"{"case_number":"1234","passphrase":"sample"}"#))
+    assert(t3_phone_agent.vault.redact_text(v,"SAMPLE") == "[REDACTED]")
+    assert(t3_phone_agent.bench.redaction() == 0u64)
+}
+
+test "fsm_state_priority_timers_and_sticky_loop_guard" {
+    let raw = r#"{
+        "name":"unit","initialState":"menu","rules":[
+            {"id":"fallback","state":"*","anyOf":"please","action":"handoff"},
+            {"id":"menu","state":"menu","anyOf":"please","allOf":"repeat|menu","minSilenceMs":350,"cooldownMs":900,"maxRetries":1,"action":"dtmf","digits":"0"}
+        ]
+    }"#
+    let .Some(p) = t3_phone_agent.ivr.parse_playbook(raw) else { assert(false); return }
+    let m = t3_phone_agent.ivr.Machine.new(p)
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    let prompt = "Please repeat the menu."
+    assert(m.decide(p,v,prompt,1i64,349i64,false).is_none())
+    assert(m.decide(p,v,prompt,10i64,350i64,false).is_some())
+    assert(m.decide(p,v,prompt,909i64,350i64,false).is_none())
+    assert(m.decide(p,v,prompt,910i64,350i64,false).is_some())
+    assert(m.decide(p,v,prompt,1900i64,350i64,false).is_none())
+    assert(m.status == "loop_breaker")
+    assert(m.decide(p,v,"please",2900i64,800i64,false).is_none())
+    assert(m.status == "loop_breaker" && m.actions.len() == 2u64)
+}
+
+test "reject_bad_playbooks_and_silence_secret_actions" {
+    assert(t3_phone_agent.ivr.parse_playbook(r#"{"name":"x","initialState":"s","rules":[{"id":"r","state":"s","action":"dtmf_secret","slot":"pin"}]}"#).is_none())
+    assert(t3_phone_agent.ivr.parse_playbook(r#"{"name":"x","initialState":"s","rules":[{"id":"r","state":"s","anyOf":"ok","nextState":"typo","action":"handoff"}]}"#).is_none())
+    assert(t3_phone_agent.ivr.parse_playbook(r#"{"name":"x","initialState":"s","rules":[{"id":"r","state":"s","anyOf":"ok","action":"handoff","minSilenceMs":"1"}]}"#).is_none())
+    assert(t3_phone_agent.bench.numbers() == 28u64)
+    assert(t3_phone_agent.bench.stress() == 10u64)
+}
+
+test "gateway_privacy_and_compact_geometry" {
+    assert(t3_phone_agent.phone.shield(423u16,"") is .Locked { .. })
+    assert(t3_phone_agent.phone.shield(200u16,r#"{"bridgeConnected":true,"locked":false,"paused":true}"#) is .Locked { .. })
+    assert(t3_phone_agent.phone.shield(200u16,"{}") is .Locked { .. })
+    assert(t3_phone_agent.phone.shield(200u16,r#"{"bridgeConnected":true,"locked":false,"paused":false}"#) is .Ok)
+    let elems = t3_phone_agent.phone.parse_elements_json(r#"{"value":{"elements":[{"t":"Btn","l":"End","b":[10,20,40,40]},{"t":"Btn","l":"1","c":[30,40]},{"t":"Btn","l":"0","c":[50,60]}]}}"#)
+    assert(elems.len() == 3u64 && elems[0u64].cx == 30.0)
+    assert(t3_phone_agent.phone.classify(elems) == "keypad_open")
+    assert(t3_phone_agent.phone.classify(elems.slice(1u64,3u64)) == "unknown")
+    assert(t3_phone_agent.http.parse_endpoint("https://localhost",8100u16).is_none())
+}
+
+test "voicemail_and_human_cues_preempt_secret_rules" {
+    let pb = t3_phone_agent.ivr.builtin_transunion_freeze()
+    let v = t3_phone_agent.ivr.fixture()
+    let m = t3_phone_agent.ivr.simulate(pb,v,["for english","place a freeze","enter your ssn after the beep"])
+    assert(m.status == "voicemail_detected" && m.actions.len() == 2u64)
+    let h = t3_phone_agent.ivr.simulate(pb,v,["for english","place a freeze","My name is ... enter your ssn"])
+    assert(h.status == "human_handoff" && h.actions.len() == 2u64)
+}
+
+test "call_state_transitions_and_ambiguous_privacy_flags" {
+    let ringing = t3_phone_agent.phone.parse_elements_json(r#"[{"l":"Calling","c":[1,1]},{"l":"End","c":[2,2]}]"#)
+    let connected = t3_phone_agent.phone.parse_elements_json(r#"[{"l":"Mute","c":[1,1]},{"l":"End","c":[2,2]}]"#)
+    let ended = t3_phone_agent.phone.parse_elements_json(r#"[{"l":"Call Ended","c":[1,1]}]"#)
+    assert(t3_phone_agent.phone.classify(ringing) == "ringing")
+    assert(t3_phone_agent.phone.classify(connected) == "in_call")
+    assert(t3_phone_agent.phone.classify(ended) == "ended")
+    assert(t3_phone_agent.phone.shield(200u16,r#"{"bridgeConnected":true,"paused":false,"locked":true,"locked":false}"#) is .Locked { .. })
+}
+
+test "vault_date_validation_preserves_leading_zeroes" {
+    let v = t3_phone_agent.vault.SecretVault.empty()
+    assert(!v.load_json_str(r#"{"dob_mmddyyyy":"02/29/1900"}"#))
+    assert(v.load_json_str(r#"{"dob_mmddyyyy":"02/29/2000"}"#))
+    assert(v.get("dob_mmddyyyy") is .Some(d) && t3_phone_agent.vault.digits_only(d) == "02292000")
+}

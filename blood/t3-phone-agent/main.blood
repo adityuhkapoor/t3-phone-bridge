@@ -1,0 +1,130 @@
+namespace t3_phone_agent
+
+priv fn println_str(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn usage() -> str {
+    "usage: t3-phone-agent <doctor | bench [--speech] | mcp | list-playbooks | play-dtmf <digits> | speak <text> | dry-run <name|--playbook file.json> | call <name|--playbook file.json>> [--secrets-file <0600-json>] [--keychain-service <svc>] [--keychain-account <acct>] [--dial digits] [--inband-dtmf] [--timeout-sec <N>]"
+}
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
+    if args.is_empty() {
+        println_str(usage())
+        return 2u8
+    }
+    let cmd = args[0u64]
+
+    if cmd == "doctor" { println_str(t3_phone_agent.mcp.doctor()); return 0u8 }
+    if cmd == "bench" {
+        let (ok,data) = t3_phone_agent.bench.run()
+        if args.len() == 2u64 && args[1u64] == "--speech" {
+            let ms = t3_phone_agent.macos.AudioSys.speech_probe()
+            let pass = ok && ms >= 0i64 && ms < 150i64
+            println_str("{\"ok\":${pass},\"offline\":${data},\"firstPartialMs\":${ms}}")
+            return if pass { 0u8 } else { 1u8 }
+        }
+        println_str(data)
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "play-dtmf" {
+        if args.len() < 2u64 {
+            println_str("{\"ok\":false,\"error\":\"missing digits\"}")
+            return 2u8
+        }
+        let clean = match t3_phone_agent.dtmf_dsp.normalize_digits(args[1u64]) {
+            .Ok(d) => d,
+            .Err(e) => {
+                println_str("{\"ok\":false,\"error\":${std.json.encode(e)}}")
+                return 2u8
+            }
+        }
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(clean, 16000u64, 140u64, 120u64, 0.75)
+        let ok = t3_phone_agent.macos.play_pcm_i16(pcm, 16000i32)
+        println_str("{\"ok\":${ok},\"sampleRate\":16000}")
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "speak" {
+        if args.len() < 2u64 {
+            println_str("{\"ok\":false,\"error\":\"missing text\"}")
+            return 2u8
+        }
+        let ok = t3_phone_agent.macos.tts_speak(args[1u64], 15000i64)
+        println_str("{\"ok\":${ok}}")
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd != "call" && cmd != "dry-run" && cmd != "mcp" && cmd != "list-playbooks" {
+        println_str(usage())
+        return 2u8
+    }
+    let config = t3_phone_agent.mcp.Config.empty()
+    let name = ""
+    let path = ""
+    let service = ""
+    let account = ""
+    let i = 1u64
+    if (cmd == "call" || cmd == "dry-run") && i < args.len() && !args[i].starts_with("--") {
+        name = args[i].clone()
+        i = i+1u64
+    }
+    let seen: Vec<str> = []
+    while i < args.len() {
+        let option = args[i]
+        if seen.contains(option) { return 2u8 }
+        seen.push(option.clone())
+        i = i+1u64
+        if option == "--inband-dtmf" { config.inband = true; continue }
+        if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return 2u8 }
+        let val = args[i]
+        match option {
+            "--playbook" => {
+                if !name.is_empty() { return 2u8 }
+                config.custom = t3_phone_agent.ivr.load(val)
+                if config.custom.is_none() { return 2u8 }
+                name = "external"
+            }
+            "--secrets-file" => { path = val.clone() }
+            "--keychain-service" => { service = val.clone() }
+            "--keychain-account" => { account = val.clone() }
+            "--dial" => {
+                if !t3_phone_agent.ivr.valid_dial(val) { return 2u8 }
+                config.dial = val.clone()
+            }
+            "--timeout-sec" => {
+                let secs = try { std.num.parse_i64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+                if secs < 1i64 || secs > 1800i64 { return 2u8 }
+                config.timeout = secs
+            }
+            _ => { return 2u8 }
+        }
+        i = i+1u64
+    }
+    if !path.is_empty() && !service.is_empty() || service.is_empty() != account.is_empty() { return 2u8 }
+    if !path.is_empty() && !config.vault.load_from_file(path) { return 2u8 }
+    if !service.is_empty() && !config.vault.load_from_keychain(service,account) { return 2u8 }
+    if cmd == "mcp" { t3_phone_agent.mcp.serve(config); return 0u8 }
+    if cmd == "list-playbooks" { println_str(t3_phone_agent.mcp.list(config)); return 0u8 }
+    let .Some(pb) = config.select(name) else { return 2u8 }
+    let (ok,data) = t3_phone_agent.mcp.execute(config,pb,cmd == "dry-run")
+    println_str(data)
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, t3_phone_agent.macos.AudioSys } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let status = run_cli(args)
+        if status == 2u8 {
+            std.sys.Stdio.eprintln("Invalid arguments, playbook or secret binding")
+        }
+        status
+    }
+}

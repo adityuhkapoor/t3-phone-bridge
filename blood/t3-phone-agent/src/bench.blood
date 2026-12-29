@@ -1,0 +1,281 @@
+namespace t3_phone_agent.bench
+
+// Deterministic, offline fixtures. Levels are measured from the actual
+// samples before mixing. The 0.50 peak leaves headroom at 6 dB SNR.
+pub fn noise(pcm: Vec<u8>, ratio: f64, seed: u64) -> Vec<u8> {
+    let random: Vec<u8> = []
+    let n = pcm.len() / 2u64
+    let state = seed
+    let i = 0u64
+    while i < n {
+        state = (1664525u64 * state + 1013904223u64) % 4294967296u64
+        t3_phone_agent.dtmf_dsp.push_i16_le(mut random,(state / 65536u64).to_i32() - 32768i32)
+        i = i + 1u64
+    }
+    let gain = t3_phone_agent.dtmf_dsp.rms_pcm16(pcm) / (ratio * t3_phone_agent.dtmf_dsp.rms_pcm16(random))
+    let out: Vec<u8> = []
+    i = 0u64
+    while i < n {
+        let x = t3_phone_agent.dtmf_dsp.sample(pcm,i)
+        let y = t3_phone_agent.dtmf_dsp.sample(random,i)
+        t3_phone_agent.dtmf_dsp.push_i16_le(mut out,x + (gain * y.to_f64()).to_i64().to_i32())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn wave(a: f64, b: f64, gain: f64, harmonic: f64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 320u64 {
+        let t = t3_phone_agent.dtmf_dsp.TWO_PI * i.to_f64() / 8000.0
+        let x = t3_phone_agent.dtmf_dsp.sin_f64(a*t) + gain * t3_phone_agent.dtmf_dsp.sin_f64(b*t)
+            + harmonic * t3_phone_agent.dtmf_dsp.sin_f64(2.0*a*t)
+        t3_phone_agent.dtmf_dsp.push_i16_le(mut out,(10000.0*x).to_i64().to_i32())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn tones(ratio: f64) -> u64 {
+    let keys = "123A456B789C*0#D"
+    let i = 0u64
+    let hits = 0u64
+    while i < keys.len() {
+        let key = keys[i..(i+1u64)].clone()
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(key,8000u64,80u64,0u64,0.50)
+        if ratio > 0.0 { pcm = noise(pcm,ratio,i+1u64) }
+        if t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(pcm,8000u64) is .Some(c) && c == keys.byte(i) { hits = hits + 1u64 }
+        i = i + 1u64
+    }
+    hits
+}
+
+pub fn sequences() -> u64 {
+    let cases: Vec<str> = ["123A456B789C*0#D","11**00##","A07BCD","0#0*","123A456B789C*0#D","22AABB#*#","9876","09**#"]
+    let hits = 0u64
+    let i = 0u64
+    while i < cases.len() {
+        let width = if i < 4u64 { 100u64 } else { 83u64 }
+        let gap = if i < 4u64 { 60u64 } else { 53u64 }
+        let pcm = t3_phone_agent.dtmf_dsp.synthesize_sequence_pcm16(cases[i],8000u64,width,gap,0.50)
+        if i > 0u64 { pcm = noise(pcm,1.995262,i) }
+        if t3_phone_agent.dtmf_dsp.decode_sequence(pcm,8000u64) == cases[i] { hits = hits + 1u64 }
+        i = i + 1u64
+    }
+    hits
+}
+
+pub fn progress() -> (u64,u64) {
+    let cases: Vec<(f64,f64,str)> = [
+        (350.0,440.0,"dialtone"), (440.0,480.0,"ringback"), (480.0,620.0,"busy_reorder"),
+        (800.0,0.0,"voicemail_beep"), (943.0,0.0,"voicemail_beep"), (1000.0,0.0,"voicemail_beep"),
+        (1178.0,0.0,"voicemail_beep"), (1325.0,0.0,"voicemail_beep"), (1400.0,0.0,"voicemail_beep"),
+    ]
+    let hits = 0u64
+    let i = 0u64
+    while i < cases.len() {
+        let (a,b,expected) = cases[i]
+        if t3_phone_agent.dtmf_dsp.progress(wave(a,b,1.0,0.0),8000u64) == expected { hits = hits + 1u64 }
+        i = i + 1u64
+    }
+    let fp = 0u64
+    i = 0u64
+    while i < 64u64 {
+        let f = 95.0 + i.to_f64()*3.0
+        let voiced = wave(f,3.0*f,0.6,0.7)
+        let pcm = noise(voiced,if i % 2u64 == 0u64 { 1.5 } else { 5.0 },i)
+        let random: Vec<u8> = []
+        let seed = i+1u64
+        let j = 0u64
+        while j < 320u64 {
+            seed = (1664525u64 * seed + 1013904223u64) % 4294967296u64
+            t3_phone_agent.dtmf_dsp.push_i16_le(mut random,(seed / 262144u64).to_i32()-8192i32)
+            j = j+1u64
+        }
+        if t3_phone_agent.dtmf_dsp.progress(random,8000u64) != "none" ||
+            t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(random,8000u64).is_some() { fp = fp + 1u64 }
+        if t3_phone_agent.dtmf_dsp.progress(pcm,8000u64) != "none" ||
+            t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(pcm,8000u64).is_some() { fp = fp + 1u64 }
+        i = i + 1u64
+    }
+    (hits,fp)
+}
+
+// 10*log10(power ratio) via range reduction and the atanh series.
+priv fn db(ratio: f64) -> f64 {
+    let x = ratio
+    let result: f64 = 0.0
+    while x >= 2.0 { result = result + 3.01029995664; x = x / 2.0 }
+    let z = (x-1.0)/(x+1.0)
+    let p = z
+    let i = 1u64
+    while i <= 17u64 {
+        result = result + 8.685889638 * p / i.to_f64()
+        p = p*z*z
+        i = i + 2u64
+    }
+    (result*100.0).to_i64().to_f64() / 100.0
+}
+
+pub fn codec(alaw: bool) -> (u64,f64) {
+    let hits = 0u64
+    let i = 0u64
+    while i < 256u64 {
+        let x = t3_phone_agent.dtmf_dsp.g711_decode(i.to_u8(),alaw)
+        let code = t3_phone_agent.dtmf_dsp.g711_encode(x,alaw)
+        // Both signs of mu-law zero encode as positive zero.
+        if code == i.to_u8() || (!alaw && i == 127u64 && code == 255u8) { hits = hits+1u64 }
+        i = i+1u64
+    }
+    let energy: f64 = 0.0
+    let error: f64 = 0.0
+    let x = -32768i32
+    while x <= 32767i32 {
+        let y = t3_phone_agent.dtmf_dsp.g711_decode(t3_phone_agent.dtmf_dsp.g711_encode(x,alaw),alaw)
+        let e = (x-y).to_f64()
+        error = error + e*e
+        energy = energy + x.to_f64()*x.to_f64()
+        x = x+1i32
+    }
+    (hits,db(energy/error))
+}
+
+pub fn numbers() -> u64 {
+    let cases: Vec<(str,str)> = [
+        ("PIN is 1 2 3 4","1234"),("reference number zero one two three","0123"),
+        ("Your confirmation code is double five triple zero","55000"),("Pin: seven oh four six","7046"),
+        ("Confirmation 12-34-56","123456"),("Your PIN is twenty-one ninety nine","2199"),
+        ("Reference: ten eleven twelve","101112"),("pin thirteen fourteen fifteen","131415"),
+        ("pin sixteen seventeen eighteen nineteen","16171819"),("code twenty thirty forty","203040"),
+        ("PIN fifty sixty seventy","506070"),("Reference number eighty ninety","8090"),
+        ("code one hundred and one four","1014"),("PIN nine hundred ninety-nine eight","9998"),
+        ("Your code is six hundred, zero, nine","6009"),("Press 1. Reference: 0077","0077"),
+        ("pin 5 dash 6 dash 7 dash 8","5678"),("reference double 3 oh 9","3309"),
+        ("confirmation pin is 22 33 44.","223344"),("Passcode triple eight seven","8887"),
+        ("PIN 1357. Press 2 to continue.","1357"),("PIN is oh oh zero zero","0000"),
+        ("The reference number is 45 six seven","4567"),("Code two hundred and thirty four double five","23455"),
+        ("no numbers here",""),("shipping 1234",""),("press 1 for help",""),("PIN 12",""),
+    ]
+    let hits = 0u64
+    let i = 0u64
+    while i < cases.len() {
+        let (s,expected) = cases[i]
+        if (t3_phone_agent.ivr.extract_confirmation_digits(s) ?? "") == expected { hits = hits+1u64 }
+        i = i+1u64
+    }
+    hits
+}
+
+pub fn redaction() -> u64 {
+    let vocab: Vec<str> = ["zero","one","two","three","four","five","six","seven","eight","nine"]
+    let leaks = 0u64
+    let i = 0u64
+    while i < 100u64 {
+        let v = t3_phone_agent.vault.SecretVault.empty()
+        let parts: Vec<str> = []
+        let spoken: Vec<str> = []
+        let n = i*313u64 + 7u64
+        let j = 0u64
+        while j < 4u64 + i%6u64 {
+            n = (n*48271u64) % 2147483647u64
+            let d = n % 10u64
+            parts.push("${d}")
+            spoken.push(vocab[d].clone())
+            j = j+1u64
+        }
+        v.put("pin",std.text.join(parts,"-"))
+        let forms: Vec<str> = [std.text.join(parts,"-"),std.text.join(parts,""),std.text.join(parts," "),
+            std.text.join(parts," / "),std.text.join(spoken," "),std.text.join(spoken,", ")]
+        j = 0u64
+        while j < forms.len() {
+            let s = forms[j]
+            if t3_phone_agent.vault.redact_text(v,"echo ${s} end") != "[REDACTED]" { leaks = leaks+1u64 }
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+    leaks
+}
+
+pub fn stress() -> u64 {
+    let hits = 0u64
+    let v = t3_phone_agent.ivr.fixture()
+    let c = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let t = t3_phone_agent.ivr.builtin_transunion_freeze()
+    let a = t3_phone_agent.ivr.simulate(c,v,c.prompts)
+    let b = t3_phone_agent.ivr.simulate(t,v,t.prompts)
+    if a.status == "freeze_confirmed" && a.actions.len() == 8u64 && a.confirmed { hits = hits+1u64 }
+    if b.status == "freeze_confirmed" && b.actions.len() == 7u64 && b.confirmed { hits = hits+1u64 }
+    let raw = r#"{"name":"fixture","initialState":"one","rules":[
+        {"id":"first","state":"one","anyOf":"press","action":"dtmf","digits":"0","nextState":"two"},
+        {"id":"test","state":"two","anyOf":"done","action":"hangup"}
+    ]}"#
+    if t3_phone_agent.ivr.parse_playbook(raw) is .Some(p) && t3_phone_agent.ivr.simulate(p,v,["press","done"]).status == "completed" { hits = hits+1u64 }
+    let retry = t3_phone_agent.ivr.simulate(c,v,["did not understand","please repeat","for english"])
+    if retry.actions.len() == 3u64 && retry.state == "identity" { hits = hits+1u64 }
+    if t3_phone_agent.ivr.simulate(c,v,["please repeat","please repeat","please repeat"]).status == "loop_breaker" { hits = hits+1u64 }
+    let vad = t3_phone_agent.vad.Detector.new()
+    let _ = vad.feed(wave(200.0,600.0,0.5,0.5),8000u64)
+    if vad.barge_in() { hits = hits+1u64 }
+    let m = t3_phone_agent.ivr.Machine.new(c)
+    let _ = m.decide(c,v,"",0i64,0i64,t3_phone_agent.dtmf_dsp.progress(wave(1000.0,0.0,0.0,0.0),8000u64) == "voicemail_beep")
+    if m.status == "voicemail_detected" { hits = hits+1u64 }
+    if t3_phone_agent.ivr.simulate(c,v,["how may I help you"]).status == "human_handoff" { hits = hits+1u64 }
+    if t3_phone_agent.ivr.simulate(c,t3_phone_agent.vault.SecretVault.empty(),c.prompts).status == "missing_secret" { hits = hits+1u64 }
+    if t3_phone_agent.ivr.simulate(t,v,[""]).actions.len() == 1u64 { hits = hits+1u64 }
+    hits
+}
+
+priv fn latency() -> (u64,u64,u64,u64) needs { std.sys.Clock } {
+    let pb = t3_phone_agent.ivr.builtin_chexsystems_freeze()
+    let v = t3_phone_agent.ivr.fixture()
+    let vad = t3_phone_agent.vad.Detector.new()
+    let pcm = wave(770.0,1336.0,1.0,0.0)
+    let timings: Vec<u64> = []
+    let dsp = 0u64
+    let voice = 0u64
+    let fsm = 0u64
+    let i = 0u64
+    while i < 1000u64 {
+        let m = t3_phone_agent.ivr.Machine.new(pb)
+        let a = std.sys.Clock.now()
+        let key = t3_phone_agent.dtmf_dsp.decode_single_tone_pcm16(pcm,8000u64)
+        let tone = t3_phone_agent.dtmf_dsp.progress(pcm,8000u64)
+        let b = std.sys.Clock.now()
+        let active = vad.feed(pcm,8000u64)
+        let c = std.sys.Clock.now()
+        let idx = m.decide(pb,v,pb.prompts[0u64],4000i64,2000i64,tone == "voicemail_beep")
+        let d = std.sys.Clock.now()
+        if key.is_none() || !active || idx.is_none() { return (0u64,0u64,0u64,1000000u64) }
+        dsp = dsp + b-a
+        voice = voice + c-b
+        fsm = fsm + d-c
+        timings.push(d-a)
+        i = i+1u64
+    }
+    timings.sort()
+    (dsp/i,voice/i,fsm/i,timings[989u64])
+}
+
+pub fn run() -> (bool,str) needs { std.sys.Clock } {
+    let clean = tones(0.0)
+    let medium = tones(3.981071706)
+    let loud = tones(1.995262315)
+    let seq = sequences()
+    let (progress_hits,fp) = progress()
+    let (mu,mu_db) = codec(false)
+    let (a,a_db) = codec(true)
+    let parser = numbers()
+    let fsm = stress()
+    let leaks = redaction()
+    let (d,v,f,p99) = latency()
+    let ok = clean == 16u64 && medium == 16u64 && loud == 16u64 && seq == 8u64 && progress_hits == 9u64 && fp == 0u64
+        && mu == 256u64 && a == 256u64 && mu_db > 35.0 && a_db > 35.0 && parser == 28u64 && fsm == 10u64 && leaks == 0u64 && p99 < 1000000u64
+    let out = "{\"ok\":${ok},\"dtmf\":{\"clean\":${clean},\"12dB\":${medium},\"6dB\":${loud},\"perLevel\":16,\"sequences\":${seq},\"sequenceTotal\":8},"
+    out.push("\"progress\":{\"correct\":${progress_hits},\"total\":9,\"falsePositives\":${fp},\"negativeTotal\":128},")
+    out.push("\"g711\":{\"muLaw\":${mu},\"aLaw\":${a},\"codes\":256,\"muSnrDb\":${mu_db},\"aSnrDb\":${a_db}},")
+    out.push("\"parser\":${parser},\"parserTotal\":28,\"fsm\":${fsm},\"fsmTotal\":10,\"leaks\":${leaks},\"redactionTotal\":600,")
+    out.push("\"latencyUs\":{\"frames\":1000,\"frameMs\":40,\"dspMean\":${d.to_f64()/1000.0},\"vadMean\":${v.to_f64()/1000.0},\"fsmMean\":${f.to_f64()/1000.0},\"combinedP99\":${p99.to_f64()/1000.0}},\"sttLatencyMs\":null}")
+    (ok,out)
+}

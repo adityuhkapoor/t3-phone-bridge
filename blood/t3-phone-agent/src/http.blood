@@ -1,0 +1,242 @@
+namespace t3_phone_agent.http
+
+// Minimal pure-Blood HTTP/1.1 client for talking directly to t3-bridge-gateway
+// (127.0.0.1:8100 WDA / 127.0.0.1:8101 CTL). Zero external dependencies.
+
+pub struct Endpoint {
+    pub host: str,
+    pub port: u16,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_endpoint(raw: str, default_port: u16) -> Option<Endpoint> {
+    let s0 = raw.trim()
+    if s0.is_empty() { return .None }
+    let s1 = if s0.starts_with("http://") {
+        s0[7u64..s0.len()].clone()
+    } else if s0.starts_with("https://") {
+        return .None
+    } else {
+        s0.clone()
+    }
+    let slash_idx: Option<u64> = try { .Some(s1.find("/")?) } catch { std.NotFound { .. } => .None }
+    let s2 = match slash_idx {
+        .Some(idx) => s1[0u64..idx].clone(),
+        .None => s1,
+    }
+    if s2.is_empty() { return .None }
+    let colon_idx: Option<u64> = try { .Some(s2.find(":")?) } catch { std.NotFound { .. } => .None }
+    match colon_idx {
+        .Some(c) => {
+            let host = s2[0u64..c].clone()
+            let p_str = s2[(c + 1u64)..s2.len()].clone()
+            let p = try { std.num.parse_u64(p_str)? } catch {
+                std.Malformed { .. } => { return .None }
+                std.Overflow { .. } => { return .None }
+            }
+            if p == 0u64 || p > 65535u64 { return .None }
+            let nh = if host == "localhost" { "127.0.0.1" } else { host }
+            .Some(Endpoint { host: nh, port: p.to_u16() })
+        }
+        .None => {
+            let nh = if s2 == "localhost" { "127.0.0.1" } else { s2 }
+            .Some(Endpoint { host: nh, port: default_port })
+        }
+    }
+}
+
+priv fn wait_readable(raw_fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !reg_ok {
+            let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return false
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let n = try {
+            std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_status_code(hdr: str) -> u16 {
+    let sp1: Option<u64> = try { .Some(hdr.find(" ")?) } catch { std.NotFound { .. } => .None }
+    let .Some(i1) = sp1 else { return 0u16 }
+    let rest = hdr[(i1 + 1u64)..hdr.len()].clone()
+    if rest.len() < 3u64 { return 0u16 }
+    if !rest.is_char_boundary(3u64) { return 0u16 }
+    let code_s = rest[0u64..3u64].clone()
+    let v = try { std.num.parse_u64(code_s)? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    v.to_u16()
+}
+
+pub fn request(
+    ep: Endpoint,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // Only connect to the local bridge. Never silently downgrade TLS.
+    if ep.host != "127.0.0.1" || ep.port == 0u16 { return .None }
+    let host = if ep.host == "localhost" { "127.0.0.1" } else { ep.host }
+    let sa_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, ep.port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(sa) = sa_opt else { return .None }
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd_opt: Option<i32> = try {
+        let f = std.sys.Net.connect(sa, .Some(ts))?
+        .Some(std.os.into_raw(move f))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(raw_fd) = fd_opt else { return .None }
+
+    let body_bytes = std.bytes.of_str(body)
+    let req = std.bytes.Bytes.with_capacity(256u64 + body_bytes.len())
+    req.push_str("${method} ${path} HTTP/1.1\r\n")
+    req.push_str("Host: ${host}:${ep.port}\r\n")
+    req.push_str("Connection: close\r\n")
+    if body_bytes.len() > 0u64 || method == "POST" {
+        req.push_str("Content-Type: application/json\r\n")
+        req.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len() > 0u64 {
+        req.push_str(body)
+    }
+
+    let sf = std.os.from_raw(raw_fd)
+    let write_ok = try {
+        std.sys.Net.send(sf, req.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move sf)
+    if !write_ok {
+        let cf = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move cf)
+        return .None
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let expected: Option<u64> = .None
+    let complete = false
+    while resp_buf.len() <= 4_194_304u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64 + 1u64
+        if !wait_readable(raw_fd, rem_ms) { break }
+        let rf = std.os.from_raw(raw_fd)
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(rf, mut resp_buf, 65536u64)?
+            n.to_i64()
+        } catch {
+            std.sys.IoError { .. } => -1i64
+        }
+        let _ = std.os.into_raw(move rf)
+        if got <= 0i64 { complete = got == 0i64 && expected.is_none(); break }
+        // One connection per operation. Finish on Content-Length, even if
+        // the gateway keeps its end open. Never replay a partial mutation.
+        if expected.is_none() {
+            if find_header_end(resp_buf.view_of()) is .Some(end) {
+                let header = try { std.text.from_utf8_slice(resp_buf.view_of()[0u64..end])? } catch { std.Malformed { .. } => { break } }
+                let lines = ascii_lower(header).lines()
+                let k = 0u64
+                while k < lines.len() {
+                    let line = lines[k]
+                    if line.starts_with("content-length:") {
+                        let size = try { std.num.parse_u64(line[15u64..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 4194305u64 }
+                        if size > 4194304u64 || expected.is_some() { expected = .Some(4194305u64); break }
+                        expected = .Some(end + 4u64 + size)
+                    }
+                    if line.starts_with("transfer-encoding:") { expected = .Some(4194305u64); break }
+                    k = k + 1u64
+                }
+            } else if resp_buf.len() > 16384u64 { break }
+        }
+        if expected is .Some(size) && resp_buf.len() >= size { complete = resp_buf.len() == size; break }
+    }
+    let cf2 = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move cf2)
+
+    let raw_v = resp_buf.view_of()
+    let .Some(hend) = find_header_end(raw_v) else { return .None }
+    let hdr_b = std.bytes.Bytes.with_capacity(hend)
+    let i: u64 = 0u64
+    while i < hend {
+        hdr_b.push_byte(raw_v[i])
+        i = i + 1u64
+    }
+    let hdr_str = try { hdr_b.to_str()? } catch { std.Malformed { .. } => { return .None } }
+    let status = parse_status_code(hdr_str)
+
+    if status == 423u16 { return .Some(HttpResponse { status: status, body: "" }) }
+    if !complete { return .None }
+    let bstart = hend + 4u64
+    let body_b = std.bytes.Bytes.with_capacity(if raw_v.len > bstart { raw_v.len - bstart } else { 0u64 })
+    let j = bstart
+    while j < raw_v.len {
+        body_b.push_byte(raw_v[j])
+        j = j + 1u64
+    }
+    let body_str = try { body_b.to_str()? } catch { std.Malformed { .. } => { return .None } }
+    .Some(HttpResponse { status: status, body: body_str })
+}

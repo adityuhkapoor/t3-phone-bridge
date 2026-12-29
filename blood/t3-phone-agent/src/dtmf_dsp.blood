@@ -1,0 +1,364 @@
+namespace t3_phone_agent.dtmf_dsp
+
+// Pure-Blood ITU-T Q.23 DTMF dual-tone synthesizer, Goertzel frequency decoder,
+// and RMS voice-activity detector. Zero external libraries.
+
+pub const TWO_PI: f64 = 6.283185307179586
+pub const PI: f64 = 3.141592653589793
+
+// Fast Taylor-series sin/cos reduced to [-pi, pi] (pure Blood, no libc math needed)
+pub fn sin_f64(x_in: f64) -> f64 {
+    let turns = (x_in / TWO_PI).to_i64().to_f64()
+    let x = x_in - turns * TWO_PI
+    if x > PI {
+        x = x - TWO_PI
+    } else if x < -PI {
+        x = x + TWO_PI
+    }
+    // Fold into [-pi/2, pi/2] for high accuracy
+    let half_pi = PI * 0.5
+    if x > half_pi {
+        x = PI - x
+    } else if x < -half_pi {
+        x = -PI - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    let x11 = x9 * x2
+    x - (x3 / 6.0) + (x5 / 120.0) - (x7 / 5040.0) + (x9 / 362880.0) - (x11 / 39916800.0)
+}
+
+pub fn cos_f64(x: f64) -> f64 {
+    sin_f64(x + PI * 0.5)
+}
+
+pub fn dtmf_freqs(ch: u8) -> Option<(f64, f64)> {
+    match ch {
+        49u8 => .Some((697.0, 1209.0)), // '1'
+        50u8 => .Some((697.0, 1336.0)), // '2'
+        51u8 => .Some((697.0, 1477.0)), // '3'
+        65u8 | 97u8 => .Some((697.0, 1633.0)), // 'A'
+        52u8 => .Some((770.0, 1209.0)), // '4'
+        53u8 => .Some((770.0, 1336.0)), // '5'
+        54u8 => .Some((770.0, 1477.0)), // '6'
+        66u8 | 98u8 => .Some((770.0, 1633.0)), // 'B'
+        55u8 => .Some((852.0, 1209.0)), // '7'
+        56u8 => .Some((852.0, 1336.0)), // '8'
+        57u8 => .Some((852.0, 1477.0)), // '9'
+        67u8 | 99u8 => .Some((852.0, 1633.0)), // 'C'
+        42u8 => .Some((941.0, 1209.0)), // '*'
+        48u8 => .Some((941.0, 1336.0)), // '0'
+        35u8 => .Some((941.0, 1477.0)), // '#'
+        68u8 | 100u8 => .Some((941.0, 1633.0)), // 'D'
+        _ => .None,
+    }
+}
+
+pub fn normalize_digits(raw: str) -> Result<str, str> {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let has_tone = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 45u8 || b == 9u8 || b == 40u8 || b == 41u8 {
+            // Skip spaces, hyphens, tabs, parens.
+        } else if dtmf_freqs(b).is_some() {
+            out.push_byte(b)
+            has_tone = true
+        } else if b == 44u8 || b == 119u8 || b == 87u8 {
+            // ',' / 'w' / 'W' pause
+            out.push_byte(b)
+        } else {
+            return Result<str, str>.Err("invalid DTMF character")
+        }
+        i = i + 1u64
+    }
+    if !has_tone {
+        return Result<str, str>.Err("empty DTMF sequence")
+    }
+    let clean = try { out.to_str()? } catch { std.Malformed { .. } => { return Result<str, str>.Err("utf8 error") } }
+    Result<str, str>.Ok(clean)
+}
+
+pub fn push_i16_le(mut out: Vec<u8>, sample: i32) {
+    let clamped = if sample < -32767i32 { -32767i32 } else if sample > 32767i32 { 32767i32 } else { sample }
+    let u = if clamped < 0i32 { (65536i32 + clamped).to_u64() } else { clamped.to_u64() }
+    out.push((u % 256u64).to_u8())
+    out.push(((u / 256u64) % 256u64).to_u8())
+}
+
+/// Synthesizes a sequence of DTMF tones into mono 16-bit signed little-endian PCM.
+pub fn synthesize_sequence_pcm16(
+    digits: str,
+    sample_rate: u64,
+    tone_ms: u64,
+    gap_ms: u64,
+    amplitude: f64,
+) -> Vec<u8> {
+    let sr = if sample_rate == 0u64 { 16000u64 } else { sample_rate }
+    let sr_f = sr.to_f64()
+    let tone_samples = (sr * tone_ms) / 1000u64
+    let gap_samples = (sr * gap_ms) / 1000u64
+    let ramp_samples = (sr * 5u64) / 1000u64
+    let dbytes = std.bytes.of_str(digits)
+    let out: Vec<u8> = Vec.with_capacity(dbytes.len() * (tone_samples + gap_samples) * 2u64)
+
+    let di: u64 = 0u64
+    while di < dbytes.len() {
+        let ch = dbytes[di]
+        if ch == 44u8 || ch == 87u8 {
+            let pause_n = sr // 1000ms
+            let k: u64 = 0u64
+            while k < pause_n {
+                push_i16_le(mut out, 0i32)
+                k = k + 1u64
+            }
+        } else if ch == 119u8 {
+            let pause_n = sr / 2u64 // 500ms
+            let k: u64 = 0u64
+            while k < pause_n {
+                push_i16_le(mut out, 0i32)
+                k = k + 1u64
+            }
+        } else if dtmf_freqs(ch) is .Some((f_lo, f_hi)) {
+            let n: u64 = 0u64
+            while n < tone_samples {
+                let t = n.to_f64() / sr_f
+                let env = if ramp_samples > 0u64 && n < ramp_samples {
+                    n.to_f64() / ramp_samples.to_f64()
+                } else if ramp_samples > 0u64 && n + ramp_samples > tone_samples {
+                    (tone_samples - n).to_f64() / ramp_samples.to_f64()
+                } else {
+                    1.0
+                }
+                let sig = 0.5 * (sin_f64(TWO_PI * f_lo * t) + sin_f64(TWO_PI * f_hi * t))
+                let s16 = (sig * env * amplitude * 32767.0).to_i64().to_i32()
+                push_i16_le(mut out, s16)
+                n = n + 1u64
+            }
+            if di + 1u64 < dbytes.len() {
+                let g: u64 = 0u64
+                while g < gap_samples {
+                    push_i16_le(mut out, 0i32)
+                    g = g + 1u64
+                }
+            }
+        }
+        di = di + 1u64
+    }
+    out
+}
+
+/// Computes Goertzel DFT power at `target_hz` on a mono i16 little-endian PCM slice.
+pub fn goertzel_power(pcm16: Vec<u8>, sample_rate: u64, target_hz: f64) -> f64 {
+    let n = pcm16.len() / 2u64
+    if n == 0u64 || sample_rate == 0u64 {
+        return 0.0
+    }
+    let omega = TWO_PI * target_hz / sample_rate.to_f64()
+    let coeff = 2.0 * cos_f64(omega)
+    let q0 = 0.0
+    let q1 = 0.0
+    let q2 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let lo = pcm16[i * 2u64].to_i64()
+        let hi = pcm16[i * 2u64 + 1u64].to_i64()
+        let raw = lo + hi * 256i64
+        let signed = if raw >= 32768i64 { raw - 65536i64 } else { raw }
+        let x = signed.to_f64() / 32768.0
+        q0 = coeff * q1 - q2 + x
+        q2 = q1
+        q1 = q0
+        i = i + 1u64
+    }
+    (q1 * q1) + (q2 * q2) - (q1 * q2 * coeff)
+}
+
+/// Decodes a single DTMF tone buffer using 8 Goertzel bins (4 low + 4 high).
+pub fn decode_single_tone_pcm16(pcm16: Vec<u8>, sample_rate: u64) -> Option<u8> {
+    let lo_freqs: [f64; 4] = [697.0, 770.0, 852.0, 941.0]
+    let hi_freqs: [f64; 4] = [1209.0, 1336.0, 1477.0, 1633.0]
+    let best_lo_idx: u64 = 0u64
+    let alt_lo = 0.0
+    let best_lo_p = 0.0
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p = goertzel_power(pcm16, sample_rate, lo_freqs[i])
+        if p > best_lo_p {
+            alt_lo = best_lo_p
+            best_lo_p = p
+            best_lo_idx = i
+        } else if p > alt_lo { alt_lo = p }
+        i = i + 1u64
+    }
+    let best_hi_idx: u64 = 0u64
+    let alt_hi = 0.0
+    let best_hi_p = 0.0
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let p = goertzel_power(pcm16, sample_rate, hi_freqs[j])
+        if p > best_hi_p {
+            alt_hi = best_hi_p
+            best_hi_p = p
+            best_hi_idx = j
+        } else if p > alt_hi { alt_hi = p }
+        j = j + 1u64
+    }
+    // Require dominance within each group, -8..+4 dB twist and a
+    // concentrated spectrum. Reject a strong second harmonic of either peak.
+    let n = (pcm16.len() / 2u64).to_f64()
+    let level = rms_pcm16(pcm16)
+    if n < sample_rate.to_f64() * 0.019 || level < 0.008
+        || best_lo_p <= 4.0 * alt_lo || best_hi_p <= 4.0 * alt_hi
+        || best_lo_p > 6.31 * best_hi_p || best_hi_p > 2.52 * best_lo_p
+        || 2.0 * (best_lo_p + best_hi_p) < 0.53 * level * level * n * n
+        || goertzel_power(pcm16, sample_rate, lo_freqs[best_lo_idx] * 2.0) > 0.2 * best_lo_p
+        || goertzel_power(pcm16, sample_rate, hi_freqs[best_hi_idx] * 2.0) > 0.2 * best_hi_p {
+        return .None
+    }
+    let grid: [[u8; 4]; 4] = [
+        [49u8, 50u8, 51u8, 65u8], // 1 2 3 A
+        [52u8, 53u8, 54u8, 66u8], // 4 5 6 B
+        [55u8, 56u8, 57u8, 67u8], // 7 8 9 C
+        [42u8, 48u8, 35u8, 68u8], // * 0 # D
+    ]
+    .Some(grid[best_lo_idx][best_hi_idx])
+}
+
+/// Computes normalized RMS energy [0.0..1.0] of mono i16 PCM for Voice Activity Detection.
+pub fn rms_pcm16(pcm16: Vec<u8>) -> f64 {
+    let n = pcm16.len() / 2u64
+    if n == 0u64 {
+        return 0.0
+    }
+    let sum_sq = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let lo = pcm16[i * 2u64].to_i64()
+        let hi = pcm16[i * 2u64 + 1u64].to_i64()
+        let raw = lo + hi * 256i64
+        let signed = if raw >= 32768i64 { raw - 65536i64 } else { raw }
+        let x = signed.to_f64() / 32768.0
+        sum_sq = sum_sq + x * x
+        i = i + 1u64
+    }
+    let mean = sum_sq / n.to_f64()
+    if mean <= 0.0 {
+        return 0.0
+    }
+    // Newton-Raphson sqrt in pure Blood
+    let g = mean
+    if g < 1.0 { g = 1.0 }
+    let it: u64 = 0u64
+    while it < 16u64 {
+        g = 0.5 * (g + mean / g)
+        it = it + 1u64
+    }
+    g
+}
+
+pub fn sample(pcm: Vec<u8>, i: u64) -> i32 {
+    let raw = pcm[i * 2u64].to_i32() + 256i32 * pcm[i * 2u64 + 1u64].to_i32()
+    if raw >= 32768i32 { raw - 65536i32 } else { raw }
+}
+
+// Two consecutive 20 ms windows to assert a digit, two quiet windows
+// to release it. A single bad window cannot split a sustained tone.
+pub fn decode_sequence(pcm: Vec<u8>, rate: u64) -> str {
+    let width = (rate / 50u64) * 2u64
+    if width == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let pos = 0u64
+    let prev = 0u8
+    let held = 0u8
+    while pos + width <= pcm.len() {
+        let frame: Vec<u8> = Vec.with_capacity(width)
+        let end = pos + width
+        while pos < end {
+            frame.push(pcm[pos])
+            pos = pos + 1u64
+        }
+        let key = decode_single_tone_pcm16(frame, rate) ?? 0u8
+        if key == prev && key != held {
+            held = key
+            if key != 0u8 { out.push_byte(key) }
+        }
+        prev = key
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { return "" } }
+}
+
+priv fn pair(a: f64, b: f64, total: f64) -> bool {
+    a > 0.16 * total && b > 0.16 * total && a + b > 0.74 * total
+}
+
+// US progress frequencies. Busy and reorder share a frequency pair,
+// so distinguishing them requires cadence outside a single frame.
+pub fn progress(pcm: Vec<u8>, rate: u64) -> str {
+    let n = pcm.len() / 2u64
+    if rate < 4000u64 || n * 1000u64 < rate * 35u64 { return "none" }
+    let level = rms_pcm16(pcm)
+    if level < 0.008 { return "none" }
+    let total = 0.5 * level * level * n.to_f64() * n.to_f64()
+    let a = goertzel_power(pcm, rate, 350.0)
+    let b = goertzel_power(pcm, rate, 440.0)
+    let c = goertzel_power(pcm, rate, 480.0)
+    let d = goertzel_power(pcm, rate, 620.0)
+    if pair(a,b,total) { return "dialtone" }
+    if pair(b,c,total) { return "ringback" }
+    if pair(c,d,total) { return "busy_reorder" }
+    // Estimate a single sinusoid from positive zero crossings,
+    // then verify its actual energy. This also covers off-bin beeps.
+    let cross = 0u64
+    let i = 1u64
+    while i < n {
+        if sample(pcm, i - 1u64) < 0i32 && sample(pcm, i) >= 0i32 { cross = cross + 1u64 }
+        i = i + 1u64
+    }
+    let bin = rate.to_f64() / n.to_f64()
+    let hz = cross.to_f64() * bin
+    if hz + bin < 800.0 || hz - bin > 1400.0 { return "none" }
+    let f = hz - bin
+    while f <= hz + bin {
+        let target = if f < 800.0 { 800.0 } else if f > 1400.0 { 1400.0 } else { f }
+        if goertzel_power(pcm, rate, target) > 0.86 * total { return "voicemail_beep" }
+        f = f + bin * 0.125
+    }
+    "none"
+}
+
+// G.711 companding of signed linear PCM. Clamp before taking the
+// magnitude so the most negative PCM16 sample is representable.
+pub fn g711_encode(input: i32, alaw: bool) -> u8 {
+    let x = if input < -32768i32 { -32768i32 } else if input > 32767i32 { 32767i32 } else { input }
+    let mag = if x < 0i32 { -x } else { x }
+    let mask = if alaw { 85i32 } else { 127i32 }
+    if x >= 0i32 { mask = mask + 128i32 }
+    if alaw {
+        if x < 0i32 { mag = mag - 1i32 }
+    } else {
+        mag = mag + 132i32
+        if mag > 32767i32 { mag = 32767i32 }
+    }
+    let seg = 0i32
+    while mag >= 256i32 { seg = seg + 1i32; mag = mag / 2i32 }
+    let mant = if alaw && seg == 0i32 { mag / 16i32 } else { (mag / 8i32) % 16i32 }
+    ((seg * 16i32 + mant) ^ mask).to_u8()
+}
+
+pub fn g711_decode(code: u8, alaw: bool) -> i32 {
+    let bits = code.to_i32() ^ (if alaw { 85i32 } else { 127i32 })
+    let seg = (bits / 16i32) % 8i32
+    let m = bits % 16i32
+    let mag = if alaw {
+        if seg == 0i32 { m * 16i32 + 8i32 } else { (m * 16i32 + 264i32) << (seg - 1i32) }
+    } else {
+        ((m * 8i32 + 132i32) << seg) - 132i32
+    }
+    if bits >= 128i32 { mag } else { -mag }
+}
