@@ -28,20 +28,25 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_act",
-    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG. Prefer tap_and_type or phone_batch to minimize turns; coordinates are in iOS points (from pts).",
+    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Prefer programmatic fast paths to save turns: open_url deep links instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens. Coordinates are in iOS points (from pts).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "wait", "wait_settled"]
+          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "open_url", "scroll_to", "set_clipboard", "get_clipboard", "wait", "wait_settled"]
         },
         "x": {"type": "number"},
         "y": {"type": "number"},
         "ref": {"type": "string", "description": "Element ref from phone_observe (e.g. e3)"},
-        "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type"},
-        "text": {"type": "string", "description": "Text to type for op='keys' or op='tap_and_type'"},
+        "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type/scroll_to"},
+        "text": {"type": "string", "description": "Text to type for op='keys'/'tap_and_type' or clipboard value for op='set_clipboard' (empty string clears)"},
+        "url": {"type": "string", "description": "URL or iOS deep link for op='open_url' (e.g. App-prefs:ACCESSIBILITY&path=TOUCH/BACK_TAP, shortcuts://run-shortcut?name=..., https://...)"},
+        "direction": {"type": "string", "enum": ["down", "up", "left", "right"], "description": "Scroll direction for op='scroll_to' (default down)"},
+        "maxSwipes": {"type": "integer", "description": "Max swipes for op='scroll_to' (1..20, default 8)"},
+        "tap": {"type": "boolean", "description": "Tap the matched element immediately in op='scroll_to' (default false)"},
+        "stepSettleMs": {"type": "integer", "description": "Per-swipe settle in ms for op='scroll_to' (50..1500, default 180)"},
         "submit": {"type": "boolean", "description": "Press Return/submit after typing for tap_and_type/keys (default false)"},
         "delayMs": {"type": "integer", "description": "Delay in ms between tap and typing for tap_and_type (default 80)"},
         "minMs": {"type": "integer", "description": "Minimum wait in ms for wait_settled (default 80)"},
@@ -52,12 +57,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "toY": {"type": "number"},
         "duration": {"type": "number", "description": "Seconds for swipe/long_press/tap"},
         "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown)"},
-        "bundleId": {"type": "string", "description": "App bundle ID for launch/activate"},
+        "bundleId": {"type": "string", "description": "App bundle ID for launch/activate or optional target for open_url"},
         "ms": {"type": "integer", "description": "Milliseconds for op='wait'"},
         "observe": {
           "type": "string",
           "enum": ["auto", "vision", "elements", "both", "none"],
-          "description": "Post-action observation mode (default auto; use 'elements' for 0 vision tokens on native screens)"
+          "description": "Post-action observation mode (default auto; use 'elements' for 0 vision tokens on native UIKit screens)"
         },
         "maxDim": {"type": "integer", "description": "Default 480"},
         "quality": {"type": "number", "description": "Default 0.55"},
@@ -67,7 +72,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_batch",
-    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG. Prefer phone_batch and tap_and_type to minimize turns.",
+    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Prefer programmatic fast paths to save turns: open_url deep links instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
@@ -75,7 +80,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "steps": {
           "type": "array",
           "items": {"type": "object"},
-          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, launch, activate, wait, wait_settled; supports submit, delayMs, minMs, maxMs)."
+          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, launch, activate, open_url, scroll_to, set_clipboard, get_clipboard, wait, wait_settled; supports url, direction, maxSwipes, tap, step-level settleMs, submit, delayMs, minMs, maxMs)."
         },
         "observe": {
           "type": "string",
