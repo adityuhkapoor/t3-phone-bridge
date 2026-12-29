@@ -14,6 +14,7 @@ priv const CTRL_VIDEO_COOLDOWN_NS: u64 = 600_000_000u64
 pub struct WssOnceOutcome {
     pub stop: bool,
     pub net_triggered: bool,
+    pub reason: str,
 }
 
 priv enum WsTransport {
@@ -521,16 +522,27 @@ priv fn wait_auth_expired(
     Shared.with_mutex(metrics) { mut m =>
         m.auth_expired = false
         m.last_error = ""
+        if !stopped {
+            m.last_wake_reason = "auth_refresh"
+        }
     }
     notify_status_changed()
-    WssOnceOutcome { stop: stopped, net_triggered: !stopped }
+    WssOnceOutcome { stop: stopped, net_triggered: !stopped, reason: if stopped { "cancelled" } else { "auth_refresh" } }
 }
 
 priv fn make_hello_from_metrics(metrics: Shared<Mutex<MetricsData>>) -> str {
-    let (wda_ready, wda_auth, transport, paused, locked) = Shared.with_mutex(metrics) { mut m =>
-        (m.wda_ready, m.wda_authorized, m.transport.clone(), m.paused, m.locked)
+    let (wda_ready, wda_auth, transport, paused, locked, reconnect_count, wake_reason) = Shared.with_mutex(metrics) { mut m =>
+        (
+            m.wda_ready,
+            m.wda_authorized,
+            m.transport.clone(),
+            m.paused,
+            m.locked,
+            m.reconnect_count,
+            m.last_wake_reason.clone(),
+        )
     }
-    encode_hello_json(wda_ready, wda_auth, transport, paused, locked)
+    encode_hello_with_meta_json(wda_ready, wda_auth, transport, paused, locked, reconnect_count, wake_reason)
 }
 
 priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -594,7 +606,7 @@ pub fn run_wss_once(
         .Ok(u) => u,
         .Err(e) => {
             Shared.with_mutex(metrics) { mut m => m.last_error = e }
-            return WssOnceOutcome { stop: false, net_triggered: false }
+            return WssOnceOutcome { stop: false, net_triggered: false, reason: "invalid_url" }
         },
     }
 
@@ -602,7 +614,7 @@ pub fn run_wss_once(
         .Ok(a) => a,
         .Err(e) => {
             Shared.with_mutex(metrics) { mut m => m.last_error = "WSS connect failed: ${e}" }
-            return WssOnceOutcome { stop: false, net_triggered: false }
+            return WssOnceOutcome { stop: false, net_triggered: false, reason: "dns_error" }
         },
     }
 
@@ -618,11 +630,11 @@ pub fn run_wss_once(
     ) {
         DialOutcome.Connected { fd: f } => f,
         DialOutcome.Interrupted { cancelled } => {
-            return WssOnceOutcome { stop: cancelled, net_triggered: !cancelled }
+            return WssOnceOutcome { stop: cancelled, net_triggered: !cancelled, reason: if cancelled { "cancelled" } else { "net_switch" } }
         },
         DialOutcome.Failed { err } => {
             Shared.with_mutex(metrics) { mut m => m.last_error = "WSS connect failed: ${err}" }
-            return WssOnceOutcome { stop: false, net_triggered: false }
+            return WssOnceOutcome { stop: false, net_triggered: false, reason: "connect_failed" }
         },
     }
 
@@ -632,12 +644,13 @@ pub fn run_wss_once(
             .Ok(stream) => WsTransport.Tls { stream: move stream },
             .Err(e) => {
                 if e == "net_changed" {
-                    return WssOnceOutcome { stop: false, net_triggered: true }
+                    return WssOnceOutcome { stop: false, net_triggered: true, reason: "net_switch" }
                 }
                 if e != "cancelled" {
                     Shared.with_mutex(metrics) { mut m => m.last_error = "WSS connect failed: ${e}" }
                 }
-                return WssOnceOutcome { stop: session_is_cancelled(session), net_triggered: false }
+                let stopped = session_is_cancelled(session)
+                return WssOnceOutcome { stop: stopped, net_triggered: false, reason: if stopped { "cancelled" } else { "tls_error" } }
             },
         }
     } else {
@@ -671,7 +684,7 @@ pub fn run_wss_once(
         .Err(e) => {
             transport_close(move transport)
             Shared.with_mutex(metrics) { mut m => m.last_error = e }
-            return WssOnceOutcome { stop: false, net_triggered: false }
+            return WssOnceOutcome { stop: false, net_triggered: false, reason: "ws_build_error" }
         },
     }
 
@@ -683,7 +696,7 @@ pub fn run_wss_once(
     let .Some(poller) = poller_opt else {
         transport_close(move transport)
         Shared.with_mutex(metrics) { mut m => m.last_error = "poll open failed" }
-        return WssOnceOutcome { stop: false, net_triggered: false }
+        return WssOnceOutcome { stop: false, net_triggered: false, reason: "poll_error" }
     }
 
     poll_watch(mut poller, wake_rd_fd, 1u64, std.sys.Interest.of(.Readable))
@@ -800,7 +813,7 @@ pub fn run_wss_once(
     if phase1_net_changed {
         let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
         transport_close(move transport)
-        return WssOnceOutcome { stop: false, net_triggered: true }
+        return WssOnceOutcome { stop: false, net_triggered: true, reason: "net_switch" }
     }
     if !opened {
         let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
@@ -808,11 +821,23 @@ pub fn run_wss_once(
         if !handshake_err.is_empty() && handshake_err != "cancelled" {
             Shared.with_mutex(metrics) { mut m => m.last_error = handshake_err }
         }
-        return WssOnceOutcome { stop: session_is_cancelled(session), net_triggered: false }
+        let stopped = session_is_cancelled(session)
+        return WssOnceOutcome { stop: stopped, net_triggered: false, reason: if stopped { "cancelled" } else { "upgrade_failed" } }
     }
 
     // ---- Phase 2: Connected Steady-State kqueue Loop ----
+    let now0 = std.sys.Clock.now()
     Shared.with_mutex(metrics) { mut m =>
+        if m.reconnect_count > 0u64 {
+            if m.last_disconnect_ns is .Some(disc_ns) {
+                if now0 >= disc_ns {
+                    m.last_wake_recovery_ms = (now0 - disc_ns) / 1_000_000u64
+                }
+            }
+            if m.last_wake_reason.is_empty() && !m.last_disconnect_reason.is_empty() {
+                m.last_wake_reason = m.last_disconnect_reason.clone()
+            }
+        }
         m.ws_connected = true
         m.state = "connected"
         m.last_error = ""
@@ -828,7 +853,6 @@ pub fn run_wss_once(
         _ => 0u8,
     }
 
-    let now0 = std.sys.Clock.now()
     let last_rx_ns = now0
     let next_ping_ns = now0 + PING_INTERVAL_MS * 1_000_000u64
     let net_probe_deadline_ns: Option<u64> = .None
@@ -841,6 +865,7 @@ pub fn run_wss_once(
     let seen_promo_gen = Shared.with_mutex(session) { mut s => s.promo_gen }
     let remote_stop = false
     let net_triggered = false
+    let disconnect_reason: str = ""
     let alive = true
 
     // Process any extra events that piggybacked in the upgrade read buffer (skip Opened)
@@ -879,7 +904,10 @@ pub fn run_wss_once(
                     GatewayMsg.Unknown => (),
                 }
             },
-            http.WsEvent.Closed(_) => { alive = false },
+            http.WsEvent.Closed(_) => {
+                disconnect_reason = "ws_closed"
+                alive = false
+            },
             _ => (),
         }
         pre_i = pre_i + 1u64
@@ -899,6 +927,7 @@ pub fn run_wss_once(
         }
         if cur_jwt_gen != start_jwt_gen {
             net_triggered = true
+            disconnect_reason = "jwt_refresh"
             break
         }
         if cur_promo_gen != seen_promo_gen {
@@ -908,7 +937,7 @@ pub fn run_wss_once(
         }
         if cur_net_gen != seen_net_gen {
             seen_net_gen = cur_net_gen
-            // Immediate active probe on Wi-Fi <-> 5G transition
+            // Immediate active probe on Wi-Fi <-> 5G transition or wake/unlock
             let ts = wall_now_ms()
             let ping_ok = try {
                 ws.send_ping(b"", random_mask())?
@@ -919,18 +948,20 @@ pub fn run_wss_once(
             }
             if !ping_ok {
                 net_triggered = true
+                disconnect_reason = "net_switch"
                 break
             }
             net_probe_deadline_ns = .Some(now + NET_CHANGE_PROBE_TIMEOUT_MS * 1_000_000u64)
         }
 
-        // 2. Check timers (net probe deadline, dead timeout, 45s idle ping)
+        // 2. Check timers (net probe deadline, dead timeout, 20s idle WS Ping)
         if net_probe_deadline_ns is .Some(dl) {
             if now >= dl {
                 Shared.with_mutex(metrics) { mut m =>
                     m.last_error = "Network path switched (immediate reconnect)"
                 }
                 net_triggered = true
+                disconnect_reason = "net_switch"
                 break
             }
         }
@@ -939,6 +970,7 @@ pub fn run_wss_once(
             Shared.with_mutex(metrics) { mut m =>
                 m.last_error = "WSS pong timeout (zombie socket killed)"
             }
+            disconnect_reason = "pong_timeout"
             break
         }
         let streaming_active = match last_video_sent_ns {
@@ -963,6 +995,7 @@ pub fn run_wss_once(
                 _ => false,
             }
             if !ok_ping {
+                disconnect_reason = "write_error"
                 break
             }
             next_ping_ns = now + cur_ping_interval_ns
@@ -1032,6 +1065,7 @@ pub fn run_wss_once(
         let (t_fl1, fl1_ok) = flush_ws_tx_nb(move transport, mut ws)
         transport = move t_fl1
         if !fl1_ok {
+            disconnect_reason = "write_error"
             break
         }
 
@@ -1094,11 +1128,13 @@ pub fn run_wss_once(
                 _ => false,
             }
             if !ok_f {
+                disconnect_reason = "write_error"
                 break
             }
             let (t_fl2, fl2_ok) = flush_ws_tx_nb(move transport, mut ws)
             transport = move t_fl2
             if !fl2_ok {
+                disconnect_reason = "write_error"
                 break
             }
             let fps_u64 = if cur_ap.target_fps == 0u32 { 1u64 } else { cur_ap.target_fps.to_u64() }
@@ -1179,6 +1215,7 @@ pub fn run_wss_once(
             let (t_w, w_ok) = flush_ws_tx_nb(move transport, mut ws)
             transport = move t_w
             if !w_ok {
+                disconnect_reason = "write_error"
                 break
             }
         }
@@ -1191,7 +1228,13 @@ pub fn run_wss_once(
                 if rcode == -1i64 {
                     break // WouldBlock
                 }
-                if rcode <= 0i64 {
+                if rcode == 0i64 {
+                    disconnect_reason = "read_eof"
+                    alive = false
+                    break
+                }
+                if rcode < 0i64 {
+                    disconnect_reason = "read_error"
                     alive = false
                     break
                 }
@@ -1203,6 +1246,7 @@ pub fn run_wss_once(
                     _ => false,
                 }
                 if !recv_ok {
+                    disconnect_reason = "protocol_error"
                     alive = false
                     break
                 }
@@ -1222,9 +1266,6 @@ pub fn run_wss_once(
                         },
                         http.WsEvent.Message(http.WsMessage.Text(txt)) => {
                             last_rx_ns = rx_now
-                            if !streaming_active {
-                                next_ping_ns = rx_now + cur_ping_interval_ns
-                            }
                             net_probe_deadline_ns = .None
                             match parse_gateway_msg(txt) {
                                 GatewayMsg.AgentState { activity } => {
@@ -1266,6 +1307,7 @@ pub fn run_wss_once(
                             }
                         },
                         http.WsEvent.Closed(_) => {
+                            disconnect_reason = "ws_closed"
                             alive = false
                             break
                         },
@@ -1288,13 +1330,36 @@ pub fn run_wss_once(
     let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     transport_close(move t_end)
 
+    let disc_now_ns = std.sys.Clock.now()
+    let eff_reason = if !disconnect_reason.is_empty() {
+        disconnect_reason.clone()
+    } else if remote_stop {
+        "stopped"
+    } else {
+        "read_eof"
+    }
     Shared.with_mutex(metrics) { mut m =>
         m.ws_connected = false
+        if !remote_stop {
+            m.last_disconnect_reason = eff_reason.clone()
+            m.last_disconnect_ns = .Some(disc_now_ns)
+            if eff_reason == "read_eof" {
+                m.last_error = "WSS closed by peer (read_eof)"
+            } else if eff_reason == "read_error" {
+                m.last_error = "WSS read error (read_error)"
+            } else if eff_reason == "write_error" {
+                m.last_error = "WSS write error (write_error)"
+            } else if eff_reason == "protocol_error" {
+                m.last_error = "WSS protocol error"
+            } else if eff_reason == "ws_closed" {
+                m.last_error = "WSS closed by gateway"
+            }
+        }
         // Reconnects replay non-idle activity only, so discard the previous socket's snapshot.
         m.agent = AgentActivity.idle()
         m.agent_seq = m.agent_seq + 1u64
     }
     notify_status_changed()
 
-    WssOnceOutcome { stop: remote_stop, net_triggered: net_triggered }
+    WssOnceOutcome { stop: remote_stop, net_triggered: net_triggered, reason: eff_reason }
 }

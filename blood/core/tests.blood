@@ -967,3 +967,173 @@ test "wss_control_preempts_video_and_dispatches_http_req" {
         wake_pipe_close(ws_wake)
     }
 }
+
+priv struct MockDropThenReconnectArgs {
+    listen_fd: i32,
+    second_hello: Shared<Mutex<str>>,
+}
+
+priv fn mock_ws_drop_then_reconnect(move args: MockDropThenReconnectArgs) needs { std.sys.Net } {
+    let MockDropThenReconnectArgs { listen_fd, second_hello } = move args
+    let lf = std.os.from_raw(listen_fd)
+    let conn_idx: u64 = 0u64
+    while conn_idx < 2u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move cfd_opt {
+            .Some(cfd) => {
+                let rx = std.bytes.Bytes.with_capacity(4096u64)
+                while find_crlf_crlf(rx.view_of()).is_none() {
+                    let n = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    if n == 0u64 { break }
+                }
+                let head_str = try { rx.to_str()? } catch { std.Malformed { .. } => "" }
+                let key: str = ""
+                let lines = head_str.split("\r\n")
+                let li: u64 = 1u64
+                while li < lines.len() {
+                    let line = lines[li]
+                    let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+                    if col_opt is .Some(col) {
+                        if ascii_lower(line[0u64..col].trim()) == "sec-websocket-key" {
+                            key = line[(col + 1u64)..line.len()].trim()
+                        }
+                    }
+                    li = li + 1u64
+                }
+                let accept = http.websocket_accept_key(key)
+                let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+
+                let ws_rx = std.bytes.Bytes.with_capacity(4096u64)
+                if ws_server_read_frame(cfd, mut ws_rx) is .Some((op, pay)) {
+                    let txt = try { std.text.from_utf8(pay)? } catch { std.Malformed { .. } => "" }
+                    if conn_idx == 1u64 && op == 1u8 {
+                        Shared.with_mutex(second_hello) { mut s => s = txt }
+                        ws_server_send_text(cfd, "{\"type\":\"stop\"}")
+                    }
+                }
+                // Abruptly close socket on conn 0 to simulate screen-lock / NAT read_eof.
+                std.sys.Net.close_quiet(move cfd)
+            },
+            .None => break,
+        }
+        conn_idx = conn_idx + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+    Shared.release_mutex(move second_hello)
+}
+
+test "keepalive_intervals_under_gateway_timeout" {
+    assert PING_INTERVAL_MS == 20_000u64
+    assert WS_DEAD_TIMEOUT_MS == 45_000u64
+    assert PING_INTERVAL_MS < 30_000u64
+    let hello = encode_hello_with_meta_json(true, true, "inproc_wda", false, false, 3u64, "read_eof")
+    assert hello.contains("\"reconnectCount\":3")
+    assert hello.contains("\"wakeReason\":\"read_eof\"")
+}
+
+test "wss_read_eof_records_reason_and_auto_reconnects_with_wake_meta" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let second_hello = Shared.new_mutex("")
+        let sargs = MockDropThenReconnectArgs {
+            listen_fd: lfd,
+            second_hello: second_hello.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move sargs,
+            std.sys.Thread.Options {},
+            { move a => mock_ws_drop_then_reconnect(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockDropThenReconnectArgs { listen_fd: efd, second_hello: esh } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move esh)
+                Shared.release_mutex(move second_hello)
+                assert false
+                return
+            },
+        }
+
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        let sess_res = spawn_session("ws://127.0.0.1:${port}/ws/bridge", "jwt-abc", metrics)
+        let .Ok(active) = sess_res else {
+            Shared.release_mutex(move metrics)
+            Shared.release_mutex(move second_hello)
+            assert false
+            return
+        }
+
+        let _ = std.sys.Thread.join(move srv_t)
+        // Wait briefly for session thread to observe the stop from conn 2 and finish cleanly.
+        let i: u64 = 0u64
+        while i < 100u64 {
+            if session_is_cancelled(active.shared) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+            i = i + 1u64
+        }
+        stop_active_session(move active)
+
+        let h2 = Shared.with_mutex(second_hello) { mut s => s.clone() }
+        assert h2.contains("\"type\":\"hello\"")
+        assert h2.contains("\"reconnectCount\":1")
+        assert h2.contains("\"wakeReason\":\"read_eof\"")
+
+        let snap = Shared.with_mutex(metrics) { mut m => m.snapshot_json(std.sys.Clock.now()) }
+        assert snap.contains("\"reconnect_count\":1")
+        assert snap.contains("\"last_disconnect_reason\":\"read_eof\"")
+        assert snap.contains("\"last_wake_reason\":\"read_eof\"")
+
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move second_hello)
+    }
+}
+
+priv struct WakeBackoffArgs {
+    session: Shared<Mutex<SessionShared>>,
+}
+
+priv fn wake_backoff_thread(move args: WakeBackoffArgs) needs { std.sys.Clock, PipeSys } {
+    let WakeBackoffArgs { session } = move args
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+    session_notify_network_change(session)
+    Shared.release_mutex(move session)
+}
+
+test "wait_backoff_interruptible_wakes_immediately_on_network_change" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys } {
+        let ws_wake = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("jwt-1", ws_wake.wr, -1i32, -1i32))
+        let targs = WakeBackoffArgs { session: session.share() }
+        let wt = match std.sys.Thread.spawn(
+            move targs,
+            std.sys.Thread.Options {},
+            { move a => wake_backoff_thread(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let WakeBackoffArgs { session: es } = move e.arg
+                Shared.release_mutex(move es)
+                Shared.release_mutex(move session)
+                wake_pipe_close(ws_wake)
+                assert false
+                return
+            },
+        }
+        let t0 = std.sys.Clock.now()
+        let woken = wait_backoff_interruptible(ws_wake.rd, session, 5_000u64, 0u64, 0u64)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let _ = std.sys.Thread.join(move wt)
+        assert woken
+        assert elapsed_ms < 1_000u64
+        Shared.release_mutex(move session)
+        wake_pipe_close(ws_wake)
+    }
+}

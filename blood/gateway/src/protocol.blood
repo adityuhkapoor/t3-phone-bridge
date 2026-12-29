@@ -42,6 +42,8 @@ pub enum PhoneToGateway {
         transport: str,
         paused: bool,
         locked: bool,
+        reconnect_count: Option<u64>,
+        wake_reason: Option<str>,
     }
     HttpResp {
         id: str,
@@ -235,6 +237,20 @@ priv fn node_opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
     }
 }
 
+priv fn node_opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    match n.get(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_u64() },
+        .None => .None,
+    }
+}
+
+priv fn node_opt_str(n: std.json.DocNode, key: str) -> Option<str> {
+    match n.get(key) {
+        .Some(v) => if v.is_null() { .None } else { v.as_str() },
+        .None => .None,
+    }
+}
+
 priv fn node_u64(n: std.json.DocNode, key: str, def: u64) -> u64 {
     match n.get(key) {
         .Some(v) => v.as_u64() ?? def,
@@ -263,6 +279,8 @@ pub fn decode_phone_msg(text: str) -> Option<PhoneToGateway> {
             transport: node_str(root, "transport"),
             paused: node_bool(root, "paused", false),
             locked: node_bool(root, "locked", false),
+            reconnect_count: node_opt_u64(root, "reconnectCount"),
+            wake_reason: node_opt_str(root, "wakeReason"),
         })
     }
     if kind == "http_resp" {

@@ -3,10 +3,11 @@ namespace t3bridge_core
 pub const DEFAULT_INGEST_PORT: u16 = 18101u16
 pub const DEFAULT_WDA_PORT: u16 = 8100u16
 
-// Battery-optimal keepalive: 45s idle ping interval, 60s dead timeout (15s pong window).
-// Active 450ms probe runs immediately on Wi-Fi <-> 5G handoffs.
-pub const PING_INTERVAL_MS: u64 = 45_000u64
-pub const WS_DEAD_TIMEOUT_MS: u64 = 60_000u64
+// Keepalive tuned to survive NAT/proxy idle timeouts and detect brief lock drops promptly:
+// 20s idle WS Ping interval (less than the 30s gateway dead timeout), 45s dead timeout.
+// Active 450ms probe runs immediately on Wi-Fi <-> 5G handoffs and wake/unlock events.
+pub const PING_INTERVAL_MS: u64 = 20_000u64
+pub const WS_DEAD_TIMEOUT_MS: u64 = 45_000u64
 pub const NET_CHANGE_PROBE_TIMEOUT_MS: u64 = 450u64
 
 // Battery-optimal health polling: 15s when steady/healthy, 5s when unhealthy/starting.
@@ -381,6 +382,36 @@ pub fn encode_hello_json(
     push_json_bool(mut out, paused)
     out.push_str(",\"locked\":")
     push_json_bool(mut out, locked)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
+}
+
+pub fn encode_hello_with_meta_json(
+    wda_ready: bool,
+    wda_authorized: bool,
+    transport: str,
+    paused: bool,
+    locked: bool,
+    reconnect_count: u64,
+    wake_reason: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + wake_reason.len())
+    out.push_str("{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":")
+    push_json_bool(mut out, wda_ready)
+    out.push_str(",\"wdaAuthorized\":")
+    push_json_bool(mut out, wda_authorized)
+    out.push_str(",\"transport\":")
+    std.json.push_str(mut out, transport)
+    out.push_str(",\"paused\":")
+    push_json_bool(mut out, paused)
+    out.push_str(",\"locked\":")
+    push_json_bool(mut out, locked)
+    out.push_str(",\"reconnectCount\":")
+    out.push_u64(reconnect_count)
+    if !wake_reason.is_empty() {
+        out.push_str(",\"wakeReason\":")
+        std.json.push_str(mut out, wake_reason)
+    }
     out.push_str("}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
 }

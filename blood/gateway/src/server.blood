@@ -9,7 +9,8 @@ const BRIDGE_AGENT_HWM: u64 = 65_536u64 // Coalesce agent_state if bridge outbox
 const MAX_PUBLIC_BODY: u64 = 1_048_576u64 // 1 MiB for auth/ctl JSON requests
 const HTTP_HEADER_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s Slowloris header/body timeout
 const HTTP_IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60s idle HTTP keep-alive timeout
-const CLOSE_FLUSH_TIMEOUT_NS: u64 = 10_000_000_000u64 // 10s max wait to flush closing/replaced sockets
+const CLOSE_FLUSH_TIMEOUT_NS: u64 = 10_000_000_000u64 // 10s max wait to flush closing sockets
+const REPLACE_CLOSE_FLUSH_TIMEOUT_NS: u64 = 2_000_000_000u64 // 2s max wait to evict replaced zombie sockets
 const MAX_PUBLIC_HTTP_CONNS: u64 = 24u64 // Bound unauthenticated Slowloris FDs on public port
 
 @derive(std.Eq, Copy)
@@ -593,6 +594,24 @@ priv fn register_bridge(
     srv.state.active_session_id = session_id
     srv.state.bridge_agent_pending = false
     srv.state.ws_connects = srv.state.ws_connects + 1u64
+    if srv.state.ws_connects > 1u64 {
+        srv.state.ws_reconnects = srv.state.ws_reconnects + 1u64
+        srv.state.last_wake_recovery_at_ns = .Some(now_ns)
+        srv.state.last_wake_recovery_at_ms = .Some(t3_bridge_gateway.auth.unix_ms())
+        if old_conn.is_some() {
+            srv.state.last_reconnect_gap_ms = .Some(0u64)
+            srv.state.last_wake_recovery_reason = .Some("replaced")
+        } else {
+            srv.state.last_reconnect_gap_ms = match srv.state.diagnostics.last_disconnect_at_ns {
+                .Some(t) => .Some(if now_ns >= t { (now_ns - t) / 1_000_000u64 } else { 0u64 }),
+                .None => .None,
+            }
+            srv.state.last_wake_recovery_reason = match srv.state.diagnostics.last_disconnect_reason {
+                .Some(r) => .Some(r.clone()),
+                .None => .Some("reconnect"),
+            }
+        }
+    }
     srv.state.rtt_ms = t3_bridge_gateway.state.RTT_UNKNOWN
     srv.state.meta = t3_bridge_gateway.state.BridgeMeta {
         session_id: session_id,
@@ -616,7 +635,7 @@ priv fn register_bridge(
         if srv.conns.remove(prev_cid) is .Some(prev) {
             t3_bridge_gateway.http_wire.write_ws_close(mut prev.outbox, 1000u16, "replaced")
             prev.close_after_flush = true
-            prev.close_deadline_ns = .Some(now_ns + CLOSE_FLUSH_TIMEOUT_NS)
+            prev.close_deadline_ns = .Some(now_ns + REPLACE_CLOSE_FLUSH_TIMEOUT_NS)
             srv.conns.insert(prev_cid, move prev)
             let _ = flush_conn_by_id(mut srv, mut poller, prev_cid, now_ns)
         }
@@ -1203,9 +1222,17 @@ priv fn process_ws_inbox(
                         srv.conns.insert(conn_id, move c)
                         if t3_bridge_gateway.protocol.decode_phone_msg(text) is .Some(env) {
                             match env {
-                                .Hello { device, ios, wda_ready, wda_authorized, transport, paused, locked } => {
+                                .Hello { device, ios, wda_ready, wda_authorized, transport, paused, locked, reconnect_count, wake_reason } => {
                                     let authz = wda_authorized ?? wda_ready
                                     srv.state.set_hello(sess, device, ios, wda_ready, authz, transport, paused, locked)
+                                    if reconnect_count is .Some(rc) {
+                                        srv.state.last_reported_reconnects = rc
+                                    }
+                                    if wake_reason is .Some(wr) {
+                                        if !wr.is_empty() {
+                                            srv.state.last_wake_recovery_reason = .Some(wr)
+                                        }
+                                    }
                                 }
                                 .HttpResp { id, status, headers, body_b64 } => {
                                     handle_phone_http_resp(mut srv, mut poller, id, status, headers, body_b64, now_ns)
@@ -1405,6 +1432,8 @@ priv fn tick_timers(
         } else if need_ping {
             if srv.conns.remove(bconn) is .Some(c) {
                 c.ws_next_ping_ns = now_ns + t3_bridge_gateway.state.WS_PING_INTERVAL_NS
+                // Send RFC 6455 Ping frame so middleboxes/proxies see control keepalive traffic too.
+                t3_bridge_gateway.http_wire.write_ws_ping(mut c.outbox, [])
                 srv.conns.insert(bconn, move c)
             }
             let _ = send_to_active_bridge(mut srv, mut poller, .Ping { ts: t3_bridge_gateway.auth.unix_ms() }, false, now_ns)
