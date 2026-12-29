@@ -32,7 +32,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_act",
-    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens. Coordinates are in iOS points (from pts).",
+    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). When macOS iPhone Mirroring is connected, UI ops automatically route via Hybrid Dark-Phone mode (t3-phone AX eyes + bgcua Continuity hands) to keep the physical screen dark with zero focus steal. Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens. Coordinates are in iOS points (from pts).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
@@ -60,7 +60,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "toX": {"type": "number"},
         "toY": {"type": "number"},
         "duration": {"type": "number", "description": "Seconds for swipe/long_press/tap"},
-        "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown, lock)"},
+        "button": {"type": "string", "description": "Button name for op='button' (home, switcher, spotlight, volumeUp, volumeDown, lock)"},
         "enabled": {"type": "boolean", "description": "Enable/disable OLED stealth dark-screen mode for op='stealth' (default true)"},
         "bundleId": {"type": "string", "description": "App bundle ID for launch/activate or optional target for open_url"},
         "ms": {"type": "integer", "description": "Milliseconds for op='wait'"},
@@ -78,7 +78,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_batch",
-    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens.",
+    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). When macOS iPhone Mirroring is connected, UI ops automatically route via Hybrid Dark-Phone mode (t3-phone AX eyes + bgcua Continuity hands) to keep the physical screen dark with zero focus steal. Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
