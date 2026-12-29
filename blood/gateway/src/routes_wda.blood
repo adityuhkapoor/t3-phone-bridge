@@ -40,11 +40,12 @@ pub fn is_mutating_wda_path(method: str, path_only: str) -> bool {
         || norm == "/wda/url"
         || norm == "/wda/scroll_to"
         || norm == "/wda/pasteboard"
+        || norm == "/wda/screen/stealth"
 }
 
 pub fn infer_action(path: str) -> Option<str> {
     let p = trim_trailing_slashes(path)
-    if p.ends_with("/status") || p.ends_with("/window/size") {
+    if p.ends_with("/status") || p.ends_with("/window/size") || p.ends_with("/screen/stealth") {
         return .None
     }
     if p.ends_with("/apps/launch") || p.ends_with("/apps/activate") {
