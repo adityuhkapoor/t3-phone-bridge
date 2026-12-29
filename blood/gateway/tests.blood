@@ -714,6 +714,9 @@ test "infer_action recognizes wda actions and skips polling" {
 
     assert t3_bridge_gateway.routes_wda.infer_action("/status").is_none()
     assert t3_bridge_gateway.routes_wda.infer_action("/session/1/window/size").is_none()
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/screen/stealth") == .None
+    assert t3_bridge_gateway.routes_wda.infer_action("/session/s1/wda/screen/stealth") == .None
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/screen/stealth/") == .None
     assert t3_bridge_gateway.routes_wda.infer_action("/unknown").is_none()
     assert t3_bridge_gateway.routes_wda.infer_action("/tapOther").is_none()
 }
@@ -1889,10 +1892,14 @@ test "is_mutating_wda_path classification" {
     assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/scroll_to")
     assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/pasteboard")
     assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/abc/wda/pasteboard")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/wda/screen/stealth")
+    assert t3_bridge_gateway.routes_wda.is_mutating_wda_path("POST", "/session/s1/wda/screen/stealth")
 
     // Non-POST methods are never mutating
     assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/wda/pasteboard")
     assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/session/abc/wda/pasteboard")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/wda/screen/stealth")
+    assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("GET", "/session/s1/wda/screen/stealth")
     assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("DELETE", "/session/abc")
     assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("DELETE", "/wda/batch")
     assert !t3_bridge_gateway.routes_wda.is_mutating_wda_path("HEAD", "/wda/tap")
