@@ -28,7 +28,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_act",
-    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url deep links instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens. Coordinates are in iOS points (from pts).",
+    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens. Coordinates are in iOS points (from pts).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
@@ -42,7 +42,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "ref": {"type": "string", "description": "Element ref from phone_observe (e.g. e3)"},
         "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type/scroll_to"},
         "text": {"type": "string", "description": "Text to type for op='keys'/'tap_and_type' or clipboard value for op='set_clipboard' (empty string clears)"},
-        "url": {"type": "string", "description": "URL or iOS deep link for op='open_url' (e.g. App-prefs:ACCESSIBILITY&path=TOUCH/BACK_TAP, shortcuts://run-shortcut?name=..., https://...)"},
+        "url": {"type": "string", "description": "URL or iOS deep link for op='open_url' (e.g. shortcuts://run-shortcut?name=..., https://...). On iOS 18, App-prefs: Settings pane links are discarded by Settings (it reopens its last screen), prefs:root= fails with Operation not permitted, and shortcuts://import-shortcut?url= fails for non-iCloud URLs."},
         "direction": {"type": "string", "enum": ["down", "up", "left", "right"], "description": "Scroll direction for op='scroll_to' (default down)"},
         "maxSwipes": {"type": "integer", "description": "Max swipes for op='scroll_to' (1..20, default 8)"},
         "tap": {"type": "boolean", "description": "Tap the matched element immediately in op='scroll_to' (default false)"},
@@ -72,7 +72,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_batch",
-    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url deep links instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens.",
+    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG (plus optional scroll/clipboard fields). Emits \"stuck\":N with a hint if consecutive actions leave the UI unchanged—switch strategy (open_url/scroll_to/vision) or escalate when seen. Prefer programmatic fast paths to save turns: open_url (https, universal links, shortcuts://run-shortcut; not App-prefs: Settings panes on iOS 18) instead of menu tapping, scroll_to instead of blind swipe loops, set_clipboard/get_clipboard for long text/URLs, tap_and_type for fields, and observe='elements' on native UIKit screens.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],

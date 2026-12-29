@@ -119,6 +119,11 @@ Run unit tests with `./scripts/test_xctrace_wifi_record.sh`.
   * It refuses while the phone is paused or locked, and when no session is running, so it never undoes a deliberate Pause or Stop. `--check` runs only those checks.
   * iOS may still ask for Face ID or the passcode (always, if a pairing file is stored). The script reports that and does not try to get around it.
 
+## Known iOS 18 Limitations
+
+* **No automated non-iCloud shortcut import (`t3-shortcut-import --import`):** On iOS 18, `shortcuts://import-shortcut?url=` rejects non-iCloud HTTPS URLs with `"Import Failed: The shortcut URL provided was invalid."` even for valid signed `.shortcut` files (gateway returns `"importUrl":""`). `t3-shortcut-import --import` opens the staged HTTPS `publicUrl` (`/dl/<token>.shortcut`) via `POST /wda/url` instead and outputs `"imported":false,"opened":true,"requiresManualTaps":true,"verifiedOnDevice":false`. Completing the download and **Add Shortcut** flow requires manual taps on the phone (for example, Safari Download -> Files/Downloads -> Share -> Shortcuts -> Add Shortcut) and direct HTTPS opening via `/wda/url` has **not** been verified on a device.
+* **No `App-prefs:` / `prefs:root=` Settings pane deep links:** On iOS 18, `POST /wda/url` with `App-prefs:` URLs (such as `App-prefs:ACCESSIBILITY`) returns success, but Settings discards the route (`Route provider ApplicationPrefsURLRoute.Type discarded url`) and reopens its last screen. `prefs:root=...` fails with `"Operation not permitted"`. Navigate Settings through UI actions instead.
+
 ## Security & Open-Source Hygiene
 
 - Deep-link `t3bridge://auth` rejects gateway hosts not already configured in the app's trusted profiles.

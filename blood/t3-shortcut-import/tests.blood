@@ -149,7 +149,7 @@ priv fn read_one_http_request(conn_fd: std.os.Fd) -> (str, str) needs { std.sys.
     (req_line, body_s)
 }
 
-test "http stage and wda url import flow against mock tcp server" {
+test "http stage and wda url open flow uses publicUrl and reports manual import" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert false; return } }
         let opts = std.sys.ListenOptions {}
@@ -160,8 +160,10 @@ test "http stage and wda url import flow against mock tcp server" {
 
         let ctl_raw = std.os.into_raw(move ctl_l)
         let wda_raw = std.os.into_raw(move wda_l)
-        let import_url_expected = "shortcuts://import-shortcut?url=https%3A%2F%2Fgw.example.test%2Fdl%2F0123456789abcdef0123456789abcdef.shortcut&name=Health%20Sync"
-        let stage_resp_json = "{\"ok\":true,\"token\":\"0123456789abcdef0123456789abcdef\",\"name\":\"Health Sync\",\"path\":\"/dl/0123456789abcdef0123456789abcdef.shortcut\",\"publicUrl\":\"https://gw.example.test/dl/0123456789abcdef0123456789abcdef.shortcut\",\"importUrl\":\"${import_url_expected}\",\"ttlSecs\":300,\"bytes\":12}"
+        let public_url_expected = "https://gw.example.test/dl/0123456789abcdef0123456789abcdef.shortcut"
+        let legacy_import_url = "shortcuts://import-shortcut?url=https%3A%2F%2Fgw.example.test%2Fdl%2F0123456789abcdef0123456789abcdef.shortcut&name=Health%20Sync"
+        // Include a legacy importUrl from an older gateway to verify the client ignores it and uses publicUrl.
+        let stage_resp_json = "{\"ok\":true,\"token\":\"0123456789abcdef0123456789abcdef\",\"name\":\"Health Sync\",\"path\":\"/dl/0123456789abcdef0123456789abcdef.shortcut\",\"publicUrl\":\"${public_url_expected}\",\"importUrl\":\"${legacy_import_url}\",\"ttlSecs\":300,\"bytes\":12}"
 
         scope {
             let ctl_task = fork {
@@ -205,7 +207,7 @@ test "http stage and wda url import flow against mock tcp server" {
             }
 
             let raw_sc = std.bytes.of_str("<plist/>TEST")
-            let (got_json, got_import_url) = match t3_shortcut_import.http.stage_shortcut_http(
+            let (got_json, got_public_url) = match t3_shortcut_import.http.stage_shortcut_http(
                 "http://127.0.0.1:${ctl_port}",
                 "Health Sync",
                 raw_sc,
@@ -215,14 +217,37 @@ test "http stage and wda url import flow against mock tcp server" {
                 .Err(_) => { assert false; ("", "") }
             }
             assert got_json.contains("\"ok\":true")
-            assert got_import_url == import_url_expected
+            assert got_public_url == public_url_expected
 
-            let wda_res = t3_shortcut_import.http.trigger_wda_import_http(
+            // Refuse empty URL and shortcuts://import-shortcut URLs without hitting WDA.
+            assert t3_shortcut_import.http.trigger_wda_open_http("http://127.0.0.1:${wda_port}", "", 3000u64).is_err()
+            assert t3_shortcut_import.http.trigger_wda_open_http("http://127.0.0.1:${wda_port}", legacy_import_url, 3000u64).is_err()
+            assert t3_shortcut_import.http.trigger_wda_open_http("http://127.0.0.1:${wda_port}", "SHORTCUTS://IMPORT-SHORTCUT?url=https%3A%2F%2Fexample.test%2Fa.shortcut", 3000u64).is_err()
+
+            let wda_res = t3_shortcut_import.http.trigger_wda_open_http(
                 "http://127.0.0.1:${wda_port}",
-                got_import_url,
+                got_public_url,
                 3000u64,
             )
             assert wda_res.is_ok()
+
+            let out_json = t3_shortcut_import.http.build_open_result_json(got_public_url, got_json)
+            assert !out_json.starts_with("{\"ok\":true")
+            let out_val = try { std.json.Value.parse(out_json)? } catch { std.json.Bad { .. } => { assert false; return } }
+            assert out_val.get_view("ok").is_none()
+            let got_imported: Option<bool> = match out_val.get_view("imported") { .Some(v) => v.as_bool(), .None => .None }
+            let got_opened: Option<bool> = match out_val.get_view("opened") { .Some(v) => v.as_bool(), .None => .None }
+            let got_manual: Option<bool> = match out_val.get_view("requiresManualTaps") { .Some(v) => v.as_bool(), .None => .None }
+            let got_verified: Option<bool> = match out_val.get_view("verifiedOnDevice") { .Some(v) => v.as_bool(), .None => .None }
+            let got_opened_url: Option<str> = match out_val.get_view("openedUrl") { .Some(v) => v.as_str(), .None => .None }
+            let got_note: Option<str> = match out_val.get_view("note") { .Some(v) => v.as_str(), .None => .None }
+            assert got_imported == .Some(false)
+            assert got_opened == .Some(true)
+            assert got_manual == .Some(true)
+            assert got_verified == .Some(false)
+            assert got_opened_url == .Some(public_url_expected.clone())
+            assert got_note is .Some(n) && n.contains("not been verified on a device")
+            assert out_val.get_view("stage").is_some()
 
             let (ctl_req_line, ctl_body) = std.tasks.Task.join_ok(move ctl_task)
             assert ctl_req_line.starts_with("POST /shortcut/stage?name=Health%20Sync HTTP/1.1")
@@ -232,7 +257,7 @@ test "http stage and wda url import flow against mock tcp server" {
             assert wda_req_line.starts_with("POST /wda/url HTTP/1.1")
             let wda_val = try { std.json.Value.parse(wda_body)? } catch { std.json.Bad { .. } => { assert false; return } }
             let got_url: Option<str> = match wda_val.get_view("url") { .Some(v) => v.as_str(), .None => .None }
-            assert got_url == .Some(import_url_expected)
+            assert got_url == .Some(public_url_expected)
         }
 
         let cf = std.os.from_raw(ctl_raw)

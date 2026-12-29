@@ -1739,7 +1739,8 @@ test "staged shortcut lifecycle ttl capacity head and url encoding" {
         assert js.contains("\"ok\":true")
         assert js.contains("\"path\":\"/dl/${tok0}.shortcut\"")
         assert js.contains("\"publicUrl\":\"https://gw.example.test/dl/${tok0}.shortcut\"")
-        assert js.contains("\"importUrl\":\"shortcuts://import-shortcut?url=https%3A%2F%2Fgw.example.test%2Fdl%2F${tok0}.shortcut&name=My%20Shortcut\"")
+        assert js.contains("\"importUrl\":\"\"")
+        assert !js.contains("shortcuts://import-shortcut")
         assert js.contains("\"ttlSecs\":300")
         assert js.contains("\"bytes\":42")
 
@@ -1805,7 +1806,7 @@ test "e2e shortcut stage head get limits and expiration" {
             assert dl_path == "/dl/${tok}.shortcut"
             assert node_field_str(doc.root(), "name") == "Health Sync"
             assert node_field_str(doc.root(), "publicUrl").ends_with(dl_path)
-            assert node_field_str(doc.root(), "importUrl").starts_with("shortcuts://import-shortcut?url=")
+            assert node_field_str(doc.root(), "importUrl") == ""
             assert node_field_u64(doc.root(), "ttlSecs") == 300u64
             assert node_field_u64(doc.root(), "bytes") == sc_bytes.len()
 

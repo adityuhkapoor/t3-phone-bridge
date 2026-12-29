@@ -93,7 +93,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --out <path>      Write generated/signed .shortcut bytes to file")
     std.sys.Stdio.eprintln("  --unsigned        Skip /usr/bin/shortcuts sign --mode anyone")
     std.sys.Stdio.eprintln("  --stage           POST bytes to T3_PHONE_CTL_URL/shortcut/stage and print JSON")
-    std.sys.Stdio.eprintln("  --import          Implies --stage, then POST importUrl to T3_PHONE_WDA_URL/wda/url")
+    std.sys.Stdio.eprintln("  --import          Implies --stage, then POST staged HTTPS publicUrl to T3_PHONE_WDA_URL/wda/url for manual import (requires taps on phone; unverified on device; does not import automatically)")
     std.sys.Stdio.eprintln("  --help, -h        Show this help")
     std.sys.Stdio.eprintln("Env: T3_PHONE_CTL_URL (default http://127.0.0.1:8101), T3_PHONE_WDA_URL (default http://127.0.0.1:8100)")
 }
@@ -305,7 +305,7 @@ pub fn main() -> u8 {
 
         if args.stage {
             let ctl_url = env_or("T3_PHONE_CTL_URL", "http://127.0.0.1:8101")
-            let (stage_json, import_url) = match t3_shortcut_import.http.stage_shortcut_http(ctl_url, name, final_bytes, 15_000u64) {
+            let (stage_json, public_url) = match t3_shortcut_import.http.stage_shortcut_http(ctl_url, name, final_bytes, 15_000u64) {
                 .Ok(pair) => pair,
                 .Err(e) => {
                     std.sys.Stdio.eprintln("error: ${e}")
@@ -314,9 +314,10 @@ pub fn main() -> u8 {
             }
             if args.do_import {
                 let wda_url = env_or("T3_PHONE_WDA_URL", "http://127.0.0.1:8100")
-                match t3_shortcut_import.http.trigger_wda_import_http(wda_url, import_url, 15_000u64) {
+                match t3_shortcut_import.http.trigger_wda_open_http(wda_url, public_url, 15_000u64) {
                     .Ok(_) => {
-                        write_stdout_line(stage_json)
+                        std.sys.Stdio.eprintln("note: requested iOS open ${public_url}; shortcut was NOT imported automatically (requires manual taps on phone; unverified on device)")
+                        write_stdout_line(t3_shortcut_import.http.build_open_result_json(public_url, stage_json))
                     }
                     .Err(e) => {
                         std.sys.Stdio.eprintln("error: ${e}")

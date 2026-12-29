@@ -28,6 +28,10 @@ test "compact_tools_schema_has_five_tools" {
     }
     assert(parsed.is_array())
     assert(parsed.len() == 5u64)
+    assert(!s.contains("App-prefs:ACCESSIBILITY&path=TOUCH/BACK_TAP"))
+    assert(s.contains("App-prefs: Settings pane links are discarded"))
+    assert(s.contains("prefs:root= fails with Operation not permitted"))
+    assert(s.contains("shortcuts://import-shortcut?url= fails for non-iCloud URLs"))
 }
 
 test "mcp_initialize_and_tools_list" {
@@ -751,7 +755,7 @@ priv fn serve_v62_programmatic_ops(listen_fd: i32, total_reqs: std.sync.Atomic<u
 
         if served == 0u64 {
             assert(req.starts_with("POST /wda/batch "))
-            assert(body_in.contains("\"op\":\"open_url\",\"url\":\"App-prefs:ACCESSIBILITY\""))
+            assert(body_in.contains("\"op\":\"open_url\",\"url\":\"shortcuts://run-shortcut?name=Home\""))
             assert(!body_in.contains("\"bundleId\""))
             send_json_resp(cfd, "200 OK", "{\"ok\":true,\"pts\":[390,844],\"elements\":[{\"r\":\"e1\",\"t\":\"Txt\",\"l\":\"Accessibility\",\"c\":[195,80]}],\"jpeg_b64\":\"/9j/u1\"}")
         } else if served == 1u64 {
@@ -809,7 +813,7 @@ test "v62_programmatic_ops_act_and_batch_single_rtt" {
             let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
 
             // 1. open_url without bundleId
-            let u1 = try { std.json.Value.parse("{\"op\":\"open_url\",\"url\":\"App-prefs:ACCESSIBILITY\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let u1 = try { std.json.Value.parse("{\"op\":\"open_url\",\"url\":\"shortcuts://run-shortcut?name=Home\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
             let r1 = t3_phone_mcp.bridge.act(mut client, u1)
             assert(r1.text_json.contains("\"ok\":true"))
             assert(r1.image_b64 is .Some(b1) && b1 == "/9j/u1")
