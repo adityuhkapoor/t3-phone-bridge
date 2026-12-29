@@ -33,11 +33,14 @@ pub fn infer_action(path: str) -> Option<str> {
         if seg == "tap" || seg == "actions" || seg == "batch" {
             return .Some("tap")
         }
-        if seg == "drag" || seg == "dragfromtoforduration" {
+        if seg == "drag" || seg == "dragfromtoforduration" || seg == "scroll_to" {
             return .Some("swipe")
         }
-        if seg == "keys" {
+        if seg == "keys" || seg == "pasteboard" {
             return .Some("type")
+        }
+        if seg == "url" {
+            return .Some("launch")
         }
         if seg == "homescreen" || seg == "pressButton" {
             return .Some("home")

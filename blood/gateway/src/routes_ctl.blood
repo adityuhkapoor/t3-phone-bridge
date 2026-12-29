@@ -65,6 +65,42 @@ pub fn build_heal_result_json(
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
 }
 
+pub fn build_shortcut_stage_json(
+    token: str,
+    safe_name: str,
+    public_origin_raw: str,
+    byte_len: u64,
+) -> str {
+    let path = "/dl/${token}.shortcut"
+    let origin = t3_bridge_gateway.state.trim_trailing_slashes(public_origin_raw.trim())
+    let public_url = if !origin.is_empty() { "${origin}${path}" } else { "" }
+    let import_url = if !public_url.is_empty() {
+        let enc_url = t3_bridge_gateway.auth.percent_encode_query(public_url)
+        let enc_name = t3_bridge_gateway.auth.percent_encode_query(safe_name)
+        "shortcuts://import-shortcut?url=${enc_url}&name=${enc_name}"
+    } else {
+        ""
+    }
+    let ttl_secs = t3_bridge_gateway.state.STAGED_SHORTCUT_TTL_NS / 1_000_000_000u64
+    let out = std.bytes.Bytes.with_capacity(256u64 + public_url.len() + import_url.len())
+    out.push_str("{\"ok\":true,\"token\":")
+    std.json.push_str(mut out, token)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, safe_name)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, path)
+    out.push_str(",\"publicUrl\":")
+    std.json.push_str(mut out, public_url)
+    out.push_str(",\"importUrl\":")
+    std.json.push_str(mut out, import_url)
+    out.push_str(",\"ttlSecs\":")
+    out.push_u64(ttl_secs)
+    out.push_str(",\"bytes\":")
+    out.push_u64(byte_len)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
 pub fn write_status_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.state.GatewayState, now_ns: u64, keep_alive: bool) {
     let extra: Vec<t3_bridge_gateway.protocol.HeaderPair> = Vec.new()
     if st.get_rtt_ms() is .Some(rtt) {

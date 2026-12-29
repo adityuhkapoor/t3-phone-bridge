@@ -5,6 +5,76 @@ pub const RTT_UNKNOWN: u64 = std.u64.MAX
 pub const WS_PING_INTERVAL_NS: u64 = 10_000_000_000u64
 pub const WS_DEAD_TIMEOUT_NS: u64 = 30_000_000_000u64
 pub const SSE_KEEPALIVE_NS: u64 = 15_000_000_000u64
+pub const MAX_STAGED_SHORTCUT_BYTES: u64 = 2_097_152u64 // 2 MiB
+pub const MAX_STAGED_SHORTCUTS: u64 = 8u64
+pub const STAGED_SHORTCUT_TTL_NS: u64 = 300_000_000_000u64 // 300s / 5 min
+pub const STAGED_SHORTCUT_MAX_DOWNLOADS: u32 = 4u32
+
+pub struct StagedShortcut {
+    pub token: str,
+    pub name: str,
+    pub bytes: Vec<u8>,
+    pub expires_at_ns: u64,
+    pub downloads_left: u32,
+}
+
+pub fn is_valid_shortcut_token(token: str) -> bool {
+    if token.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = token.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn sanitize_shortcut_name(raw: Option<str>) -> str {
+    let .Some(s) = raw else { return "Shortcut" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < s.len() && out.len() < 64u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 // '-'
+            || b == 95u8 // '_'
+            || b == 32u8 // ' '
+        if ok {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    let clean = try { out.to_str()?.trim() } catch { std.Malformed { .. } => "" }
+    if clean.is_empty() { "Shortcut" } else { clean }
+}
+
+pub fn bytes_to_lower_hex(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b = data[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
 
 pub struct GatewayConfig {
     pub public_addr: str,
@@ -189,6 +259,7 @@ pub struct GatewayState {
     pub in_flight_wda: Map<str, PendingWdaReq>,
     pub waiting_wda: Vec<PendingWdaReq>,
     pub in_flight_heal: Map<str, PendingHealReq>,
+    pub staged_shortcuts: Vec<StagedShortcut>,
 }
 
 pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway.auth.AuthState, now_ns: u64) -> GatewayState {
@@ -227,7 +298,99 @@ pub fn GatewayState.new(move config: GatewayConfig, move auth: t3_bridge_gateway
         in_flight_wda: Map.new(),
         waiting_wda: Vec.new(),
         in_flight_heal: Map.new(),
+        staged_shortcuts: Vec.new(),
     }
+}
+
+pub fn GatewayState.prune_staged_shortcuts(mut st: GatewayState, now_ns: u64) {
+    if st.staged_shortcuts.is_empty() {
+        return
+    }
+    let prev = std.mem.replace(mut st.staged_shortcuts, Vec.new())
+    let i: u64 = 0u64
+    while i < prev.len() {
+        let e = prev[i]
+        if now_ns < e.expires_at_ns && e.downloads_left > 0u32 {
+            st.staged_shortcuts.push(e.clone())
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn GatewayState.stage_shortcut(
+    mut st: GatewayState,
+    token: str,
+    name: str,
+    move bytes: Vec<u8>,
+    now_ns: u64,
+) {
+    st.prune_staged_shortcuts(now_ns)
+    while st.staged_shortcuts.len() >= MAX_STAGED_SHORTCUTS {
+        let prev = std.mem.replace(mut st.staged_shortcuts, Vec.new())
+        let victim: u64 = 0u64
+        let earliest = prev[0u64].expires_at_ns
+        let i: u64 = 1u64
+        while i < prev.len() {
+            if prev[i].expires_at_ns < earliest {
+                earliest = prev[i].expires_at_ns
+                victim = i
+            }
+            i = i + 1u64
+        }
+        let j: u64 = 0u64
+        while j < prev.len() {
+            if j != victim {
+                st.staged_shortcuts.push(prev[j].clone())
+            }
+            j = j + 1u64
+        }
+    }
+    st.staged_shortcuts.push(StagedShortcut {
+        token: token.clone(),
+        name: name.clone(),
+        bytes: bytes,
+        expires_at_ns: now_ns + STAGED_SHORTCUT_TTL_NS,
+        downloads_left: STAGED_SHORTCUT_MAX_DOWNLOADS,
+    })
+}
+
+pub fn GatewayState.take_staged_shortcut(
+    mut st: GatewayState,
+    token: str,
+    now_ns: u64,
+    is_head: bool,
+) -> Option<(str, u64, Vec<u8>)> {
+    st.prune_staged_shortcuts(now_ns)
+    if !is_valid_shortcut_token(token) {
+        return .None
+    }
+    let prev = std.mem.replace(mut st.staged_shortcuts, Vec.new())
+    let found: Option<(str, u64, Vec<u8>)> = .None
+    let i: u64 = 0u64
+    while i < prev.len() {
+        let e = prev[i]
+        if found.is_none() && e.token == token {
+            let ret_name = e.name.clone()
+            let ret_len = e.bytes.len()
+            let ret_bytes: Vec<u8> = if is_head { Vec.new() } else { e.bytes.clone() }
+            found = .Some((ret_name, ret_len, ret_bytes))
+            if is_head {
+                st.staged_shortcuts.push(e.clone())
+            } else if e.downloads_left > 1u32 {
+                st.staged_shortcuts.push(StagedShortcut {
+                    token: e.token.clone(),
+                    name: e.name.clone(),
+                    bytes: e.bytes.clone(),
+                    expires_at_ns: e.expires_at_ns,
+                    downloads_left: e.downloads_left - 1u32,
+                })
+            }
+        } else {
+            st.staged_shortcuts.push(e.clone())
+        }
+        i = i + 1u64
+    }
+    found
 }
 
 pub fn GatewayState.alloc_req_id(mut st: GatewayState) -> str {

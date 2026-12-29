@@ -1,0 +1,251 @@
+namespace t3_shortcut_import.plist
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 { // '&'
+            out.push_str("&amp;")
+        } else if b == 60u8 { // '<'
+            out.push_str("&lt;")
+        } else if b == 62u8 { // '>'
+            out.push_str("&gt;")
+        } else if b == 34u8 { // '"'
+            out.push_str("&quot;")
+        } else if b == 39u8 { // '\''
+            out.push_str("&apos;")
+        } else if b < 0x20u8 && b != 0x09u8 && b != 0x0au8 && b != 0x0du8 {
+            // Skip illegal XML 1.0 control characters
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64) {
+    let i: u64 = 0u64
+    while i < level {
+        out.push_byte(9u8)
+        i = i + 1u64
+    }
+}
+
+priv fn number_is_real(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn write_plist_value(mut out: std.bytes.Bytes, v: std.json.Value, level: u64) {
+    match v {
+        .Null => {
+            push_indent(mut out, level)
+            out.push_str("<string></string>\n")
+        }
+        .Bool { value } => {
+            push_indent(mut out, level)
+            if value {
+                out.push_str("<true/>\n")
+            } else {
+                out.push_str("<false/>\n")
+            }
+        }
+        .Number { value } => {
+            push_indent(mut out, level)
+            if number_is_real(value.text) {
+                out.push_str("<real>")
+                push_xml_escaped(mut out, value.text)
+                out.push_str("</real>\n")
+            } else {
+                out.push_str("<integer>")
+                push_xml_escaped(mut out, value.text)
+                out.push_str("</integer>\n")
+            }
+        }
+        .Str { value } => {
+            push_indent(mut out, level)
+            out.push_str("<string>")
+            push_xml_escaped(mut out, value)
+            out.push_str("</string>\n")
+        }
+        .List { items } => {
+            if items.len() == 0u64 {
+                push_indent(mut out, level)
+                out.push_str("<array/>\n")
+                return
+            }
+            push_indent(mut out, level)
+            out.push_str("<array>\n")
+            let i: u64 = 0u64
+            while i < items.len() {
+                write_plist_value(mut out, items[i], level + 1u64)
+                i = i + 1u64
+            }
+            push_indent(mut out, level)
+            out.push_str("</array>\n")
+        }
+        .Object { keys, values } => {
+            let count: u64 = 0u64
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                if !values[i].is_null() {
+                    count = count + 1u64
+                }
+                i = i + 1u64
+            }
+            if count == 0u64 {
+                push_indent(mut out, level)
+                out.push_str("<dict/>\n")
+                return
+            }
+            push_indent(mut out, level)
+            out.push_str("<dict>\n")
+            let j: u64 = 0u64
+            while j < n {
+                if !values[j].is_null() {
+                    push_indent(mut out, level + 1u64)
+                    out.push_str("<key>")
+                    push_xml_escaped(mut out, keys[j])
+                    out.push_str("</key>\n")
+                    write_plist_value(mut out, values[j], level + 1u64)
+                }
+                j = j + 1u64
+            }
+            push_indent(mut out, level)
+            out.push_str("</dict>\n")
+        }
+    }
+}
+
+pub fn build_shortcut_plist_xml(spec: std.json.Value) -> Result<(str, str), str> {
+    if !spec.is_object() {
+        return .Err("Shortcut spec must be a JSON object")
+    }
+
+    let name = match spec.get_view("name") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { "Shortcut" } else { t }
+            }
+            .None => "Shortcut",
+        },
+        .None => "Shortcut",
+    }
+
+    let .Some(actions_view) = spec.get_view("actions") else {
+        return .Err("Shortcut spec missing required 'actions' array")
+    }
+    if !actions_view.is_array() {
+        return .Err("Shortcut spec 'actions' must be an array")
+    }
+    if actions_view.len() == 0u64 {
+        return .Err("Shortcut spec 'actions' array must not be empty")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+
+    out.push_str("\t<key>WFWorkflowActions</key>\n")
+    out.push_str("\t<array>\n")
+    let i: u64 = 0u64
+    let action_count = actions_view.len()
+    while i < action_count {
+        let .Some(act_v) = actions_view.at_view(i) else {
+            return .Err("Failed reading action at index ${i}")
+        }
+        if !act_v.is_object() {
+            return .Err("Action at index ${i} must be an object")
+        }
+        let .Some(id_v) = act_v.get_view("id") else {
+            return .Err("Action at index ${i} missing required 'id' string")
+        }
+        let .Some(act_id) = id_v.as_str() else {
+            return .Err("Action at index ${i} 'id' must be a string")
+        }
+        if act_id.trim().is_empty() {
+            return .Err("Action at index ${i} 'id' must not be empty")
+        }
+
+        out.push_str("\t\t<dict>\n")
+        out.push_str("\t\t\t<key>WFWorkflowActionIdentifier</key>\n")
+        out.push_str("\t\t\t<string>")
+        push_xml_escaped(mut out, act_id)
+        out.push_str("</string>\n")
+        out.push_str("\t\t\t<key>WFWorkflowActionParameters</key>\n")
+        match act_v.get_view("params") {
+            .Some(pv) => {
+                if pv.is_null() {
+                    out.push_str("\t\t\t<dict/>\n")
+                } else if pv.is_object() {
+                    let owned_pv = try {
+                        std.json.Value.parse(pv.encode())?
+                    } catch {
+                        std.json.Bad { .. } => { return .Err("Action at index ${i} has invalid 'params'") }
+                    }
+                    write_plist_value(mut out, owned_pv, 3u64)
+                } else {
+                    return .Err("Action at index ${i} 'params' must be an object")
+                }
+            }
+            .None => {
+                out.push_str("\t\t\t<dict/>\n")
+            }
+        }
+        out.push_str("\t\t</dict>\n")
+        i = i + 1u64
+    }
+    out.push_str("\t</array>\n")
+
+    out.push_str("\t<key>WFWorkflowClientVersion</key>\n")
+    out.push_str("\t<string>2605.0.5</string>\n")
+
+    out.push_str("\t<key>WFWorkflowHasShortcutInputVariables</key>\n")
+    out.push_str("\t<false/>\n")
+
+    out.push_str("\t<key>WFWorkflowIcon</key>\n")
+    out.push_str("\t<dict>\n")
+    out.push_str("\t\t<key>WFWorkflowIconGlyphNumber</key>\n")
+    out.push_str("\t\t<integer>59511</integer>\n")
+    out.push_str("\t\t<key>WFWorkflowIconStartColor</key>\n")
+    out.push_str("\t\t<integer>4282601983</integer>\n")
+    out.push_str("\t</dict>\n")
+
+    out.push_str("\t<key>WFWorkflowImportQuestions</key>\n")
+    out.push_str("\t<array/>\n")
+
+    out.push_str("\t<key>WFWorkflowInputContentItemClasses</key>\n")
+    out.push_str("\t<array>\n")
+    out.push_str("\t\t<string>WFStringContentItem</string>\n")
+    out.push_str("\t\t<string>WFURLContentItem</string>\n")
+    out.push_str("\t</array>\n")
+
+    out.push_str("\t<key>WFWorkflowMinimumClientVersion</key>\n")
+    out.push_str("\t<integer>900</integer>\n")
+
+    out.push_str("\t<key>WFWorkflowMinimumClientVersionString</key>\n")
+    out.push_str("\t<string>900</string>\n")
+
+    out.push_str("\t<key>WFWorkflowOutputContentItemClasses</key>\n")
+    out.push_str("\t<array/>\n")
+
+    out.push_str("\t<key>WFWorkflowTypes</key>\n")
+    out.push_str("\t<array/>\n")
+
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+
+    let xml = try { out.to_str()? } catch { std.Malformed { .. } => { return .Err("Invalid UTF-8 in generated plist") } }
+    .Ok((name, xml))
+}

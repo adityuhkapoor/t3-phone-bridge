@@ -172,6 +172,10 @@ priv fn http_call(
     }
 
     rx.consume(hdr_end + 4u64)
+    if method == "HEAD" || status == 204u16 || status == 304u16 {
+        close_fd(fd)
+        return TestHttpResp { status: status, headers: hdrs, body: Vec.new() }
+    }
     match cl_opt {
         .Some(cl) => {
             while rx.len() < cl {
@@ -704,6 +708,9 @@ test "infer_action recognizes wda actions and skips polling" {
     assert t3_bridge_gateway.routes_wda.infer_action("/wda/apps/activate") == .Some("launch")
     assert t3_bridge_gateway.routes_wda.infer_action("/wda/homescreen") == .Some("home")
     assert t3_bridge_gateway.routes_wda.infer_action("/wda/pressButton") == .Some("home")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/url") == .Some("launch")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/scroll_to") == .Some("swipe")
+    assert t3_bridge_gateway.routes_wda.infer_action("/wda/pasteboard") == .Some("type")
 
     assert t3_bridge_gateway.routes_wda.infer_action("/status").is_none()
     assert t3_bridge_gateway.routes_wda.infer_action("/session/1/window/size").is_none()
@@ -1623,6 +1630,205 @@ test "e2e status reports reconnect counts gap and wake recovery" {
 
             ws_close_fd(ws2)
             ws_close_fd(ws3)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "staged shortcut lifecycle ttl capacity head and url encoding" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-sc-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let auth = match t3_bridge_gateway.auth.AuthState.load(tmp.path(), "127.0.0.1", "https://gw.example.test", 1800u64, move .None, move .None) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let cfg = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: "127.0.0.1:0",
+            wda_addr: "127.0.0.1:0",
+            ctl_addr: "127.0.0.1:0",
+            public_url: "https://gw.example.test/",
+            gateway_wss_url: "wss://gw.example.test/ws/bridge",
+            rp_id: "gw.example.test",
+            origin: "https://gw.example.test",
+            wda_timeout_ns: 5_000_000_000u64,
+            wda_hold_ns: 0u64,
+            jwt_ttl_sec: 1800u64,
+            dev_pin_enabled: false,
+        }
+        let st = t3_bridge_gateway.state.GatewayState.new(move cfg, move auth, 0u64)
+
+        // Token validation
+        let tok0 = "00112233445566778899aabbccddeeff"
+        assert t3_bridge_gateway.state.is_valid_shortcut_token(tok0)
+        assert !t3_bridge_gateway.state.is_valid_shortcut_token("00112233445566778899AABBCCDDEEFF") // uppercase
+        assert !t3_bridge_gateway.state.is_valid_shortcut_token("00112233445566778899aabbccddee") // 30 chars
+        assert !t3_bridge_gateway.state.is_valid_shortcut_token("00112233445566778899aabbccddeefg") // non-hex
+
+        // Filename sanitization
+        assert t3_bridge_gateway.state.sanitize_shortcut_name(.None) == "Shortcut"
+        assert t3_bridge_gateway.state.sanitize_shortcut_name(.Some("  Temple Health_Sync-1!@#$%\"  ")) == "Temple Health_Sync-1"
+        assert t3_bridge_gateway.state.sanitize_shortcut_name(.Some("!!!")) == "Shortcut"
+
+        // Stage + HEAD does not consume downloads + 4 GETs exhaust and evict
+        let payload: Vec<u8> = [0x62u8, 0x70u8, 0x6cu8, 0x69u8, 0x73u8, 0x74u8]
+        st.stage_shortcut(tok0, "My Shortcut", move payload, 1_000u64)
+        assert st.staged_shortcuts.len() == 1u64
+
+        let h1 = st.take_staged_shortcut(tok0, 2_000u64, true)
+        assert h1.is_some()
+        if h1 is .Some((hnm, hlen, hbs)) {
+            assert hnm == "My Shortcut"
+            assert hlen == 6u64
+            assert hbs.is_empty()
+        }
+        let h2 = st.take_staged_shortcut(tok0, 2_000u64, true)
+        assert h2.is_some()
+        assert st.staged_shortcuts[0u64].downloads_left == 4u32
+
+        let g1 = st.take_staged_shortcut(tok0, 3_000u64, false)
+        assert g1.is_some()
+        let g2 = st.take_staged_shortcut(tok0, 3_000u64, false)
+        assert g2.is_some()
+        let g3 = st.take_staged_shortcut(tok0, 3_000u64, false)
+        assert g3.is_some()
+        assert st.staged_shortcuts[0u64].downloads_left == 1u32
+        let g4 = st.take_staged_shortcut(tok0, 3_000u64, false)
+        assert g4.is_some()
+        if g4 is .Some((nm, len, bs)) {
+            assert nm == "My Shortcut"
+            assert len == 6u64
+            assert bs.len() == 6u64
+        }
+        assert st.staged_shortcuts.is_empty()
+        assert st.take_staged_shortcut(tok0, 3_000u64, false).is_none()
+
+        // Invalid token rejected
+        assert st.take_staged_shortcut("bad-token", 3_000u64, false).is_none()
+
+        // TTL expiration
+        let tok_ttl = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let p_ttl: Vec<u8> = [1u8, 2u8, 3u8]
+        st.stage_shortcut(tok_ttl, "ExpireMe", move p_ttl, 10_000u64)
+        assert st.take_staged_shortcut(tok_ttl, 10_000u64 + t3_bridge_gateway.state.STAGED_SHORTCUT_TTL_NS - 1u64, true).is_some()
+        assert st.take_staged_shortcut(tok_ttl, 10_000u64 + t3_bridge_gateway.state.STAGED_SHORTCUT_TTL_NS, false).is_none()
+        assert st.staged_shortcuts.is_empty()
+
+        // Max-capacity eviction removes earliest-expiring entry
+        let i: u64 = 0u64
+        while i < 9u64 {
+            let tid = "0000000000000000000000000000000${i}"
+            let pb: Vec<u8> = [i.to_u8()]
+            st.stage_shortcut(tid, "S${i}", move pb, 100_000u64 + i * 1_000u64)
+            i = i + 1u64
+        }
+        assert st.staged_shortcuts.len() == t3_bridge_gateway.state.MAX_STAGED_SHORTCUTS
+        assert st.take_staged_shortcut("00000000000000000000000000000000", 200_000u64, true).is_none()
+        assert st.take_staged_shortcut("00000000000000000000000000000001", 200_000u64, true).is_some()
+        assert st.take_staged_shortcut("00000000000000000000000000000008", 200_000u64, true).is_some()
+
+        // URL encoding in stage JSON response
+        let js = t3_bridge_gateway.routes_ctl.build_shortcut_stage_json(
+            tok0,
+            "My Shortcut",
+            "https://gw.example.test/",
+            42u64,
+        )
+        assert js.contains("\"ok\":true")
+        assert js.contains("\"path\":\"/dl/${tok0}.shortcut\"")
+        assert js.contains("\"publicUrl\":\"https://gw.example.test/dl/${tok0}.shortcut\"")
+        assert js.contains("\"importUrl\":\"shortcuts://import-shortcut?url=https%3A%2F%2Fgw.example.test%2Fdl%2F${tok0}.shortcut&name=My%20Shortcut\"")
+        assert js.contains("\"ttlSecs\":300")
+        assert js.contains("\"bytes\":42")
+
+        let js_empty = t3_bridge_gateway.routes_ctl.build_shortcut_stage_json(tok0, "Demo", "", 10u64)
+        assert js_empty.contains("\"publicUrl\":\"\"")
+        assert js_empty.contains("\"importUrl\":\"\"")
+
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e shortcut stage head get limits and expiration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e-sc-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, _wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .None, 200u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            // Empty body -> 400
+            let empty_b: Vec<u8> = Vec.new()
+            let r_empty = http_call(ctl_p, "POST", "/shortcut/stage?name=Empty", Vec.new(), empty_b)
+            assert r_empty.status == 400u16
+            assert test_body_str(r_empty).contains("Empty shortcut body")
+
+            // Over 2 MiB -> 413
+            let big = std.bytes.Bytes.with_capacity(t3_bridge_gateway.state.MAX_STAGED_SHORTCUT_BYTES + 1u64)
+            let bi: u64 = 0u64
+            let chunk: [u8; 64] = [0x41u8; 64]
+            while bi + 64u64 <= t3_bridge_gateway.state.MAX_STAGED_SHORTCUT_BYTES {
+                big.push_bytes(chunk)
+                bi = bi + 64u64
+            }
+            big.push_byte(0x42u8)
+            let r_big = http_call(ctl_p, "POST", "/shortcut/stage?name=TooBig", Vec.new(), big.view_of())
+            assert r_big.status == 413u16
+            assert test_body_str(r_big).contains("Shortcut exceeds 2 MiB limit")
+
+            // Invalid token on public port -> 404
+            let r_bad_tok = http_get(pub_p, "/dl/NOT_A_VALID_TOKEN.shortcut")
+            assert r_bad_tok.status == 404u16
+
+            // Stage valid payload on ctl port
+            let sc_bytes = std.bytes.of_str("<?xml version=\"1.0\"?><plist></plist>")
+            let r_stage = http_call(ctl_p, "POST", "/shortcut/stage?name=Health%20Sync", Vec.new(), sc_bytes)
+            assert r_stage.status == 200u16
+            let doc = parse_json_doc(test_body_str(r_stage))
+            assert node_field_bool(doc.root(), "ok")
+            let tok = node_field_str(doc.root(), "token")
+            assert t3_bridge_gateway.state.is_valid_shortcut_token(tok)
+            let dl_path = node_field_str(doc.root(), "path")
+            assert dl_path == "/dl/${tok}.shortcut"
+            assert node_field_str(doc.root(), "name") == "Health Sync"
+            assert node_field_str(doc.root(), "publicUrl").ends_with(dl_path)
+            assert node_field_str(doc.root(), "importUrl").starts_with("shortcuts://import-shortcut?url=")
+            assert node_field_u64(doc.root(), "ttlSecs") == 300u64
+            assert node_field_u64(doc.root(), "bytes") == sc_bytes.len()
+
+            // HEAD returns 200 with Content-Length and empty body, without consuming downloads
+            let r_head = http_call(pub_p, "HEAD", dl_path, Vec.new(), empty_b)
+            assert r_head.status == 200u16
+            assert test_header(r_head, "Content-Type") == .Some("application/octet-stream")
+            assert test_header(r_head, "Cache-Control") == .Some("no-store")
+            assert test_header(r_head, "Content-Disposition") == .Some("attachment; filename=\"Health Sync.shortcut\"")
+            assert test_header(r_head, "Content-Length") == .Some("${sc_bytes.len()}")
+            assert r_head.body.is_empty()
+
+            // 4 GETs succeed, 5th returns 404
+            let gi: u64 = 0u64
+            while gi < 4u64 {
+                let rg = http_get(pub_p, dl_path)
+                assert rg.status == 200u16
+                assert test_body_str(rg) == "<?xml version=\"1.0\"?><plist></plist>"
+                gi = gi + 1u64
+            }
+            let r_gone = http_get(pub_p, dl_path)
+            assert r_gone.status == 404u16
+
             stop.store(true, .Release)
             std.tasks.Task.join_ok(move server_task)
         }
