@@ -408,6 +408,8 @@ pub fn http_post_bytes(
     }
 }
 
+pub const MANUAL_IMPORT_NOTE: str = "Requested iOS open the staged HTTPS .shortcut URL via /wda/url. This does NOT import the shortcut automatically: iOS 18 rejects shortcuts://import-shortcut for non-iCloud links, so complete the download and Add Shortcut taps manually on the phone (e.g. Safari Download -> Files/Downloads -> Share -> Shortcuts -> Add Shortcut). Opening the staged HTTPS link directly via /wda/url has not been verified on a device."
+
 pub fn stage_shortcut_http(
     ctl_url: str,
     name: str,
@@ -429,22 +431,26 @@ pub fn stage_shortcut_http(
     } catch {
         std.json.Bad { .. } => { return .Err("stage returned invalid JSON: ${body_text}") }
     }
-    let import_url = match val.get_view("importUrl") {
+    let public_url = match val.get_view("publicUrl") {
         .Some(v) => v.as_str() ?? "",
         .None => "",
     }
-    .Ok((body_text, import_url))
+    .Ok((body_text, public_url))
 }
 
-pub fn trigger_wda_import_http(
+pub fn trigger_wda_open_http(
     wda_url: str,
-    import_url: str,
+    target_url: str,
     timeout_ms: u64,
 ) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if import_url.is_empty() {
-        return .Err("gateway returned empty importUrl; configure public origin on gateway")
+    let trimmed = target_url.trim()
+    if trimmed.is_empty() {
+        return .Err("gateway returned empty publicUrl; configure public origin on gateway")
     }
-    let payload = "{\"url\":${std.json.encode(import_url)}}"
+    if ascii_lower(trimmed).starts_with("shortcuts://import-shortcut") {
+        return .Err("refusing shortcuts://import-shortcut URL: iOS 18 rejects non-iCloud links")
+    }
+    let payload = "{\"url\":${std.json.encode(trimmed)}}"
     let resp = match http_post_bytes(wda_url, 8100u16, "/wda/url", "application/json", std.bytes.of_str(payload), timeout_ms) {
         .Ok(r) => r,
         .Err(e) => { return .Err("WDA /wda/url failed: ${e}") }
@@ -454,4 +460,16 @@ pub fn trigger_wda_import_http(
         return .Err("WDA /wda/url failed (${resp.status}): ${body_text}")
     }
     .Ok(body_text)
+}
+
+pub fn build_open_result_json(opened_url: str, stage_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + opened_url.len() + stage_json.len())
+    out.push_str("{\"imported\":false,\"opened\":true,\"requiresManualTaps\":true,\"verifiedOnDevice\":false,\"openedUrl\":")
+    out.push_str(std.json.encode(opened_url))
+    out.push_str(",\"note\":")
+    out.push_str(std.json.encode(MANUAL_IMPORT_NOTE))
+    out.push_str(",\"stage\":")
+    out.push_str(stage_json)
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"imported\":false,\"opened\":true,\"requiresManualTaps\":true,\"verifiedOnDevice\":false}" }
 }

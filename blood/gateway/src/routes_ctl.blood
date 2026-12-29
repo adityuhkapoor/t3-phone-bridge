@@ -74,15 +74,11 @@ pub fn build_shortcut_stage_json(
     let path = "/dl/${token}.shortcut"
     let origin = t3_bridge_gateway.state.trim_trailing_slashes(public_origin_raw.trim())
     let public_url = if !origin.is_empty() { "${origin}${path}" } else { "" }
-    let import_url = if !public_url.is_empty() {
-        let enc_url = t3_bridge_gateway.auth.percent_encode_query(public_url)
-        let enc_name = t3_bridge_gateway.auth.percent_encode_query(safe_name)
-        "shortcuts://import-shortcut?url=${enc_url}&name=${enc_name}"
-    } else {
-        ""
-    }
+    // iOS 18 rejects shortcuts://import-shortcut?url= for non-iCloud HTTPS URLs
+    // ("The shortcut URL provided was invalid."). Keep importUrl empty instead of
+    // emitting a broken link; callers should open publicUrl for manual import.
     let ttl_secs = t3_bridge_gateway.state.STAGED_SHORTCUT_TTL_NS / 1_000_000_000u64
-    let out = std.bytes.Bytes.with_capacity(256u64 + public_url.len() + import_url.len())
+    let out = std.bytes.Bytes.with_capacity(256u64 + public_url.len())
     out.push_str("{\"ok\":true,\"token\":")
     std.json.push_str(mut out, token)
     out.push_str(",\"name\":")
@@ -91,8 +87,7 @@ pub fn build_shortcut_stage_json(
     std.json.push_str(mut out, path)
     out.push_str(",\"publicUrl\":")
     std.json.push_str(mut out, public_url)
-    out.push_str(",\"importUrl\":")
-    std.json.push_str(mut out, import_url)
+    out.push_str(",\"importUrl\":\"\"")
     out.push_str(",\"ttlSecs\":")
     out.push_u64(ttl_secs)
     out.push_str(",\"bytes\":")
