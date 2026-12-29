@@ -115,6 +115,9 @@ Run unit tests with `./scripts/test_xctrace_wifi_record.sh`.
   * Automatic inference: every WDA action automatically pulses `acting` → `cooking` (15s decay to `idle`) even when callers don't post `/agent-state` explicitly.
 * **Runtime Self-Heal (`:8101`):** `POST /heal` — re-authorizes Automation Mode, restarts audio keepalive, and returns live health.
 * **Live Screen & Session (`:8101`):** `GET /frame.jpg`, `GET /stream.mjpg`, `GET /view`, `GET /status`, `POST /stop`.
+* **Agent-driven session restart (from the paired Mac):** `scripts/restart-bridge-session.sh --device "<iPhone name>"` relaunches the app over CoreDevice with `t3bridge://start` and waits for the new session. Use it when `POST /heal` succeeds but calls still hang.
+  * It refuses while the phone is paused or locked, and when no session is running, so it never undoes a deliberate Pause or Stop. `--check` runs only those checks.
+  * iOS may still ask for Face ID or the passcode (always, if a pairing file is stored). The script reports that and does not try to get around it.
 
 ## Security & Open-Source Hygiene
 
