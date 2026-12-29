@@ -631,6 +631,8 @@ pub fn check_wda_health(
                     ready: false,
                     authorized: false,
                     in_process: false,
+                    paused: false,
+                    locked: false,
                     pid: .None,
                     auth_error: "",
                 }
@@ -645,6 +647,8 @@ pub fn check_wda_health(
                     ready: false,
                     authorized: false,
                     in_process: false,
+                    paused: false,
+                    locked: false,
                     pid: .None,
                     auth_error: "",
                 }

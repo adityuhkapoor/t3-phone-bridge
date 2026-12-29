@@ -365,6 +365,7 @@ pub fn status_reason(status: u16) -> str {
     if status == 404u16 { return "Not Found" }
     if status == 405u16 { return "Method Not Allowed" }
     if status == 413u16 { return "Payload Too Large" }
+    if status == 423u16 { return "Locked" }
     if status == 500u16 { return "Internal Server Error" }
     if status == 502u16 { return "Bad Gateway" }
     if status == 503u16 { return "Service Unavailable" }

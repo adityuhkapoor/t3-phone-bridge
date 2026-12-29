@@ -13,14 +13,22 @@ protocol BridgeCoreProtocol: AnyObject {
     ) -> Int32
     func stopSession() -> Int32
     func notifyNetworkChange()
+    func notifyHealthChange()
     func updateJWT(_ token: String) -> Int32
     func statusSnapshot() -> BridgeStatusSnapshot
     func pushFrame(jpeg: Data, width: UInt32, height: UInt32, tsMs: UInt64) -> Int32
+    func setStatusCallback(_ handler: (@Sendable () -> Void)?)
 }
 
 #if T3BRIDGE_HAS_CORE
-final class RustBridgeCoreClient: BridgeCoreProtocol {
+final class RustBridgeCoreClient: BridgeCoreProtocol, @unchecked Sendable {
     var usesRealRustCore: Bool { true }
+    private let callbackLock = NSLock()
+    private var statusHandler: (@Sendable () -> Void)?
+
+    deinit {
+        t3bridge_set_status_callback(nil, nil)
+    }
 
     func probeBridge100Raw() -> String? {
         guard let ptr = t3bridge_probe_bridge100() else { return nil }
@@ -69,6 +77,10 @@ final class RustBridgeCoreClient: BridgeCoreProtocol {
         t3bridge_notify_network_change()
     }
 
+    func notifyHealthChange() {
+        t3bridge_notify_health_change()
+    }
+
     func updateJWT(_ token: String) -> Int32 {
         token.withCString { jwtPtr in
             t3bridge_update_jwt(jwtPtr)
@@ -93,6 +105,29 @@ final class RustBridgeCoreClient: BridgeCoreProtocol {
             guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return t3bridge_push_frame(base, jpeg.count, width, height, tsMs)
         }
+    }
+
+    func setStatusCallback(_ handler: (@Sendable () -> Void)?) {
+        callbackLock.lock()
+        statusHandler = handler
+        callbackLock.unlock()
+        if handler != nil {
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            t3bridge_set_status_callback({ rawCtx in
+                guard let rawCtx else { return }
+                let client = Unmanaged<RustBridgeCoreClient>.fromOpaque(rawCtx).takeUnretainedValue()
+                client.fireStatusCallback()
+            }, ctx)
+        } else {
+            t3bridge_set_status_callback(nil, nil)
+        }
+    }
+
+    private func fireStatusCallback() {
+        callbackLock.lock()
+        let handler = statusHandler
+        callbackLock.unlock()
+        handler?()
     }
 }
 #endif
@@ -145,6 +180,8 @@ final class StubBridgeCoreClient: BridgeCoreProtocol {
     }
 
     func notifyNetworkChange() {}
+    func notifyHealthChange() {}
+    func setStatusCallback(_ handler: (@Sendable () -> Void)?) {}
 
     func updateJWT(_ token: String) -> Int32 {
         token.isEmpty ? -1 : 0

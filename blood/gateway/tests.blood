@@ -413,12 +413,14 @@ test "json envelope matches wire contract" {
     assert hello.is_some()
     if hello is .Some(msg) {
         match msg {
-            .Hello { device, ios, wda_ready, wda_authorized, transport } => {
+            .Hello { device, ios, wda_ready, wda_authorized, transport, paused, locked } => {
                 assert device == "iPhone"
                 assert ios == "18.7.8"
                 assert wda_ready
                 assert wda_authorized.is_none()
                 assert transport == "loopback"
+                assert !paused
+                assert !locked
             }
             _ => { assert false }
         }
@@ -1336,6 +1338,102 @@ test "e2e webauthn passkey http registration and login flow" {
             }
             ws_close_fd(ws)
 
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "e2e paused and locked privacy shield clears frame drops binary and returns 423" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-e2e-hold-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some((srv, pub_p, _wda_p, ctl_p)) = make_ephemeral_server(tmp.path(), move .Some("9999"), 200u64) else {
+            assert false
+            let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            return
+        }
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            let tok_resp = http_post_json(pub_p, "/auth/pin", "{\"pin\":\"9999\"}")
+            assert tok_resp.status == 200u16
+            let jwt = node_field_str(parse_json_doc(test_body_str(tok_resp)).root(), "jwt")
+
+            let ws = match ws_connect(pub_p, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => { assert false; stop.store(true, .Release); std.tasks.Task.join_ok(move server_task); return }
+            }
+
+            // 1. Live session: hello(paused=false, locked=false) + JPEG binary frame -> 200 on /frame and /frame.jpg
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":false,\"locked\":false}")
+            let jpg1: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
+            let pkt1 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg1)
+            assert ws_send_binary(ws, pkt1)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st0 = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert !node_field_bool(st0.root(), "paused")
+            assert !node_field_bool(st0.root(), "locked")
+            let f_live = http_get(ctl_p, "/frame.jpg")
+            assert f_live.status == 200u16
+            assert f_live.body.len() == 4u64
+
+            // 2. User pauses session -> clears cached frame, drops incoming binary frames, 423 Locked on /frame & /frame.jpg
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":true,\"locked\":false}")
+            let jpg2: [u8; 4] = [0xFFu8, 0xD8u8, 0xAAu8, 0xD9u8]
+            let pkt2 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg2)
+            assert ws_send_binary(ws, pkt2)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st_paused = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_paused.root(), "paused")
+            assert !node_field_bool(st_paused.root(), "locked")
+
+            let f_p1 = http_get(ctl_p, "/frame")
+            assert f_p1.status == 423u16
+            assert test_body_str(f_p1).contains("\"paused_by_user\"")
+            let f_p2 = http_get(ctl_p, "/frame.jpg")
+            assert f_p2.status == 423u16
+            assert test_body_str(f_p2).contains("\"paused_by_user\"")
+
+            // 3. Phone locks -> device_locked takes precedence, incoming frames still dropped, 423 Locked
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":true,\"locked\":true}")
+            assert ws_send_binary(ws, pkt2)
+            std.time.sleep(std.time.millis(30i64))
+
+            let st_locked = parse_json_doc(test_body_str(http_get(ctl_p, "/status")))
+            assert node_field_bool(st_locked.root(), "paused")
+            assert node_field_bool(st_locked.root(), "locked")
+
+            let f_l = http_get(ctl_p, "/frame.jpg")
+            assert f_l.status == 423u16
+            assert test_body_str(f_l).contains("\"device_locked\"")
+
+            // 4. Resume + unlock -> cached frame stays wiped (204), then fresh post-resume frame serves 200
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\",\"paused\":false,\"locked\":false}")
+            std.time.sleep(std.time.millis(30i64))
+            let f_empty = http_get(ctl_p, "/frame")
+            assert f_empty.status == 204u16
+
+            let jpg3: [u8; 4] = [0xFFu8, 0xD8u8, 0xBBu8, 0xD9u8]
+            let pkt3 = t3_bridge_gateway.protocol.encode_binary_frame(t3_bridge_gateway.protocol.FRAME_KIND_JPEG, 390u32, 844u32, jpg3)
+            assert ws_send_binary(ws, pkt3)
+            std.time.sleep(std.time.millis(30i64))
+            let f_fresh = http_get(ctl_p, "/frame.jpg")
+            assert f_fresh.status == 200u16
+            assert f_fresh.body.len() == 4u64 && f_fresh.body[2u64] == 0xBBu8
+
+            ws_close_fd(ws)
             stop.store(true, .Release)
             std.tasks.Task.join_ok(move server_task)
         }

@@ -40,6 +40,8 @@ pub enum PhoneToGateway {
         wda_ready: bool,
         wda_authorized: Option<bool>,
         transport: str,
+        paused: bool,
+        locked: bool,
     }
     HttpResp {
         id: str,
@@ -259,6 +261,8 @@ pub fn decode_phone_msg(text: str) -> Option<PhoneToGateway> {
             wda_ready: node_bool(root, "wdaReady", false),
             wda_authorized: node_opt_bool(root, "wdaAuthorized"),
             transport: node_str(root, "transport"),
+            paused: node_bool(root, "paused", false),
+            locked: node_bool(root, "locked", false),
         })
     }
     if kind == "http_resp" {

@@ -86,7 +86,18 @@ test "parse_wda_status_health_distinguishes_unauthorized_inproc_from_ready" {
     assert h5.listening
     assert !h5.ready
     assert !h5.authorized
+    assert !h5.paused
+    assert !h5.locked
     assert h5.auth_error.contains("-1004")
+
+    // Paused / locked privacy shield state from v6 InProcessWDAServer.
+    let paused_json = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true,\"authorized\":true,\"paused\":true,\"locked\":false,\"state\":\"paused\"}}")
+    let h6 = parse_wda_status_health(paused_json)
+    assert h6.listening && h6.ready && h6.authorized && h6.paused && !h6.locked
+
+    let sleeping_json = std.bytes.of_str("{\"value\":{\"ready\":true,\"inProcess\":true,\"authorized\":true,\"paused\":false,\"locked\":true,\"state\":\"sleeping\"}}")
+    let h7 = parse_wda_status_health(sleeping_json)
+    assert h7.listening && h7.ready && h7.authorized && !h7.paused && h7.locked
 }
 
 test "local_http_read_timeout_routing" {
@@ -152,11 +163,13 @@ test "gateway_msg_parsing_and_encoding_roundtrip" {
         _ => { assert false },
     }
 
-    let hello = encode_hello_json(true, true, "inproc_wda")
+    let hello = encode_hello_json(true, true, "inproc_wda", true, false)
     assert hello.contains("\"type\":\"hello\"")
     assert hello.contains("\"wdaReady\":true")
     assert hello.contains("\"wdaAuthorized\":true")
     assert hello.contains("\"transport\":\"inproc_wda\"")
+    assert hello.contains("\"paused\":true")
+    assert hello.contains("\"locked\":false")
 
     let jpeg_bytes: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]
     let resp = encode_http_resp_json("req-7", 200u16, [("Content-Type", "image/jpeg")], jpeg_bytes)

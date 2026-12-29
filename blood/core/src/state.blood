@@ -111,6 +111,8 @@ pub struct MetricsData {
     pub last_error: str,
     pub wda_ready: bool,
     pub wda_authorized: bool,
+    pub paused: bool,
+    pub locked: bool,
     pub ws_connected: bool,
     pub frames_sent: u64,
     pub bytes_sent: u64,
@@ -132,6 +134,8 @@ pub fn MetricsData.initial() -> MetricsData {
         last_error: "",
         wda_ready: false,
         wda_authorized: false,
+        paused: false,
+        locked: false,
         ws_connected: false,
         frames_sent: 0u64,
         bytes_sent: 0u64,
@@ -188,6 +192,10 @@ pub fn MetricsData.snapshot_json(m: MetricsData, now_ns: u64) -> str {
     push_json_bool(mut out, m.wda_ready)
     out.push_str(",\"wda_authorized\":")
     push_json_bool(mut out, m.wda_authorized)
+    out.push_str(",\"paused\":")
+    push_json_bool(mut out, m.paused)
+    out.push_str(",\"locked\":")
+    push_json_bool(mut out, m.locked)
     out.push_str(",\"gateway_connected\":")
     push_json_bool(mut out, m.ws_connected)
     out.push_str(",\"ws_connected\":")
@@ -284,6 +292,19 @@ pub fn session_push_frame(
         s.ws_wake_wr
     }
     wake_pipe_signal(wake_fd)
+}
+
+pub fn session_clear_frame(shared: Shared<Mutex<SessionShared>>) {
+    Shared.with_mutex(shared) { mut s =>
+        s.latest_frame = .None
+    }
+}
+
+pub fn session_notify_health_change(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
+    let h_fd = Shared.with_mutex(shared) { mut s =>
+        s.health_wake_wr
+    }
+    wake_pipe_signal(h_fd)
 }
 
 pub fn session_notify_promo(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {

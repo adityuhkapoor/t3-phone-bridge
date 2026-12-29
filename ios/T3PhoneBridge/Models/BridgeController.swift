@@ -52,8 +52,8 @@ final class BridgeController: ObservableObject {
     /// A shorter lock is a dimmed screen or a stray button press. Anything longer means the person
     /// may come back to do something of their own, so the agent waits for an explicit Resume.
     private static let briefLock: TimeInterval = 60
-    /// The core checks in every 5 s. Longer silence means it stopped on its own.
-    private static let coreSilenceLimit: TimeInterval = 12
+    /// Low-frequency safety net; core pushes every state change immediately via `t3bridge_set_status_callback`.
+    private static let coreSilenceLimit: TimeInterval = 30
     /// Follows a connection change closely, then leaves the rest to the core's own check-ins.
     private static let settleDelays: [TimeInterval] = [0.25, 0.5, 0.75, 1, 2]
 
@@ -148,6 +148,12 @@ final class BridgeController: ObservableObject {
         }
         inProcessWDA.onActivity = { [weak self, inbox] activity in
             guard inbox.post(activity) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.handleActivity() }
+            }
+        }
+        core.setStatusCallback { [weak self, inbox] in
+            guard inbox.postCoreStatus() else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.handleActivity() }
             }
@@ -319,6 +325,9 @@ final class BridgeController: ObservableObject {
         } else if let errorMessage, !errorMessage.isEmpty {
             lastControlAuthError = errorMessage
             bannerMessage = errorMessage
+        }
+        if isSessionActive {
+            core.notifyHealthChange()
         }
         status = core.statusSnapshot()
         updatePresentation()
@@ -613,6 +622,9 @@ final class BridgeController: ObservableObject {
     private func syncGate() {
         gate.set(isPaused: isPaused, isLocked: isDeviceLocked)
         ScreenHold.publish(gate.snapshot.hold != nil)
+        if isSessionActive {
+            core.notifyHealthChange()
+        }
     }
 
     private func deviceDidLock() {
@@ -838,6 +850,9 @@ final class BridgeController: ObservableObject {
             let msg = Self.formatAuthError(error)
             lastControlAuthError = msg
             bannerMessage = msg
+        }
+        if isSessionActive {
+            core.notifyHealthChange()
         }
         status = core.statusSnapshot()
         updatePresentation()
@@ -1161,7 +1176,7 @@ final class BridgeController: ObservableObject {
     }
 }
 
-/// Collapses a burst of WDA requests into one main-thread visit.
+/// Collapses bursts of WDA requests and core status pushes into one main-thread visit.
 private final class ActivityInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = false
@@ -1171,6 +1186,14 @@ private final class ActivityInbox: @unchecked Sendable {
     func post(_ activity: WDAActivity) -> Bool {
         lock.withLock {
             if activity == .requestFinished { sawFinishedRequest = true }
+            defer { pending = true }
+            return !pending
+        }
+    }
+
+    /// Returns true when the caller has to schedule the visit for a core status push.
+    func postCoreStatus() -> Bool {
+        lock.withLock {
             defer { pending = true }
             return !pending
         }

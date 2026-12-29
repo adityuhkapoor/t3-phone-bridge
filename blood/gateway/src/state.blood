@@ -37,6 +37,8 @@ pub struct BridgeMeta {
     pub transport: str,
     pub wda_ready: bool,
     pub wda_authorized: bool,
+    pub paused: bool,
+    pub locked: bool,
     pub connected_at_ns: Option<u64>,
 }
 
@@ -48,6 +50,8 @@ pub fn BridgeMeta.empty() -> BridgeMeta {
         transport: "",
         wda_ready: false,
         wda_authorized: false,
+        paused: false,
+        locked: false,
         connected_at_ns: .None,
     }
 }
@@ -230,6 +234,10 @@ pub fn GatewayState.record_auth_reject(mut st: GatewayState, reason: str) {
     st.diagnostics.last_auth_error = .Some(reason.clone())
 }
 
+pub fn GatewayState.is_held(st: GatewayState) -> bool {
+    st.meta.paused || st.meta.locked
+}
+
 pub fn GatewayState.set_hello(
     mut st: GatewayState,
     session_id: u64,
@@ -238,6 +246,8 @@ pub fn GatewayState.set_hello(
     wda_ready: bool,
     wda_authorized: bool,
     transport: str,
+    paused: bool,
+    locked: bool,
 ) {
     if st.meta.session_id == session_id {
         st.meta.device = device.clone()
@@ -245,6 +255,11 @@ pub fn GatewayState.set_hello(
         st.meta.wda_ready = wda_ready
         st.meta.wda_authorized = wda_authorized
         st.meta.transport = transport.clone()
+        st.meta.paused = paused
+        st.meta.locked = locked
+        if paused || locked {
+            st.latest_frame = .None
+        }
     }
 }
 
@@ -430,8 +445,12 @@ pub fn GatewayState.status_json(st: GatewayState, now_ns: u64) -> str {
     push_opt_str(mut out, st.diagnostics.last_disconnect_reason)
     out.push_str(",\"lastFrameAgeMs\":")
     push_opt_u64(mut out, last_frame_age_ms)
+    out.push_str(",\"locked\":")
+    push_bool(mut out, st.meta.locked)
     out.push_str(",\"passkeysRegistered\":")
     out.push_u64(st.auth.passkey_count())
+    out.push_str(",\"paused\":")
+    push_bool(mut out, st.meta.paused)
     out.push_str(",\"rttMs\":")
     push_opt_u64(mut out, st.get_rtt_ms())
     out.push_str(",\"syslogBuffered\":")

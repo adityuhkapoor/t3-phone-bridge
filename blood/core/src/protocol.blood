@@ -87,6 +87,8 @@ pub struct WdaHealth {
     pub ready: bool,
     pub authorized: bool,
     pub in_process: bool,
+    pub paused: bool,
+    pub locked: bool,
     pub pid: Option<u64>,
     pub auth_error: str,
 }
@@ -97,6 +99,8 @@ pub fn WdaHealth.empty() -> WdaHealth {
         ready: false,
         authorized: false,
         in_process: false,
+        paused: false,
+        locked: false,
         pid: .None,
         auth_error: "",
     }
@@ -115,6 +119,8 @@ pub fn parse_wda_status_health(body: [u8]) -> WdaHealth {
             ready: false,
             authorized: false,
             in_process: false,
+            paused: false,
+            locked: false,
             pid: .None,
             auth_error: "",
         }
@@ -133,6 +139,8 @@ pub fn parse_wda_status_health(body: [u8]) -> WdaHealth {
 
     let in_process = try { v.bool_or("inProcess", false)? } catch { std.json.Bad { .. } => false }
     let raw_ready = try { v.bool_or("ready", false)? } catch { std.json.Bad { .. } => false }
+    let paused = try { v.bool_or("paused", false)? } catch { std.json.Bad { .. } => false }
+    let locked = try { v.bool_or("locked", false)? } catch { std.json.Bad { .. } => false }
     let auth_opt: Option<bool> = try { v.opt_bool("authorized")? } catch { std.json.Bad { .. } => .None }
     let authorized = if in_process {
         // Fail closed for in-process WDA: require explicit authorized=true.
@@ -159,6 +167,8 @@ pub fn parse_wda_status_health(body: [u8]) -> WdaHealth {
         ready: raw_ready && authorized,
         authorized: authorized,
         in_process: in_process,
+        paused: paused,
+        locked: locked,
         pid: pid,
         auth_error: auth_error,
     }
@@ -353,14 +363,24 @@ pub fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
     if v { out.push_str("true") } else { out.push_str("false") }
 }
 
-pub fn encode_hello_json(wda_ready: bool, wda_authorized: bool, transport: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(160u64)
+pub fn encode_hello_json(
+    wda_ready: bool,
+    wda_authorized: bool,
+    transport: str,
+    paused: bool,
+    locked: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
     out.push_str("{\"type\":\"hello\",\"device\":\"iPhone\",\"ios\":\"18.7.8\",\"wdaReady\":")
     push_json_bool(mut out, wda_ready)
     out.push_str(",\"wdaAuthorized\":")
     push_json_bool(mut out, wda_authorized)
     out.push_str(",\"transport\":")
     std.json.push_str(mut out, transport)
+    out.push_str(",\"paused\":")
+    push_json_bool(mut out, paused)
+    out.push_str(",\"locked\":")
+    push_json_bool(mut out, locked)
     out.push_str("}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"type\":\"hello\"}" }
 }

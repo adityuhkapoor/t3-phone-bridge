@@ -225,6 +225,19 @@ pub fn c_notify_network_change() {
     }
 }
 
+@export("t3bridge_notify_health_change")
+pub fn c_notify_health_change() {
+    provide { PipeSys, GlobalSlot } {
+        with_session_slot { s_slot, _m =>
+            Shared.with_mutex(s_slot) { mut slot =>
+                if slot is .Some(ref_sess) {
+                    session_notify_health_change(ref_sess.shared)
+                }
+            }
+        }
+    }
+}
+
 @export("t3bridge_update_jwt")
 pub fn c_update_jwt(jwt_token: Option<std.ffi.CStr>) -> i32 {
     let .Some(new_jwt) = opt_cstr_to_string(jwt_token) else { return -1i32 }
@@ -257,6 +270,8 @@ pub fn c_stop_session() -> i32 {
                 m.ws_connected = false
                 m.wda_ready = false
                 m.wda_authorized = false
+                m.paused = false
+                m.locked = false
                 m.auth_expired = false
                 m.agent = AgentActivity.idle()
                 m.state = "idle"

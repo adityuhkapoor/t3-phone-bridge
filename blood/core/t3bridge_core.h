@@ -37,6 +37,10 @@ int32_t t3bridge_start_session(
 // (call from NWPathMonitor on Wi-Fi/5G/Hotspot/VPN path transitions).
 void t3bridge_notify_network_change(void);
 
+// Wakes the diff-only local WDA health poller immediately (without touching the WSS socket)
+// so pause/lock/authorization transitions propagate in a diff-only `hello` within milliseconds.
+void t3bridge_notify_health_change(void);
+
 // Hot-swaps a refreshed JWT token for subsequent WSS reconnects and immediately wakes
 // an auth_expired session. Returns 0 on success, <0 on invalid arg / no session.
 int32_t t3bridge_update_jwt(const char *jwt_token);

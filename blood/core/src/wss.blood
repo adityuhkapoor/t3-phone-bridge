@@ -444,10 +444,10 @@ priv fn wait_auth_expired(
 }
 
 priv fn make_hello_from_metrics(metrics: Shared<Mutex<MetricsData>>) -> str {
-    let (wda_ready, wda_auth, transport) = Shared.with_mutex(metrics) { mut m =>
-        (m.wda_ready, m.wda_authorized, m.transport.clone())
+    let (wda_ready, wda_auth, transport, paused, locked) = Shared.with_mutex(metrics) { mut m =>
+        (m.wda_ready, m.wda_authorized, m.transport.clone(), m.paused, m.locked)
     }
-    encode_hello_json(wda_ready, wda_auth, transport)
+    encode_hello_json(wda_ready, wda_auth, transport, paused, locked)
 }
 
 priv fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -876,10 +876,14 @@ pub fn run_wss_once(
             break
         }
 
-        // Only send a video frame when control tx is completely drained
+        // Only send a video frame when control tx is completely drained and not held (paused/locked)
         if !ws.has_tx() && !transport_wants_write(transport) {
+            let held = Shared.with_mutex(metrics) { mut m => m.paused || m.locked }
             let frame_opt: Option<Vec<u8>> = Shared.with_mutex(session) { mut s =>
-                if s.ctrl_outbox.is_empty() {
+                if held {
+                    s.latest_frame = .None
+                    .None
+                } else if s.ctrl_outbox.is_empty() {
                     std.mem.replace(mut s.latest_frame, .None)
                 } else {
                     .None

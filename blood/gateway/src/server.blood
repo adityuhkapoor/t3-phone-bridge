@@ -568,6 +568,8 @@ priv fn register_bridge(
         transport: "",
         wda_ready: false,
         wda_authorized: false,
+        paused: false,
+        locked: false,
         connected_at_ns: .Some(now_ns),
     }
 
@@ -1115,9 +1117,9 @@ priv fn process_ws_inbox(
                         srv.conns.insert(conn_id, move c)
                         if t3_bridge_gateway.protocol.decode_phone_msg(text) is .Some(env) {
                             match env {
-                                .Hello { device, ios, wda_ready, wda_authorized, transport } => {
+                                .Hello { device, ios, wda_ready, wda_authorized, transport, paused, locked } => {
                                     let authz = wda_authorized ?? wda_ready
-                                    srv.state.set_hello(sess, device, ios, wda_ready, authz, transport)
+                                    srv.state.set_hello(sess, device, ios, wda_ready, authz, transport, paused, locked)
                                 }
                                 .HttpResp { id, status, headers, body_b64 } => {
                                     handle_phone_http_resp(mut srv, mut poller, id, status, headers, body_b64, now_ns)
@@ -1144,7 +1146,9 @@ priv fn process_ws_inbox(
                     }
                     .Binary { data } => {
                         srv.conns.insert(conn_id, move c)
-                        if t3_bridge_gateway.protocol.decode_binary_frame(data) is .Ok(df) {
+                        if srv.state.is_held() {
+                            // Privacy shield: drop incoming ReplayKit frames while paused or locked.
+                        } else if t3_bridge_gateway.protocol.decode_binary_frame(data) is .Ok(df) {
                             let k = df.header.kind
                             if (k == t3_bridge_gateway.protocol.FRAME_KIND_JPEG || k == t3_bridge_gateway.protocol.FRAME_KIND_H264) && !df.payload.is_empty() {
                                 let snap = srv.state.push_frame(k, df.header.width, df.header.height, move df.payload, now_ns)

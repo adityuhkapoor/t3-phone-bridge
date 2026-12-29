@@ -120,14 +120,16 @@ priv fn wait_pipe_timeout(wake_rd_fd: i32, timeout_ms: u64) needs { std.sys.Poll
 
 /// Battery-optimal diff-only health poller:
 /// - Polls localhost 127.0.0.1:8100/status every 15s when steady/healthy, 5s when unhealthy.
-/// - Wakes immediately on network change or cancel via `wake_rd_fd`.
-/// - ONLY notifies WSS to emit a `hello` update when (wda_ready, wda_authorized, transport, auth_error) changed!
+/// - Wakes immediately on network change, pause/lock gate change, or cancel via `wake_rd_fd`.
+/// - ONLY notifies WSS to emit a `hello` update when (wda_ready, wda_authorized, transport, auth_error, paused, locked) changed!
 priv fn health_thread_entry(move args: HealthThreadArgs)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PipeSys, StatusNotify }
 {
     let HealthThreadArgs { wda_port, wake_rd_fd, pool, session, metrics } = move args
     let last_announced_ready = false
     let last_announced_auth = false
+    let last_announced_paused = false
+    let last_announced_locked = false
     let last_announced_transport: str = ""
     let last_announced_err: str = ""
     let has_announced = false
@@ -136,10 +138,14 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
         let health = check_wda_health(pool, wda_port)
         let new_ready = false
         let new_auth = false
+        let new_paused = false
+        let new_locked = false
         let new_transport: str = "screen_only"
         let new_err: str = ""
 
         if health.listening {
+            new_paused = health.paused
+            new_locked = health.locked
             if health.in_process {
                 if health.ready && health.authorized {
                     new_ready = true
@@ -167,6 +173,8 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
         let changed = !has_announced
             || new_ready != last_announced_ready
             || new_auth != last_announced_auth
+            || new_paused != last_announced_paused
+            || new_locked != last_announced_locked
             || new_transport != last_announced_transport
             || new_err != last_announced_err
 
@@ -174,12 +182,16 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
             has_announced = true
             last_announced_ready = new_ready
             last_announced_auth = new_auth
+            last_announced_paused = new_paused
+            last_announced_locked = new_locked
             last_announced_transport = new_transport.clone()
             last_announced_err = new_err.clone()
 
             Shared.with_mutex(metrics) { mut m =>
                 m.wda_ready = new_ready
                 m.wda_authorized = new_auth
+                m.paused = new_paused
+                m.locked = new_locked
                 m.transport = new_transport.clone()
                 if !new_err.is_empty() {
                     m.last_error = new_err.clone()
@@ -189,6 +201,9 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
                 if new_ready && m.ws_connected && !m.auth_expired {
                     m.state = "connected"
                 }
+            }
+            if new_paused || new_locked {
+                session_clear_frame(session)
             }
             session_notify_promo(session)
             notify_status_changed()
@@ -443,6 +458,8 @@ pub fn session_main_thread(move args: SessionThreadArgs)
         m.ws_connected = false
         m.wda_ready = false
         m.wda_authorized = false
+        m.paused = false
+        m.locked = false
         m.auth_expired = false
         m.state = "idle"
     }

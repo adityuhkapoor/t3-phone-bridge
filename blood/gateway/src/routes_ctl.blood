@@ -74,6 +74,20 @@ pub fn write_status_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.sta
 }
 
 pub fn write_latest_frame_response(mut out: std.bytes.Bytes, st: t3_bridge_gateway.state.GatewayState, keep_alive: bool) {
+    if st.is_held() {
+        let body = if st.meta.locked {
+            if st.meta.paused {
+                "{\"error\":\"device_locked\",\"message\":\"The phone is locked. Wait until the user unlocks it.\",\"paused\":true,\"locked\":true}"
+            } else {
+                "{\"error\":\"device_locked\",\"message\":\"The phone is locked. Wait until the user unlocks it.\",\"paused\":false,\"locked\":true}"
+            }
+        } else {
+            "{\"error\":\"paused_by_user\",\"message\":\"The user paused the session. Wait until they resume.\",\"paused\":true,\"locked\":false}"
+        }
+        let hdrs: Vec<t3_bridge_gateway.protocol.HeaderPair> = [t3_bridge_gateway.protocol.HeaderPair { name: "Cache-Control", value: "no-store" }]
+        t3_bridge_gateway.http_wire.write_json_response(mut out, 423u16, body, hdrs, keep_alive)
+        return
+    }
     let .Some(f) = st.latest_frame else {
         let empty: Vec<u8> = Vec.new()
         t3_bridge_gateway.http_wire.write_http_response(mut out, 204u16, Vec.new(), empty, keep_alive)
