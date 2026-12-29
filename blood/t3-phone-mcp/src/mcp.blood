@@ -6,14 +6,14 @@ pub const SERVER_VERSION: str = "5.0.0"
 pub const TOOLS_SCHEMA_JSON: str = r#"[
   {
     "name": "phone_observe",
-    "description": "Observe the live iPhone screen and/or accessibility elements in ONE call. Returns compact JSON metadata (pts, elements, ms) plus an inline JPEG image block (omitted when mode='elements' and elements are present).",
+    "description": "Observe the live iPhone screen and/or accessibility elements in ONE round-trip (GET /observe). Returns compact JSON (pts, ui, img, ms) where ui uses one line per element: e1 Btn \"Label\" cx,cy (optional val=\"...\"), plus an inline JPEG image block. Prefer mode='elements' on text-heavy native screens (0 vision tokens, fastest TTFT).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "mode": {
           "type": "string",
           "enum": ["auto", "vision", "elements", "both"],
-          "description": "auto (default): elements + inline JPEG; vision: JPEG only; elements: accessibility tree only (0 vision tokens when available); both: force elements + JPEG."
+          "description": "auto (default): compact ui + inline JPEG; vision: JPEG only; elements: compact ui only (0 vision tokens, fastest TTFT on text-heavy native screens); both: force compact ui + JPEG."
         },
         "maxDim": {
           "type": "integer",
@@ -28,42 +28,46 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "phone_act",
-    "description": "Execute ONE iPhone UI action and return the post-action observation (elements + inline JPEG) in ONE tool call. Coordinates are in iOS points (from pts).",
+    "description": "Execute ONE iPhone UI action with smart waitSettled and post-action observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG. Prefer tap_and_type or phone_batch to minimize turns; coordinates are in iOS points (from pts).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["tap", "tap_ref", "tap_label", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "wait"]
+          "enum": ["tap", "tap_ref", "tap_label", "tap_and_type", "double_tap", "long_press", "swipe", "keys", "button", "launch", "activate", "wait", "wait_settled"]
         },
         "x": {"type": "number"},
         "y": {"type": "number"},
         "ref": {"type": "string", "description": "Element ref from phone_observe (e.g. e3)"},
-        "label": {"type": "string", "description": "Element label/name substring for tap_label"},
-        "text": {"type": "string", "description": "Text to type for op='keys'"},
+        "label": {"type": "string", "description": "Element label/name substring for tap_label/tap_and_type"},
+        "text": {"type": "string", "description": "Text to type for op='keys' or op='tap_and_type'"},
+        "submit": {"type": "boolean", "description": "Press Return/submit after typing for tap_and_type/keys (default false)"},
+        "delayMs": {"type": "integer", "description": "Delay in ms between tap and typing for tap_and_type (default 80)"},
+        "minMs": {"type": "integer", "description": "Minimum wait in ms for wait_settled (default 80)"},
+        "maxMs": {"type": "integer", "description": "Maximum wait in ms for wait_settled (default 600)"},
         "fromX": {"type": "number"},
         "fromY": {"type": "number"},
         "toX": {"type": "number"},
         "toY": {"type": "number"},
-        "duration": {"type": "number", "description": "Seconds for swipe/long_press"},
+        "duration": {"type": "number", "description": "Seconds for swipe/long_press/tap"},
         "button": {"type": "string", "description": "Button name for op='button' (home, volumeUp, volumeDown)"},
         "bundleId": {"type": "string", "description": "App bundle ID for launch/activate"},
         "ms": {"type": "integer", "description": "Milliseconds for op='wait'"},
         "observe": {
           "type": "string",
           "enum": ["auto", "vision", "elements", "both", "none"],
-          "description": "Post-action observation mode (default auto)"
+          "description": "Post-action observation mode (default auto; use 'elements' for 0 vision tokens on native screens)"
         },
         "maxDim": {"type": "integer", "description": "Default 480"},
         "quality": {"type": "number", "description": "Default 0.55"},
-        "settleMs": {"type": "integer", "description": "Wait before observing (default 250)"}
+        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"}
       }
     }
   },
   {
     "name": "phone_batch",
-    "description": "Execute multiple iPhone UI steps in ONE round-trip (POST /wda/batch with automatic sequential fallback) and return a single inline post-batch observation.",
+    "description": "Execute multiple iPhone UI steps + smart waitSettled + post-batch observation in ONE round-trip (fused POST /wda/batch). Returns compact ui lines (e1 Btn \"Label\" cx,cy) + inline JPEG. Prefer phone_batch and tap_and_type to minimize turns.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
@@ -71,16 +75,16 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "steps": {
           "type": "array",
           "items": {"type": "object"},
-          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, double_tap, long_press, swipe, keys, button, launch, activate, wait)."
+          "description": "Ordered action steps using the same fields as phone_act (tap, tap_ref, tap_label, tap_and_type, double_tap, long_press, swipe, keys, button, launch, activate, wait, wait_settled; supports submit, delayMs, minMs, maxMs)."
         },
         "observe": {
           "type": "string",
           "enum": ["auto", "vision", "elements", "both", "none"],
-          "description": "Post-batch observation mode (default auto)"
+          "description": "Post-batch observation mode (default auto; use 'elements' for 0 vision tokens on native screens)"
         },
         "maxDim": {"type": "integer", "description": "Default 480"},
         "quality": {"type": "number", "description": "Default 0.55"},
-        "settleMs": {"type": "integer", "description": "Wait before observing (default 250)"}
+        "settleMs": {"type": "integer", "description": "Fixed wait in ms before observing (omit to use smart waitSettled 80..600ms)"}
       }
     }
   },
