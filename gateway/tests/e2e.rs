@@ -1030,3 +1030,131 @@ async fn heal_endpoint_reports_truthful_authorization_and_supports_interactive_q
         assert_eq!(ctl_json["heal"], body);
     }
 }
+
+#[tokio::test]
+async fn heal_success_immediately_updates_cached_status_snapshot() {
+    let (_, _, ctl, app) = spawn_gateway(None).await;
+    let client = reqwest::Client::new();
+    let ws = format!(
+        "{}?token={}",
+        app.config.gateway_wss_url,
+        app.auth.mint_jwt("test").unwrap()
+    );
+    let (phone, _) = tokio_tungstenite::connect_async(&ws).await.unwrap();
+    let (mut ws_tx, mut ws_rx) = phone.split();
+
+    // Phone connects initially in unauthorized state, and gateway has a stale auth error.
+    let hello = serde_json::to_string(&PhoneToGateway::Hello {
+        device: "TestPhone".into(),
+        ios: "18.7.8".into(),
+        wda_ready: false,
+        wda_authorized: Some(false),
+        transport: "inproc_unauth".into(),
+    })
+    .unwrap();
+    ws_tx.send(Message::Text(hello.into())).await.unwrap();
+    app.record_auth_reject("stale auth error").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let pre: Value = client
+        .get(format!("http://{ctl}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre["wdaReady"], false);
+    assert_eq!(pre["wdaAuthorized"], false);
+    assert_eq!(pre["transport"], "inproc_unauth");
+    assert_eq!(pre["lastAuthError"], "stale auth error");
+
+    // Failed heal MUST NOT flip cached health to ready.
+    let fail_url = format!("http://{ctl}/heal");
+    let fail_client = client.clone();
+    let fail_task = tokio::spawn(async move {
+        fail_client
+            .post(&fail_url)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let fail_req = next_json(&mut ws_rx).await;
+    let fail_body = json!({"healed": false, "authorized": false, "error": "LAErrorNotInteractive"});
+    ws_tx
+        .send(Message::Text(
+            serde_json::to_string(&PhoneToGateway::HttpResp {
+                id: fail_req["id"].as_str().unwrap().to_string(),
+                status: 503,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body_b64: BASE64_STD.encode(serde_json::to_vec(&fail_body).unwrap()),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let fail_json = tokio::time::timeout(Duration::from_secs(2), fail_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_json["ok"], false);
+    assert_eq!(fail_json["status"]["wdaReady"], false);
+    assert_eq!(fail_json["status"]["wdaAuthorized"], false);
+    assert_eq!(fail_json["status"]["transport"], "inproc_unauth");
+    assert_eq!(fail_json["status"]["lastAuthError"], "stale auth error");
+
+    // Successful heal MUST immediately refresh the returned status snapshot and subsequent /status.
+    let ok_url = format!("http://{ctl}/heal");
+    let ok_client = client.clone();
+    let ok_task = tokio::spawn(async move {
+        ok_client
+            .post(&ok_url)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let ok_req = next_json(&mut ws_rx).await;
+    let ok_body = json!({"healed": true, "authorized": true, "value": {"healed": true, "authorized": true}});
+    ws_tx
+        .send(Message::Text(
+            serde_json::to_string(&PhoneToGateway::HttpResp {
+                id: ok_req["id"].as_str().unwrap().to_string(),
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body_b64: BASE64_STD.encode(serde_json::to_vec(&ok_body).unwrap()),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ok_json = tokio::time::timeout(Duration::from_secs(2), ok_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["status"]["wdaReady"], true);
+    assert_eq!(ok_json["status"]["wdaAuthorized"], true);
+    assert_eq!(ok_json["status"]["transport"], "inproc_wda");
+    assert!(ok_json["status"]["lastAuthError"].is_null());
+
+    let post: Value = client
+        .get(format!("http://{ctl}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post["wdaReady"], true);
+    assert_eq!(post["wdaAuthorized"], true);
+    assert_eq!(post["transport"], "inproc_wda");
+    assert!(post["lastAuthError"].is_null());
+}

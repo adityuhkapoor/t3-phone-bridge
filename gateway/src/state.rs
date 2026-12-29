@@ -372,6 +372,21 @@ impl AppState {
         }
     }
 
+    pub async fn mark_wda_healed(&self, session_id: u64) {
+        {
+            let mut meta = self.meta.write().await;
+            if meta.session_id == session_id {
+                meta.wda_ready = true;
+                meta.wda_authorized = true;
+                meta.transport = "inproc_wda".to_string();
+            }
+        }
+        {
+            let mut diag = self.diagnostics.write().await;
+            diag.last_auth_error = None;
+        }
+    }
+
     pub fn alloc_req_id(&self) -> String {
         self.next_req_id.fetch_add(1, Ordering::Relaxed).to_string()
     }
