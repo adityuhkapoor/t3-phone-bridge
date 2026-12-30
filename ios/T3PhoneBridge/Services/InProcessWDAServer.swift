@@ -722,22 +722,27 @@ final class InProcessWDAServer {
     }
 
     private func diagnosticFields() -> [String: Any] {
+        let enabled = driver.automationModeEnabled
+        let reqAuth = driver.automationModeRequiresAuth
+        let authorized = driver.isAuthorized
+        let needsUserAuth = (enabled == false && reqAuth == true) || (!authorized && driver.hasProbedAuthorization && enabled != true && reqAuth == true)
         var fields: [String: Any] = [
             "authError": driver.lastAuthError,
             "lastAuthError": driver.lastAuthError,
             "sessionInvalidated": driver.isSessionInvalidated,
             "pid": driver.currentPID,
             "sessionUUID": driver.sessionUUID,
-            "detail": driver.lastStatusDetail
+            "detail": driver.lastStatusDetail,
+            "needsUserAuth": needsUserAuth
         ]
         if !driver.lastAuthErrorDomain.isEmpty {
             fields["lastAuthErrorDomain"] = driver.lastAuthErrorDomain
             fields["lastAuthErrorCode"] = driver.lastAuthErrorCode
         }
-        if let enabled = driver.automationModeEnabled {
+        if let enabled {
             fields["automationModeEnabled"] = enabled
         }
-        if let reqAuth = driver.automationModeRequiresAuth {
+        if let reqAuth {
             fields["automationModeRequiresAuth"] = reqAuth
         }
         return fields
@@ -773,7 +778,9 @@ final class InProcessWDAServer {
             switch (method, normalizedPath) {
             case ("GET", "/status"):
                 let size = driver.windowSizePoints()
-                let authorized = driver.isAuthorized
+                var statusPayload = diagnosticFields()
+                let needsUserAuth = (statusPayload["needsUserAuth"] as? Bool) ?? false
+                let authorized = !needsUserAuth && driver.isAuthorized
                 let ready = driver.isReady && authorized
                 let gateState = gate.snapshot
                 let springboardLocked = DarwinLockStateDetector.isLocked()
@@ -782,7 +789,6 @@ final class InProcessWDAServer {
                 // `ready` keeps describing the driver, so a pause never looks like something to heal.
                 let stateStr = holdState
                     ?? (ready ? "success" : (driver.isReady ? "unauthorized" : "not_ready"))
-                var statusPayload = diagnosticFields()
                 if let telemetry = telemetryProvider?() {
                     for (key, value) in telemetry {
                         statusPayload[key] = value
@@ -793,6 +799,7 @@ final class InProcessWDAServer {
                 statusPayload["driverReady"] = driver.isReady
                 statusPayload["authorized"] = authorized
                 statusPayload["authProbed"] = driver.hasProbedAuthorization
+                statusPayload["needsUserAuth"] = needsUserAuth
                 statusPayload["state"] = stateStr
                 statusPayload["paused"] = gateState.isPaused
                 statusPayload["locked"] = effectiveLocked
@@ -1174,6 +1181,40 @@ final class InProcessWDAServer {
                             "error": "WDA server deallocated"
                         ])
                     }
+                    if !interactive {
+                        let reqAuth = self.driver.automationModeRequiresAuth
+                        let enabled = self.driver.automationModeEnabled
+                        if reqAuth == true && enabled == false {
+                            let msg = "Interactive Face ID / passcode authorization required. Open T3 Bridge and tap Authorize Control."
+                            await self.onHealComplete?(false, msg)
+                            var payload = self.diagnosticFields()
+                            payload["healed"] = false
+                            payload["authorized"] = false
+                            payload["interactive"] = false
+                            payload["needsUserAuth"] = true
+                            payload["error"] = "needs_user_authorize"
+                            payload["message"] = msg
+                            if (payload["authError"] as? String ?? "").isEmpty {
+                                payload["authError"] = msg
+                            }
+                            if (payload["lastAuthError"] as? String ?? "").isEmpty {
+                                payload["lastAuthError"] = msg
+                            }
+                            let topLevel: [String: Any] = [
+                                "sessionId": sid,
+                                "healed": false,
+                                "authorized": false,
+                                "needsUserAuth": true,
+                                "error": "needs_user_authorize",
+                                "message": msg,
+                                "lastAuthError": payload["lastAuthError"] as? String ?? msg,
+                                "automationModeEnabled": false,
+                                "automationModeRequiresAuth": true,
+                                "value": payload
+                            ]
+                            return (503, topLevel)
+                        }
+                    }
                     await self.onPrepareHeal?()
 
                     var healResult = self.driver.lastStatusDetail
@@ -1197,6 +1238,7 @@ final class InProcessWDAServer {
                             "sessionId": sid,
                             "healed": true,
                             "authorized": true,
+                            "needsUserAuth": (payload["needsUserAuth"] as? Bool) ?? false,
                             "lastAuthError": self.driver.lastAuthError,
                             "value": payload
                         ]
@@ -1240,6 +1282,7 @@ final class InProcessWDAServer {
                         "sessionId": sid,
                         "healed": false,
                         "authorized": false,
+                        "needsUserAuth": (payload["needsUserAuth"] as? Bool) ?? false,
                         "error": errMsg,
                         "lastAuthError": payload["lastAuthError"] as? String ?? errMsg,
                         "value": payload

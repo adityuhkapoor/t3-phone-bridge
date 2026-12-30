@@ -855,10 +855,27 @@ priv fn observe_with_hybrid_mirror(
                             image_mime: "image/jpeg",
                         })
                     }
+                    .NeedsUserAuth { status } => {
+                        notify_needs_user_auth(mut b)
+                        return .Some(Observation {
+                            text_json: format_needs_user_auth_json_status(status, 0u64, t0.elapsed_ms()),
+                            image_b64: .None,
+                            image_mime: "image/jpeg",
+                        })
+                    }
                     .Failed => { return .None }
                 }
             }
-            .Some(_) => {
+            .Some(resp) => {
+                let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+                if response_needs_user_auth(raw) {
+                    notify_needs_user_auth(mut b)
+                    return .Some(Observation {
+                        text_json: format_needs_user_auth_json_status(resp.status, 0u64, t0.elapsed_ms()),
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    })
+                }
                 return .None
             }
             .None => {
@@ -872,6 +889,14 @@ priv fn observe_with_hybrid_mirror(
             .Locked { json } => {
                 return .Some(Observation {
                     text_json: json,
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                })
+            }
+            .NeedsUserAuth { status } => {
+                notify_needs_user_auth(mut b)
+                return .Some(Observation {
+                    text_json: format_needs_user_auth_json_status(status, 0u64, t0.elapsed_ms()),
                     image_b64: .None,
                     image_mime: "image/jpeg",
                 })
@@ -1507,6 +1532,188 @@ pub fn is_locked_observation(obs: Observation) -> bool {
     obs.image_b64.is_none() && obs.text_json.starts_with("{\"ok\":false,\"httpStatus\":423,")
 }
 
+priv fn notify_needs_user_auth(mut b: BridgeClient)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let payload = "{\"state\":\"needs_user\",\"summary\":\"Tap Authorize Control in T3 Bridge\"}"
+    let _ = ctl_req(mut b, "POST", "/agent-state", payload, 1500u64)
+}
+
+priv fn text_needs_user_auth(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let low = t3_phone_mcp.http.ascii_lower(text)
+    low.contains("xctdaemonerrordomain(41)")
+        || low.contains("timed out waiting for enableautomationmode")
+        || low.contains("interactive authentication required")
+        || low.contains("auth=denied(41)")
+}
+
+priv fn obj_explicitly_authorized(obj: std.json.Value) -> bool {
+    if !obj.is_object() {
+        return false
+    }
+    if jbool(obj, "needsUserAuth") is .Some(false) {
+        return true
+    }
+    if jbool(obj, "authorized") is .Some(true) {
+        let mode_disabled = jbool(obj, "automationModeEnabled") is .Some(false)
+        let needs_true = jbool(obj, "needsUserAuth") is .Some(true)
+        if !mode_disabled && !needs_true {
+            return true
+        }
+    }
+    false
+}
+
+priv fn obj_needs_user_auth(obj: std.json.Value) -> bool {
+    if !obj.is_object() {
+        return false
+    }
+    if jbool(obj, "needsUserAuth") is .Some(true) {
+        return true
+    }
+    if jstr(obj, "error") is .Some(err) {
+        if err == "needs_user_authorize" || text_needs_user_auth(err) {
+            return true
+        }
+    }
+    if jstr(obj, "message") is .Some(msg) {
+        if text_needs_user_auth(msg) {
+            return true
+        }
+    }
+    if jstr(obj, "authError") is .Some(aerr) {
+        if text_needs_user_auth(aerr) {
+            return true
+        }
+    }
+    if jstr(obj, "lastAuthError") is .Some(laerr) {
+        if text_needs_user_auth(laerr) {
+            return true
+        }
+    }
+    let authorized_true = jbool(obj, "authorized") is .Some(true)
+    let needs_false = jbool(obj, "needsUserAuth") is .Some(false)
+    if !authorized_true && !needs_false {
+        if jstr(obj, "detail") is .Some(det) {
+            if text_needs_user_auth(det) {
+                return true
+            }
+        }
+    }
+    if jstr(obj, "reason") is .Some(rsn) {
+        if text_needs_user_auth(rsn) {
+            return true
+        }
+    }
+    let requires_auth = jbool(obj, "automationModeRequiresAuth") ?? false
+    if requires_auth {
+        let mode_disabled = jbool(obj, "automationModeEnabled") is .Some(false)
+        let not_authorized = jbool(obj, "authorized") is .Some(false)
+        let not_healed = jbool(obj, "healed") is .Some(false)
+        if mode_disabled || not_authorized || not_healed {
+            return true
+        }
+    }
+    false
+}
+
+pub fn response_needs_user_auth(body: str) -> bool {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(v) = parsed_opt else {
+        return text_needs_user_auth(trimmed)
+    }
+    if !v.is_object() {
+        return text_needs_user_auth(trimmed)
+    }
+    if obj_explicitly_authorized(v) {
+        return false
+    }
+    if v.get_view("value") is .Some(vv) {
+        if obj_explicitly_authorized(vv) {
+            return false
+        }
+    }
+    if v.get_view("wda") is .Some(wv) {
+        if wv.get_view("value") is .Some(wvv) {
+            if obj_explicitly_authorized(wvv) {
+                return false
+            }
+        }
+    }
+    if obj_needs_user_auth(v) {
+        return true
+    }
+    if v.get_view("value") is .Some(vv) {
+        if obj_needs_user_auth(vv) {
+            return true
+        }
+    }
+    if v.get_view("heal") is .Some(hv) {
+        if obj_needs_user_auth(hv) {
+            return true
+        }
+        if hv.get_view("value") is .Some(hvv) {
+            if obj_needs_user_auth(hvv) {
+                return true
+            }
+        }
+    }
+    if v.get_view("wda") is .Some(wv) {
+        if obj_needs_user_auth(wv) {
+            return true
+        }
+        if wv.get_view("value") is .Some(wvv) {
+            if obj_needs_user_auth(wvv) {
+                return true
+            }
+        }
+    }
+    if v.get_view("results") is .Some(rv) {
+        if rv.is_array() {
+            let i: u64 = 0u64
+            let n = rv.len()
+            while i < n {
+                if rv.at_view(i) is .Some(item) {
+                    if obj_needs_user_auth(item) {
+                        return true
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    false
+}
+
+priv fn format_needs_user_auth_json_status(http_status: u16, executed: u64, ms: u64) -> str {
+    let status_kv = if http_status > 0u16 { ",\"httpStatus\":${http_status}" } else { "" }
+    let exec_kv = if executed > 0u64 { ",\"executed\":${executed}" } else { "" }
+    "{\"ok\":false,\"needsUserAuth\":true,\"wdaAuthorized\":false,\"error\":\"needs_user_authorize\",\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID).\"${status_kv}${exec_kv},\"ms\":${ms}}"
+}
+
+priv fn format_needs_user_auth_json_batch(http_status: u16, step: u64, executed: u64, ms: u64) -> str {
+    let status_kv = if http_status > 0u16 { ",\"httpStatus\":${http_status}" } else { "" }
+    "{\"ok\":false,\"needsUserAuth\":true,\"wdaAuthorized\":false,\"error\":\"needs_user_authorize\",\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID).\"${status_kv},\"step\":${step},\"executed\":${executed},\"ms\":${ms}}"
+}
+
+priv fn is_already_needs_user_auth(obs: Observation) -> bool {
+    obs.image_b64.is_none()
+        && obs.text_json.contains("\"needsUserAuth\":true")
+        && obs.text_json.contains("\"error\":\"needs_user_authorize\"")
+        && obs.text_json.contains("\"actionRequired\":")
+}
+
 pub fn is_unauthorized_wda_observation(obs: Observation) -> bool {
     if is_locked_observation(obs) || obs.image_b64.is_some() {
         return false
@@ -1526,6 +1733,7 @@ pub fn is_unauthorized_wda_observation(obs: Observation) -> bool {
         || low.contains("enableautomationmode")
         || low.contains("\"wdaauthorized\":false")
         || low.contains("xctdaemon")
+        || response_needs_user_auth(obs.text_json)
 }
 
 priv fn has_wda_authorized_false(val: std.json.Value) -> bool {
@@ -1604,32 +1812,52 @@ priv fn format_http_error_json(resp: t3_phone_mcp.http.HttpResponse, ms: u64) ->
     "{\"ok\":false,\"httpStatus\":${resp.status}${unauth_kv},\"error\":${std.json.encode(msg)},\"ms\":${ms}}"
 }
 
-priv fn try_silent_auto_heal(mut b: BridgeClient) -> bool
+priv enum HealAttempt {
+    Healed
+    NeedsUserAuth
+    Failed
+}
+
+priv fn try_silent_auto_heal(mut b: BridgeClient) -> HealAttempt
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     match ctl_req(mut b, "POST", "/heal", "{}", 4000u64) {
-        .Some(r) if r.status == 200u16 => {
-            let parsed_opt: Option<std.json.Value> = try {
-                Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
-            } catch {
-                std.json.Bad { .. } => Option.None
-            }
-            match parsed_opt {
-                .Some(v) => {
-                    let auth = jbool(v, "authorized") ?? false
-                    let healed = jbool(v, "healed") ?? false
-                    auth || healed
+        .Some(r) => {
+            let raw = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+            if r.status == 200u16 {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
                 }
-                .None => false,
+                match parsed_opt {
+                    .Some(v) => {
+                        let auth = jbool(v, "authorized") ?? false
+                        let healed = jbool(v, "healed") ?? false
+                        if auth || healed {
+                            return .Healed
+                        }
+                        if response_needs_user_auth(raw) {
+                            return .NeedsUserAuth
+                        }
+                        .Failed
+                    }
+                    .None => if response_needs_user_auth(raw) { .NeedsUserAuth } else { .Failed },
+                }
+            } else if response_needs_user_auth(raw) {
+                .NeedsUserAuth
+            } else {
+                .Failed
             }
         }
-        _ => false,
+        _ => .Failed,
     }
 }
 
 priv enum ElementsFetch {
     Ok
     Locked { json: str }
+    NeedsUserAuth { status: u16 }
     Failed
 }
 
@@ -1649,6 +1877,7 @@ priv enum OpOutcome {
     Locked { json: str }
     Err { msg: str }
     ErrUnauth { msg: str }
+    ErrNeedsUserAuth { status: u16 }
 }
 
 priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
@@ -2014,6 +2243,11 @@ priv fn fetch_elements(mut b: BridgeClient) -> ElementsFetch
                     return .Ok
                 }
             }
+        } else {
+            let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+            if response_needs_user_auth(raw) {
+                return .NeedsUserAuth { status: resp.status }
+            }
         }
     }
     .Failed
@@ -2283,6 +2517,15 @@ priv fn observe_with_min_ts_wda(
             }
             .Some(resp) => {
                 let ms = t0.elapsed_ms()
+                let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+                if response_needs_user_auth(raw) {
+                    notify_needs_user_auth(mut b)
+                    return Observation {
+                        text_json: format_needs_user_auth_json_status(resp.status, 0u64, ms),
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    }
+                }
                 return Observation {
                     text_json: format_http_error_json(resp, ms),
                     image_b64: .None,
@@ -2311,6 +2554,14 @@ priv fn observe_with_min_ts_wda(
             .Locked { json } => {
                 return Observation {
                     text_json: json,
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                }
+            }
+            .NeedsUserAuth { status } => {
+                notify_needs_user_auth(mut b)
+                return Observation {
+                    text_json: format_needs_user_auth_json_status(status, 0u64, t0.elapsed_ms()),
                     image_b64: .None,
                     image_mime: "image/jpeg",
                 }
@@ -2452,11 +2703,32 @@ pub fn observe_with_wait(
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let res = observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
-    if is_unauthorized_wda_observation(res) {
-        if try_silent_auto_heal(mut b) {
-            return observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
-        }
+    if is_already_needs_user_auth(res) {
         return res
+    }
+    if is_unauthorized_wda_observation(res) {
+        if response_needs_user_auth(res.text_json) {
+            notify_needs_user_auth(mut b)
+            return Observation {
+                text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            }
+        }
+        match try_silent_auto_heal(mut b) {
+            .Healed => {
+                return observe_with_min_ts(mut b, mode, max_dim, quality, extra_prefix_kv, 0i64)
+            }
+            .NeedsUserAuth => {
+                notify_needs_user_auth(mut b)
+                return Observation {
+                    text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                }
+            }
+            .Failed => { return res }
+        }
     }
     let wait_ms = clamp_i64(wait_for_unlock_ms, 0i64, 120000i64)
     if wait_ms > 0i64 && is_locked_observation(res) {
@@ -2488,6 +2760,7 @@ pub fn observe(
 priv enum ResolvedCoord {
     Found { x: f64, y: f64 }
     Locked { json: str }
+    NeedsUserAuth { status: u16 }
     NotFound
 }
 
@@ -2495,8 +2768,10 @@ priv fn resolve_ref(mut b: BridgeClient, ref_id: str) -> ResolvedCoord
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     if b.elements.is_empty() {
-        if fetch_elements(mut b) is .Locked { json } {
-            return .Locked { json: json }
+        match fetch_elements(mut b) {
+            .Locked { json } => { return .Locked { json: json } }
+            .NeedsUserAuth { status } => { return .NeedsUserAuth { status: status } }
+            _ => ()
         }
     }
     let i: u64 = 0u64
@@ -2514,8 +2789,10 @@ priv fn resolve_label(mut b: BridgeClient, needle: str) -> ResolvedCoord
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     if b.elements.is_empty() {
-        if fetch_elements(mut b) is .Locked { json } {
-            return .Locked { json: json }
+        match fetch_elements(mut b) {
+            .Locked { json } => { return .Locked { json: json } }
+            .NeedsUserAuth { status } => { return .NeedsUserAuth { status: status } }
+            _ => ()
         }
     }
     let low = t3_phone_mcp.http.ascii_lower(needle)
@@ -2541,6 +2818,10 @@ priv fn resolve_label(mut b: BridgeClient, needle: str) -> ResolvedCoord
 }
 
 priv fn http_err_outcome(resp: t3_phone_mcp.http.HttpResponse) -> OpOutcome {
+    let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+    if response_needs_user_auth(raw) {
+        return .ErrNeedsUserAuth { status: resp.status }
+    }
     let (msg, unauth) = format_http_error_parts(resp)
     if unauth {
         .ErrUnauth { msg: msg }
@@ -2649,6 +2930,7 @@ priv fn exec_single_wda_op(
             polls = polls + 1u64
             match refresh_elements_for_mcp_op(mut b) {
                 .Locked { json } => { return .Locked { json: json } }
+                .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                 .Ok => {
                     if lookup_any_label_pure(b.elements, lbl) is .Some((matched, cx, cy)) {
                         let route = "observe"
@@ -2660,6 +2942,7 @@ priv fn exec_single_wda_op(
                                 .Locked { json } => { return .Locked { json: json } }
                                 .Err { msg } => { return .Err { msg: msg } }
                                 .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                                .ErrNeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                                 _ => ()
                             }
                         }
@@ -2694,6 +2977,7 @@ priv fn exec_single_wda_op(
         }
         match refresh_elements_for_mcp_op(mut b) {
             .Locked { json } => { return .Locked { json: json } }
+            .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
             .Failed => { return .Err { msg: "failed to read UI elements before dial_dtmf" } }
             .Ok => ()
         }
@@ -2709,6 +2993,7 @@ priv fn exec_single_wda_op(
                     .Locked { json } => { return .Locked { json: json } }
                     .Err { msg } => { return .Err { msg: "failed to open keypad: ${msg}" } }
                     .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                    .ErrNeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                     _ => ()
                 }
                 let kp_t = std.time.Timer.start()
@@ -2716,6 +3001,7 @@ priv fn exec_single_wda_op(
                     std.time.sleep(std.time.millis(200i64))
                     match refresh_elements_for_mcp_op(mut b) {
                         .Locked { json } => { return .Locked { json: json } }
+                        .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                         .Ok => {
                             if lookup_dtmf_key_pure(b.elements, 49u8).is_some() || lookup_dtmf_key_pure(b.elements, 48u8).is_some() {
                                 break
@@ -2738,6 +3024,7 @@ priv fn exec_single_wda_op(
                 if pt_opt.is_none() {
                     match refresh_elements_for_mcp_op(mut b) {
                         .Locked { json } => { return .Locked { json: json } }
+                        .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                         .Ok => { pt_opt = lookup_dtmf_key_pure(b.elements, ch) }
                         .Failed => ()
                     }
@@ -2755,6 +3042,7 @@ priv fn exec_single_wda_op(
                     .Locked { json } => { return .Locked { json: json } }
                     .Err { msg } => { return .Err { msg: msg } }
                     .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+                    .ErrNeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
                     _ => ()
                 }
                 if di + 1u64 < dbytes.len() && dbytes[di + 1u64] != 44u8 {
@@ -2808,6 +3096,7 @@ priv fn exec_single_wda_op(
         let (x, y) = match coords {
             .Found { x: fx, y: fy } => (fx, fy),
             .Locked { json } => { return .Locked { json: json } },
+            .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } },
             .NotFound => { return .Err { msg: "element not found for tap_and_type" } },
         }
         let dur = jf64(args, "duration") ?? 0.02
@@ -2817,6 +3106,7 @@ priv fn exec_single_wda_op(
             .Locked { json } => { return .Locked { json: json } }
             .Err { msg } => { return .Err { msg: msg } }
             .ErrUnauth { msg } => { return .ErrUnauth { msg: msg } }
+            .ErrNeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } }
         }
         let delay_raw = ji64(args, "delayMs") ?? 80i64
         let delay_ms = if delay_raw < 0i64 { 0i64 } else if delay_raw > 2000i64 { 2000i64 } else { delay_raw }
@@ -2844,6 +3134,7 @@ priv fn exec_single_wda_op(
         let (x, y) = match coords {
             .Found { x: fx, y: fy } => (fx, fy),
             .Locked { json } => { return .Locked { json: json } },
+            .NeedsUserAuth { status } => { return .ErrNeedsUserAuth { status: status } },
             .NotFound => { return .Err { msg: "element not found for ${op}" } },
         }
 
@@ -2927,6 +3218,10 @@ priv fn exec_single_wda_op(
                 match parsed_opt {
                     .Some(val) => {
                         if jbool(val, "ok") is .Some(false) {
+                            let raw = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+                            if response_needs_user_auth(raw) {
+                                return .ErrNeedsUserAuth { status: r.status }
+                            }
                             let err_msg = jstr(val, "error") ?? "stealth failed"
                             if has_wda_authorized_false(val) {
                                 return .ErrUnauth { msg: err_msg }
@@ -2981,6 +3276,10 @@ priv fn exec_single_wda_op(
                 match parsed_opt {
                     .Some(val) => {
                         if jbool(val, "ok") is .Some(false) {
+                            let raw = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+                            if response_needs_user_auth(raw) {
+                                return .ErrNeedsUserAuth { status: r.status }
+                            }
                             let err_msg = jstr(val, "error") ?? "scroll_to failed"
                             if has_wda_authorized_false(val) {
                                 return .ErrUnauth { msg: err_msg }
@@ -3374,9 +3673,21 @@ priv fn exec_fused_batch(
                     let ok = jbool(val, "ok") ?? true
                     if !ok {
                         let succeeded = count_succeeded_batch_steps(val)
+                        let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
+                        let ms = t0.elapsed_ms()
+                        if response_needs_user_auth(raw) {
+                            notify_needs_user_auth(mut b)
+                            return .Done {
+                                obs: Observation {
+                                    text_json: format_needs_user_auth_json_status(resp.status, succeeded, ms),
+                                    image_b64: .None,
+                                    image_mime: "image/jpeg",
+                                },
+                                executed: succeeded,
+                            }
+                        }
                         let unauth_kv = if has_wda_authorized_false(val) { ",\"wdaAuthorized\":false" } else { "" }
                         let err_msg = extract_batch_error(val)
-                        let ms = t0.elapsed_ms()
                         return .Done {
                             obs: Observation {
                                 text_json: "{\"ok\":false,\"executed\":${succeeded}${unauth_kv},\"error\":${std.json.encode(err_msg)},\"ms\":${ms}}",
@@ -3441,6 +3752,7 @@ priv fn exec_fused_batch(
         }
         .Some(resp) => {
             let ms = t0.elapsed_ms()
+            let raw = try { resp.body.to_str()? } catch { std.Malformed { .. } => "" }
             let parsed_opt: Option<std.json.Value> = try {
                 Option.Some(std.json.Value.parse_bytes(resp.body.view_of())?)
             } catch {
@@ -3449,6 +3761,17 @@ priv fn exec_fused_batch(
             let succeeded = match parsed_opt {
                 .Some(v) => count_succeeded_batch_steps(v),
                 .None => 0u64,
+            }
+            if response_needs_user_auth(raw) {
+                notify_needs_user_auth(mut b)
+                return .Done {
+                    obs: Observation {
+                        text_json: format_needs_user_auth_json_status(resp.status, succeeded, ms),
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    },
+                    executed: succeeded,
+                }
             }
             .Done {
                 obs: Observation {
@@ -3559,6 +3882,15 @@ priv fn act_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, u6
                 image_mime: "image/jpeg",
             }, 0u64)
         }
+        .ErrNeedsUserAuth { status } => {
+            let ms = t0.elapsed_ms()
+            notify_needs_user_auth(mut b)
+            return (Observation {
+                text_json: format_needs_user_auth_json_status(status, 0u64, ms),
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            }, 0u64)
+        }
     }
 
     if obs_mode == "none" {
@@ -3585,12 +3917,33 @@ pub fn act(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let (res, executed) = act_inner(mut b, args)
-    if executed == 0u64 && is_unauthorized_wda_observation(res) {
-        if try_silent_auto_heal(mut b) {
-            let (retry_res, _) = act_inner(mut b, args)
-            return retry_res
-        }
+    if is_already_needs_user_auth(res) {
         return res
+    }
+    if executed == 0u64 && is_unauthorized_wda_observation(res) {
+        if response_needs_user_auth(res.text_json) {
+            notify_needs_user_auth(mut b)
+            return Observation {
+                text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            }
+        }
+        match try_silent_auto_heal(mut b) {
+            .Healed => {
+                let (retry_res, _) = act_inner(mut b, args)
+                return retry_res
+            }
+            .NeedsUserAuth => {
+                notify_needs_user_auth(mut b)
+                return Observation {
+                    text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                }
+            }
+            .Failed => { return res }
+        }
     }
     let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
     if executed == 0u64 && wait_ms > 0i64 && is_locked_observation(res) {
@@ -3766,6 +4119,15 @@ priv fn batch_inner(mut b: BridgeClient, args: std.json.Value) -> (Observation, 
                         image_mime: "image/jpeg",
                     }, executed)
                 }
+                .ErrNeedsUserAuth { status } => {
+                    let ms = t0.elapsed_ms()
+                    notify_needs_user_auth(mut b)
+                    return (Observation {
+                        text_json: format_needs_user_auth_json_batch(status, i, executed, ms),
+                        image_b64: .None,
+                        image_mime: "image/jpeg",
+                    }, executed)
+                }
             }
         }
         i = i + 1u64
@@ -3818,12 +4180,33 @@ pub fn batch(mut b: BridgeClient, args: std.json.Value) -> Observation
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let (res, executed) = batch_inner(mut b, args)
-    if executed == 0u64 && is_unauthorized_wda_observation(res) {
-        if try_silent_auto_heal(mut b) {
-            let (retry_res, _) = batch_inner(mut b, args)
-            return retry_res
-        }
+    if is_already_needs_user_auth(res) {
         return res
+    }
+    if executed == 0u64 && is_unauthorized_wda_observation(res) {
+        if response_needs_user_auth(res.text_json) {
+            notify_needs_user_auth(mut b)
+            return Observation {
+                text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                image_b64: .None,
+                image_mime: "image/jpeg",
+            }
+        }
+        match try_silent_auto_heal(mut b) {
+            .Healed => {
+                let (retry_res, _) = batch_inner(mut b, args)
+                return retry_res
+            }
+            .NeedsUserAuth => {
+                notify_needs_user_auth(mut b)
+                return Observation {
+                    text_json: format_needs_user_auth_json_status(0u16, 0u64, 0u64),
+                    image_b64: .None,
+                    image_mime: "image/jpeg",
+                }
+            }
+            .Failed => { return res }
+        }
     }
     let wait_ms = clamp_i64(ji64(args, "waitForUnlockMs") ?? 0i64, 0i64, 120000i64)
     if executed == 0u64 && wait_ms > 0i64 && is_locked_observation(res) {
@@ -3940,18 +4323,30 @@ pub fn status(mut b: BridgeClient) -> str
         .None => "{\"error\":\"unreachable\"}",
     }
 
+    let wda_raw = ""
     let wda_json = match wda_req(mut b, "GET", "/status", "", 3000u64) {
-        .Some(r) if r.status == 200u16 => try {
-            let v = std.json.Value.parse_bytes(r.body.view_of())?
-            update_pts_from_wda_status(mut b, v)
-            v.encode()
-        } catch {
-            std.json.Bad { .. } => "null"
-        },
-        .Some(r) => "{\"httpStatus\":${r.status}}",
+        .Some(r) if r.status == 200u16 => {
+            wda_raw = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+            try {
+                let v = std.json.Value.parse_bytes(r.body.view_of())?
+                update_pts_from_wda_status(mut b, v)
+                v.encode()
+            } catch {
+                std.json.Bad { .. } => "null"
+            }
+        }
+        .Some(r) => {
+            wda_raw = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+            "{\"httpStatus\":${r.status}}"
+        }
         .None => "{\"error\":\"unreachable\"}",
     }
 
+    let needs_auth_kv = if response_needs_user_auth(wda_raw) {
+        ",\"needsUserAuth\":true"
+    } else {
+        ""
+    }
     let mirroring_kv = match probe_mirroring_doctor_json() {
         .Some(mj) => ",\"mirroring\":${mj}",
         .None => "",
@@ -3959,7 +4354,7 @@ pub fn status(mut b: BridgeClient) -> str
     let ms = t0.elapsed_ms()
     let wda_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.wda.ep))
     let ctl_url = std.json.encode(t3_phone_mcp.http.endpoint_url(b.ctl.ep))
-    "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}}${mirroring_kv},\"ms\":${ms}}"
+    "{\"ctl\":${ctl_json},\"wda\":${wda_json},\"endpoints\":{\"wda\":${wda_url},\"ctl\":${ctl_url}}${needs_auth_kv}${mirroring_kv},\"ms\":${ms}}"
 }
 
 priv fn read_nonempty_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -4023,6 +4418,52 @@ priv fn attempt_coredevice_resurrect(
     } catch {
         std.sys.IoError { .. } => (false, "io_error")
     }
+}
+
+priv fn finalize_heal_response(
+    mut b: BridgeClient,
+    r: t3_phone_mcp.http.HttpResponse,
+    interactive: bool,
+    resurrected: bool,
+    t0: std.time.Timer,
+) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let raw_body = try { r.body.to_str()? } catch { std.Malformed { .. } => "" }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse_bytes(r.body.view_of())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let body_json = match parsed_opt {
+        .Some(v) => v.encode(),
+        .None => std.json.encode(raw_body),
+    }
+    let non_2xx = r.status < 200u16 || r.status >= 300u16
+    let healed_false = match parsed_opt {
+        .Some(v) => {
+            if jbool(v, "healed") is .Some(false) {
+                true
+            } else if v.get_view("value") is .Some(vv) {
+                jbool(vv, "healed") is .Some(false)
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+    let needs_auth = !interactive && (non_2xx || healed_false) && response_needs_user_auth(raw_body)
+    if needs_auth {
+        notify_needs_user_auth(mut b)
+    }
+    let res_kv = if resurrected { ",\"resurrected\":true" } else { "" }
+    let auth_kv = if needs_auth {
+        ",\"needsUserAuth\":true,\"wdaAuthorized\":false,\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID), or call phone_heal(interactive=true) while T3 Bridge is open.\""
+    } else {
+        ""
+    }
+    let ms = t0.elapsed_ms()
+    "{\"httpStatus\":${r.status}${res_kv}${auth_kv},\"heal\":${body_json},\"ms\":${ms}}"
 }
 
 pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
@@ -4093,13 +4534,7 @@ pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
                             }
                             match ctl_req(mut b, "POST", path, "{}", timeout_ms) {
                                 .Some(r2) => {
-                                    let body2_json = try {
-                                        std.json.Value.parse_bytes(r2.body.view_of())?.encode()
-                                    } catch {
-                                        std.json.Bad { .. } => std.json.encode(try { r2.body.to_str()? } catch { std.Malformed { .. } => "" })
-                                    }
-                                    let ms = t0.elapsed_ms()
-                                    return "{\"httpStatus\":${r2.status},\"resurrected\":true,\"heal\":${body2_json},\"ms\":${ms}}"
+                                    return finalize_heal_response(mut b, r2, interactive, true, t0)
                                 }
                                 .None => {
                                     let ms = t0.elapsed_ms()
@@ -4112,8 +4547,7 @@ pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
                     }
                 }
             }
-            let ms = t0.elapsed_ms()
-            "{\"httpStatus\":${r.status},\"heal\":${body_json},\"ms\":${ms}}"
+            finalize_heal_response(mut b, r, interactive, false, t0)
         }
         .None => {
             let ms = t0.elapsed_ms()

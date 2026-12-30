@@ -1230,6 +1230,7 @@ final class BridgeController: ObservableObject {
         let agentSummary = Self.tidy(agentLine(for: agentPhase))
         let nextPhase = covered(agentPhase)
         if nextPhase != phase { phase = nextPhase }
+        let previousControl = control
         let nextControl = resolveControl()
         if nextControl != control { control = nextControl }
         if nextControl == .ready {
@@ -1237,11 +1238,16 @@ final class BridgeController: ObservableObject {
                 bannerMessage = nil
             }
             lastControlAuthError = nil
-        } else if nextControl == .needsAuthorization, bannerMessage == nil {
-            let driverErr = inProcessDriver.lastAuthError
-            let actionable = lastControlAuthError ?? (driverErr.isEmpty ? nil : driverErr)
-            if let actionable, !actionable.isEmpty {
-                bannerMessage = actionable
+        } else if nextControl == .needsAuthorization {
+            if previousControl != .needsAuthorization && isSessionActive {
+                core.notifyHealthChange()
+            }
+            if bannerMessage == nil {
+                let driverErr = inProcessDriver.lastAuthError
+                let actionable = lastControlAuthError ?? (driverErr.isEmpty ? nil : driverErr)
+                if let actionable, !actionable.isEmpty {
+                    bannerMessage = actionable
+                }
             }
         }
         let nextSummary = nextPhase == agentPhase ? agentSummary : ""
@@ -1324,6 +1330,9 @@ final class BridgeController: ObservableObject {
 
     private func resolveControl() -> ControlAccess {
         guard isSessionActive, authPausedAt == nil else { return .off }
+        if inProcessDriver.automationModeEnabled == false && inProcessDriver.automationModeRequiresAuth == true {
+            return .needsAuthorization
+        }
         if (status.wdaReady && status.wdaAuthorized) || inProcessDriver.isAuthorized { return .ready }
         if (inProcessDriver.hasProbedAuthorization && !inProcessDriver.isAuthorized)
             || !inProcessDriver.lastAuthError.isEmpty
