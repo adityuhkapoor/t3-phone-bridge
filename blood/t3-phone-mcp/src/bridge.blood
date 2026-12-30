@@ -30,6 +30,7 @@ pub struct BridgeClient {
     has_last_ui_hash: bool,
     unchanged_streak: u64,
     allow_hybrid_mirror: bool,
+    last_ui_diag_kv: str,
 }
 
 // ============================================================================
@@ -1462,6 +1463,7 @@ pub fn BridgeClient.new() -> BridgeClient needs { std.sys.Env, std.sys.Net } {
         has_last_ui_hash: false,
         unchanged_streak: 0u64,
         allow_hybrid_mirror: true,
+        last_ui_diag_kv: "",
     }
 }
 
@@ -1483,6 +1485,7 @@ pub fn BridgeClient.new_with_endpoints(
         has_last_ui_hash: false,
         unchanged_streak: 0u64,
         allow_hybrid_mirror: false,
+        last_ui_diag_kv: "",
     }
 }
 
@@ -1880,7 +1883,40 @@ priv fn update_pts_from_field(mut b: BridgeClient, val: std.json.Value) {
     }
 }
 
+pub fn extract_ui_diag_kv(val: std.json.Value, ui_empty: bool) -> str {
+    if !val.is_object() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    if jstr(val, "source") is .Some(src) {
+        if !src.is_empty() && src != "ax" {
+            out.push_str(",\"uiSource\":${std.json.encode(src)}")
+        }
+    }
+    if ui_empty {
+        if jbool(val, "timedOut") is .Some(true) {
+            out.push_str(",\"axTimedOut\":true")
+        }
+        if jstr(val, "stalledAt") is .Some(st) {
+            if !st.is_empty() {
+                out.push_str(",\"axStalledAt\":${std.json.encode(st)}")
+            }
+        }
+        if jstr(val, "axError") is .Some(ae) {
+            if !ae.is_empty() {
+                if ae.len() > 200u64 {
+                    out.push_str(",\"axError\":${std.json.encode(ae[0u64..200u64])}")
+                } else {
+                    out.push_str(",\"axError\":${std.json.encode(ae)}")
+                }
+            }
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
 priv fn parse_elements_cache(mut b: BridgeClient, val: std.json.Value) -> bool {
+    b.last_ui_diag_kv = ""
     let arr_opt: Option<std.json.Value> = if val.is_array() {
         .Some(val.clone())
     } else if val.is_object() {
@@ -1995,7 +2031,9 @@ priv fn parse_elements_cache(mut b: BridgeClient, val: std.json.Value) -> bool {
         i = i + 1u64
     }
 
+    let ui_empty = next_elems.is_empty()
     b.elements = next_elems
+    b.last_ui_diag_kv = extract_ui_diag_kv(val, ui_empty)
     true
 }
 
@@ -2184,6 +2222,7 @@ priv fn build_obs_result(
     is_mutation: bool,
 ) -> Observation {
     let ui_str = if got_elements { format_elements_compact(b) } else { "" }
+    let diag_kv = if got_elements { b.last_ui_diag_kv.clone() } else { "" }
     let streak = record_ui_state(mut b, ui_str, is_mutation)
     let prefix = if extra_prefix_kv.is_empty() { "" } else { "${extra_prefix_kv}," }
     let stuck_kv = if is_mutation && streak >= 2u64 {
@@ -2191,7 +2230,7 @@ priv fn build_obs_result(
     } else {
         ""
     }
-    let text = "{${prefix}\"pts\":[${b.pts_w},${b.pts_h}],\"ui\":${std.json.encode(ui_str)},\"img\":\"${img_src}\",\"ms\":${ms}${stuck_kv}}"
+    let text = "{${prefix}\"pts\":[${b.pts_w},${b.pts_h}],\"ui\":${std.json.encode(ui_str)},\"img\":\"${img_src}\",\"ms\":${ms}${diag_kv}${stuck_kv}}"
     Observation {
         text_json: text,
         image_b64: img_b64,

@@ -2584,3 +2584,108 @@ test "v93_wait_for_label_and_dial_dtmf_helpers" {
     assert(t3_phone_mcp.bridge.is_ui_mutating_op("dial_dtmf"))
     assert(!t3_phone_mcp.bridge.is_ui_mutating_op("wait_for_label"))
 }
+
+priv fn serve_ax_diag_requests(listen_fd: i32, max_reqs: u64)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    while served < max_reqs {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(cfd) = cfd_opt else { break }
+        let req_str = read_full_http_req(cfd)
+        let body = if served == 0u64 {
+            // 1. Empty AX with kAXErrorServerNotFound diagnostics + JPEG fallback
+            "{\"pts\":[402,874],\"elements\":[],\"timedOut\":true,\"stalledAt\":\"snapshot(pid 34, system app)\",\"axError\":\"com.apple.dt.xctest.automation-support.error(11): Accessibility error kAXErrorServerNotFound\",\"jpeg_b64\":\"/9j/4AAQ\"}"
+        } else if served == 1u64 {
+            // 2. On-device Vision OCR fallback elements
+            "{\"pts\":[402,874],\"elements\":[{\"r\":\"e1\",\"t\":\"Txt\",\"l\":\"Compose\",\"c\":[360,72],\"b\":[340,56,40,32]}],\"timedOut\":false,\"source\":\"ocr\",\"jpeg_b64\":\"/9j/4AAQ\"}"
+        } else {
+            // 3. Healthy native AX elements (zero extra diag fields)
+            let _ = req_str
+            "{\"ok\":true,\"results\":[{\"i\":0,\"op\":\"wait\",\"ok\":true}],\"pts\":[402,874],\"elements\":[{\"r\":\"e1\",\"t\":\"Btn\",\"l\":\"Compose\",\"c\":[360,72],\"b\":[340,56,40,32]}],\"timedOut\":false}"
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "ax_empty_diagnostics_and_ocr_source_propagation" {
+    // Pure unit checks for extract_ui_diag_kv
+    let empty_err_val = try {
+        std.json.Value.parse("{\"timedOut\":true,\"stalledAt\":\"focusedApp\",\"axError\":\"kAXErrorServerNotFound\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    let diag_empty = t3_phone_mcp.bridge.extract_ui_diag_kv(empty_err_val, true)
+    assert(diag_empty.contains("\"axTimedOut\":true"))
+    assert(diag_empty.contains("\"axStalledAt\":\"focusedApp\""))
+    assert(diag_empty.contains("\"axError\":\"kAXErrorServerNotFound\""))
+
+    // When UI is non-empty, omit axTimedOut/stalledAt/axError, keep uiSource if non-ax
+    let ocr_val = try {
+        std.json.Value.parse("{\"source\":\"ocr\",\"timedOut\":false,\"axError\":\"kAXErrorServerNotFound\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    let diag_ocr = t3_phone_mcp.bridge.extract_ui_diag_kv(ocr_val, false)
+    assert(diag_ocr == ",\"uiSource\":\"ocr\"")
+
+    // Normal AX path emits zero extra fields
+    let ax_ok_val = try {
+        std.json.Value.parse("{\"source\":\"ax\",\"timedOut\":false}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    assert(t3_phone_mcp.bridge.extract_ui_diag_kv(ax_ok_val, false).is_empty())
+
+    // End-to-end HTTP test across observe (empty AX), observe (OCR fallback), and batch (healthy AX)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        assert(port != 0u16)
+        let raw_lf = std.os.into_raw(move lf)
+
+        scope {
+            let srv = fork {
+                serve_ax_diag_requests(raw_lf, 3u64)
+            }
+
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            // 1. Empty AX surfaces axTimedOut + axStalledAt + axError
+            let obs1 = t3_phone_mcp.bridge.observe(mut client, "elements", 480i64, 0.55, "")
+            assert(obs1.text_json.contains("\"ui\":\"\""))
+            assert(obs1.text_json.contains("\"axTimedOut\":true"))
+            assert(obs1.text_json.contains("\"axStalledAt\":\"snapshot(pid 34, system app)\""))
+            assert(obs1.text_json.contains("kAXErrorServerNotFound"))
+            assert(obs1.image_b64.is_some())
+
+            // 2. Vision OCR fallback surfaces compact ui + uiSource:"ocr" and clears stale axError
+            let obs2 = t3_phone_mcp.bridge.observe(mut client, "elements", 480i64, 0.55, "")
+            assert(obs2.text_json.contains("e1 Txt \\\"Compose\\\" 360,72"))
+            assert(obs2.text_json.contains("\"uiSource\":\"ocr\""))
+            assert(!obs2.text_json.contains("axTimedOut"))
+            assert(!obs2.text_json.contains("axError"))
+
+            // 3. Healthy AX batch emits zero extra diag fields
+            let batch_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"wait\",\"ms\":1}],\"observe\":\"elements\"}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let obs3 = t3_phone_mcp.bridge.batch(mut client, batch_args)
+            assert(obs3.text_json.contains("e1 Btn \\\"Compose\\\" 360,72"))
+            assert(!obs3.text_json.contains("uiSource"))
+            assert(!obs3.text_json.contains("axTimedOut"))
+            assert(!obs3.text_json.contains("axError"))
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

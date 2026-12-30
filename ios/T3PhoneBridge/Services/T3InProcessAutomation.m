@@ -32,6 +32,8 @@
 
 - (void)_XCT_loadAccessibilityWithTimeout:(NSTimeInterval)timeout reply:(void (^)(BOOL loaded, NSError * _Nullable error))reply;
 - (void)_XCT_setAXTimeout:(NSTimeInterval)timeout reply:(void (^)(NSError * _Nullable error))reply;
+- (void)loadAccessibilityWithTimeout:(NSTimeInterval)timeout reply:(void (^)(BOOL loaded, NSError * _Nullable error))reply;
+- (void)unloadAccessibility:(void (^)(BOOL unloaded, NSError * _Nullable error))reply;
 - (void)launchApplicationWithPath:(NSString * _Nullable)path
                          bundleID:(NSString *)bundleID
                         arguments:(NSArray<NSString *> *)arguments
@@ -173,6 +175,40 @@ static BOOL T3IsNotAuthorizedError(NSError * _Nullable error) {
             error.code == 41);
 }
 
+static BOOL T3ErrorMatchesAXReset(NSError * _Nullable error) {
+    NSError *cur = error;
+    for (int depth = 0; cur != nil && depth < 6; depth++) {
+        if (T3IsNotAuthorizedError(cur)) {
+            return NO;
+        }
+        if ([cur.domain isEqualToString:@"com.apple.dt.xctest.automation-support.error"] &&
+            (cur.code == 11 || cur.code == 12)) {
+            return YES;
+        }
+        NSString *desc = cur.localizedDescription ?: @"";
+        if ([desc containsString:@"kAXErrorServerNotFound"] ||
+            [desc containsString:@"kAXErrorInvalidUIElement"] ||
+            [desc containsString:@"kAXErrorCannotComplete"]) {
+            return YES;
+        }
+        id underlying = cur.userInfo[NSUnderlyingErrorKey];
+        cur = [underlying isKindOfClass:NSError.class] ? (NSError *)underlying : nil;
+    }
+    return NO;
+}
+
+static BOOL T3IsAXRuntimeError(NSError * _Nullable error) {
+    if (!error) return NO;
+    if (T3IsNotAuthorizedError(error) || T3ErrorMatchesAXReset(error)) {
+        return YES;
+    }
+    if ([error.domain isEqualToString:@"com.apple.dt.xctest.automation-support.error"] ||
+        [error.domain isEqualToString:@"dev.t3bridge.inprocess"]) {
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL T3ErrorHasLAErrorCode(NSError * _Nullable error, NSInteger code) {
     NSError *cur = error;
     for (int depth = 0; cur != nil && depth < 6; depth++) {
@@ -220,6 +256,16 @@ static void T3RecordAuthorizedOK(void) {
     [gStateLock unlock];
 }
 
+static void T3InvalidateAccessibilityState(NSString * _Nullable tag) {
+    [gStateLock lock];
+    gAXLoaded = NO;
+    gCachedSystemApp = nil;
+    if (tag.length > 0) {
+        T3AppendDetailLocked(tag);
+    }
+    [gStateLock unlock];
+}
+
 static void T3RecordAuthFailure(NSError * _Nullable error) {
     if (!error) return;
     NSString *desc = T3FormatNSError(error);
@@ -233,6 +279,7 @@ static void T3RecordAuthFailure(NSError * _Nullable error) {
     gLastAuthErrorCode = rootErr ? rootErr.code : error.code;
     if (T3IsNotAuthorizedError(error)) {
         gAXLoaded = NO;
+        gCachedSystemApp = nil;
         T3AppendDetailLocked(@"auth=DENIED(41)");
     }
     [gStateLock unlock];
@@ -625,6 +672,10 @@ static id _Nullable T3SharedXAMObserver(void) {
             gLastAuthError = @"";
             gLastAuthErrorDomain = @"";
             gLastAuthErrorCode = 0;
+            // Re-enabling automation mode can leave stale AX/SpringBoard element handles in testmanagerd;
+            // force fresh AX load + systemApp lookup on the next accessibility call.
+            gAXLoaded = NO;
+            gCachedSystemApp = nil;
             T3AppendDetailLocked([NSString stringWithFormat:@"autoMode=OK%@", xamInfo]);
             [gStateLock unlock];
             return nil;
@@ -2095,20 +2146,35 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
 
 + (void)ensureAccessibilityLoadedWithTimeout:(NSTimeInterval)timeout
                                   completion:(T3AutoVoidCompletion)completion {
-    [gStateLock lock];
-    BOOL alreadyLoaded = gAXLoaded;
-    [gStateLock unlock];
-    if (alreadyLoaded) {
-        completion(nil);
-        return;
+    [self ensureAccessibilityLoadedWithTimeout:timeout forceReload:NO completion:completion];
+}
+
++ (void)ensureAccessibilityLoadedWithTimeout:(NSTimeInterval)timeout
+                                 forceReload:(BOOL)forceReload
+                                  completion:(T3AutoVoidCompletion)completion {
+    if (forceReload) {
+        T3InvalidateAccessibilityState(nil);
+    } else {
+        [gStateLock lock];
+        BOOL alreadyLoaded = gAXLoaded;
+        [gStateLock unlock];
+        if (alreadyLoaded) {
+            completion(nil);
+            return;
+        }
     }
 
-    id proxy = [self currentProxy];
+    [gStateLock lock];
+    id session = gRetainedSession;
+    id proxy = gRetainedProxy;
+    [gStateLock unlock];
     if (!proxy) {
         completion(T3MakeError(-60, @"No daemonProxy"));
         return;
     }
-    if (![proxy respondsToSelector:@selector(_XCT_loadAccessibilityWithTimeout:reply:)]) {
+    BOOL canLoadSession = (session && [session respondsToSelector:@selector(loadAccessibilityWithTimeout:reply:)]);
+    BOOL canLoadProxy = [proxy respondsToSelector:@selector(_XCT_loadAccessibilityWithTimeout:reply:)];
+    if (!canLoadSession && !canLoadProxy) {
         [gStateLock lock];
         gAXLoaded = YES;
         [gStateLock unlock];
@@ -2116,7 +2182,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         return;
     }
 
-    NSTimeInterval clamped = MAX(1.0, MIN(timeout, 5.0));
+    NSTimeInterval clamped = MAX(0.6, MIN(timeout, 5.0));
     NSLock *onceLock = [[NSLock alloc] init];
     __block BOOL finished = NO;
     T3AutoVoidCompletion finish = ^(NSError * _Nullable err) {
@@ -2133,34 +2199,67 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         finish(T3MakeError(-61, @"loadAccessibility timeout"));
     });
 
-    [proxy _XCT_loadAccessibilityWithTimeout:clamped reply:^(BOOL loaded, NSError * _Nullable axErr) {
-        if (axErr) {
-            T3RecordDaemonError(axErr);
-            finish(axErr);
-            return;
-        }
-        if (loaded) {
-            [gStateLock lock];
-            gAXLoaded = YES;
-            [gStateLock unlock];
-            if ([proxy respondsToSelector:@selector(_XCT_setAXTimeout:reply:)]) {
-                [proxy _XCT_setAXTimeout:1.5 reply:^(NSError * _Nullable timeoutErr) {
-                    (void)timeoutErr;
-                }];
+    void (^doLoad)(void) = ^{
+        void (^onLoadReply)(BOOL, NSError * _Nullable) = ^(BOOL loaded, NSError * _Nullable axErr) {
+            if (axErr) {
+                T3RecordDaemonError(axErr);
+                finish(axErr);
+                return;
             }
-            @try {
-                Class devCls = NSClassFromString(@"XCUIDevice");
-                if (devCls && [devCls respondsToSelector:@selector(sharedDevice)]) {
-                    id dev = [devCls sharedDevice];
-                    id axClient = [dev respondsToSelector:@selector(accessibilityInterface)] ? [dev accessibilityInterface] : nil;
-                    if (axClient && [axClient respondsToSelector:@selector(setAXTimeout:)]) {
-                        [axClient setAXTimeout:1.5];
-                    }
+            if (loaded) {
+                [gStateLock lock];
+                gAXLoaded = YES;
+                [gStateLock unlock];
+                if ([proxy respondsToSelector:@selector(_XCT_setAXTimeout:reply:)]) {
+                    [proxy _XCT_setAXTimeout:1.5 reply:^(NSError * _Nullable timeoutErr) {
+                        (void)timeoutErr;
+                    }];
                 }
-            } @catch (__unused NSException *ex) {}
+                @try {
+                    Class devCls = NSClassFromString(@"XCUIDevice");
+                    if (devCls && [devCls respondsToSelector:@selector(sharedDevice)]) {
+                        id dev = [devCls sharedDevice];
+                        id axClient = [dev respondsToSelector:@selector(accessibilityInterface)] ? [dev accessibilityInterface] : nil;
+                        if (axClient && [axClient respondsToSelector:@selector(setAXTimeout:)]) {
+                            [axClient setAXTimeout:1.5];
+                        }
+                    }
+                } @catch (__unused NSException *ex) {}
+            }
+            finish(nil);
+        };
+
+        if (canLoadSession) {
+            [session loadAccessibilityWithTimeout:clamped reply:onLoadReply];
+        } else {
+            [proxy _XCT_loadAccessibilityWithTimeout:clamped reply:onLoadReply];
         }
-        finish(nil);
-    }];
+    };
+
+    if (forceReload && session && [session respondsToSelector:@selector(unloadAccessibility:)]) {
+        NSLock *unloadLock = [[NSLock alloc] init];
+        __block BOOL unloadedDone = NO;
+        void (^proceed)(void) = ^{
+            [unloadLock lock];
+            BOOL go = !unloadedDone;
+            unloadedDone = YES;
+            [unloadLock unlock];
+            if (!go) return;
+            doLoad();
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            proceed();
+        });
+        [session unloadAccessibility:^(BOOL unloaded, NSError * _Nullable unloadErr) {
+            (void)unloaded;
+            (void)unloadErr;
+            proceed();
+        }];
+        return;
+    }
+
+    doLoad();
 }
 
 + (void)fetchAttributes:(NSArray<NSString *> *)attributes
@@ -2223,56 +2322,61 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         finish(nil, T3MakeError(-63, @"Snapshot fetch timeout"));
     });
 
-    void (^tryLegacyRequest)(void) = ^{
+    void (^tryLegacyRequest)(NSError * _Nullable) = ^(NSError * _Nullable primaryErr) {
         if (session && [session respondsToSelector:@selector(requestSnapshotForElement:attributes:parameters:reply:)]) {
             [session requestSnapshotForElement:element attributes:attributes parameters:parameters reply:^(id _Nullable snap, NSError * _Nullable err) {
-                if (snap || !err || T3IsNotAuthorizedError(err)) {
+                if (snap || !err || T3IsAXRuntimeError(err)) {
                     finish(snap, err);
                     return;
                 }
                 if (session && [session respondsToSelector:@selector(snapshotForElement:attributes:parameters:reply:)]) {
                     [session snapshotForElement:element attributes:attributes parameters:parameters reply:^(id _Nullable s2, NSError * _Nullable e2) {
-                        finish(s2, e2);
+                        if (s2) {
+                            finish(s2, nil);
+                            return;
+                        }
+                        BOOL isStringAttrReject = e2 && [e2.localizedDescription containsString:@"requestSnapshotForElement"];
+                        finish(nil, isStringAttrReject ? (err ?: primaryErr) : (e2 ?: err ?: primaryErr));
                     }];
                     return;
                 }
-                finish(nil, err);
+                finish(nil, err ?: primaryErr);
             }];
             return;
         }
         if (proxy && [proxy respondsToSelector:@selector(_XCT_requestSnapshotForElement:attributes:parameters:reply:)]) {
             [proxy _XCT_requestSnapshotForElement:element attributes:attributes parameters:parameters reply:^(id _Nullable snap, NSError * _Nullable err) {
-                finish(snap, err);
+                finish(snap, err ?: primaryErr);
             }];
             return;
         }
-        finish(nil, T3MakeError(-65, @"No snapshot selector available"));
+        finish(nil, primaryErr ?: T3MakeError(-65, @"No snapshot selector available"));
     };
 
     if (session && [session respondsToSelector:@selector(fetchSnapshotForElement:attributes:parameters:reply:)]) {
         [session fetchSnapshotForElement:element attributes:attributes parameters:parameters reply:^(id _Nullable snap, NSError * _Nullable err) {
-            if (snap || !err || T3IsNotAuthorizedError(err)) {
+            if (snap || !err || T3IsAXRuntimeError(err)) {
                 finish(snap, err);
                 return;
             }
             // Older testmanagerd capability (<3) rejects fetchSnapshotForElement immediately -> fall back cleanly.
-            tryLegacyRequest();
+            tryLegacyRequest(err);
         }];
         return;
     }
 
     if (proxy && [proxy respondsToSelector:@selector(_XCT_fetchSnapshotForElement:attributes:parameters:reply:)]) {
         [proxy _XCT_fetchSnapshotForElement:element attributes:attributes parameters:parameters reply:^(id _Nullable snap, NSError * _Nullable err) {
-            if (snap || !err || T3IsNotAuthorizedError(err)) {
+            if (snap || !err || T3IsAXRuntimeError(err)) {
                 finish(snap, err);
                 return;
             }
-            tryLegacyRequest();
+            tryLegacyRequest(err);
         }];
         return;
     }
 
-    tryLegacyRequest();
+    tryLegacyRequest(nil);
 }
 
 + (void)resolveSystemAppWithSession:(id _Nullable)session
@@ -2324,6 +2428,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                        maxChildren:maxChildren
                           maxNodes:maxNodes
                     allowAuthRetry:YES
+                   allowAXRecovery:YES
                         completion:completion];
 }
 
@@ -2332,6 +2437,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                      maxChildren:(NSInteger)maxChildren
                         maxNodes:(NSInteger)maxNodes
                   allowAuthRetry:(BOOL)allowAuthRetry
+                 allowAXRecovery:(BOOL)allowAXRecovery
                       completion:(T3AutoDictCompletion)completion {
     [gStateLock lock];
     id session = gRetainedSession;
@@ -2377,12 +2483,15 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         stage = next;
         [onceLock unlock];
     };
-    NSDictionary * (^timedOutResult)(void) = ^NSDictionary *(void) {
+    NSDictionary * (^failedResult)(NSError * _Nullable) = ^NSDictionary *(NSError * _Nullable err) {
         [onceLock lock];
-        NSDictionary *out = @{
+        NSMutableDictionary<NSString *, id> *out = [@{
             @"pts": ptsArr, @"elements": @[], @"timedOut": @(YES),
             @"stalledAt": stage, @"trace": [trace copy],
-        };
+        } mutableCopy];
+        if (err) {
+            out[@"axError"] = T3FormatNSError(err);
+        }
         [onceLock unlock];
         return out;
     };
@@ -2397,7 +2506,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
     // Strict deadline — NEVER touch the main thread on timeout, ALWAYS return clean HTTP 200 JSON!
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(budget * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        finish(timedOutResult(), nil);
+        finish(failedResult(nil), nil);
     });
 
     void (^maybeRetry41)(NSError * _Nullable, dispatch_block_t) = ^(NSError * _Nullable err, dispatch_block_t onNon41) {
@@ -2409,6 +2518,7 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                    maxChildren:maxChildren
                                       maxNodes:maxNodes
                                 allowAuthRetry:NO
+                               allowAXRecovery:allowAXRecovery
                                     completion:completion];
             }, ^(NSError *combinedError) {
                 completion(nil, combinedError);
@@ -2421,6 +2531,34 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
             return;
         }
         onNon41();
+    };
+
+    void (^maybeRecoverAX)(NSError * _Nullable, dispatch_block_t) = ^(NSError * _Nullable err, dispatch_block_t onNoRecovery) {
+        if (err && T3ErrorMatchesAXReset(err)) {
+            if (allowAXRecovery) {
+                NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
+                if (rem >= 0.45 && disarmForRetry()) {
+                    T3InvalidateAccessibilityState(@"axReset=retry");
+                    [self ensureAccessibilityLoadedWithTimeout:MIN(rem * 0.5, 0.8)
+                                                   forceReload:YES
+                                                    completion:^(NSError * _Nullable reloadErr) {
+                        (void)reloadErr;
+                        NSTimeInterval retryBudget = MAX(0.6, deadline - CFAbsoluteTimeGetCurrent());
+                        [self fetchElementsWithTimeout:retryBudget
+                                              maxDepth:maxDepth
+                                           maxChildren:maxChildren
+                                              maxNodes:maxNodes
+                                        allowAuthRetry:allowAuthRetry
+                                       allowAXRecovery:NO
+                                            completion:completion];
+                    }];
+                    return;
+                }
+            }
+            // Drop stale AX/SpringBoard caches so subsequent requests reload cleanly.
+            T3InvalidateAccessibilityState(nil);
+        }
+        onNoRecovery();
     };
 
     NSArray<NSString *> *attrs = T3SnapshotAttributesLean();
@@ -2441,116 +2579,126 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                           timeout:remaining(0.6)
                                        completion:^(id _Nullable systemApp, NSError * _Nullable sysErr) {
                     maybeRetry41(sysErr, ^{
-                        if (!systemApp) {
-                            finish(timedOutResult(), nil);
-                            return;
-                        }
+                        maybeRecoverAX(sysErr, ^{
+                            if (!systemApp) {
+                                finish(failedResult(sysErr), nil);
+                                return;
+                            }
 
-                        enter(@"focusedApp", sysErr);
-                        [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
-                                   forElement:systemApp
-                                      session:session
-                                        proxy:proxy
-                                      timeout:remaining(0.5)
-                                   completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
-                            maybeRetry41(focusErr, ^{
-                                NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
-                                    ? focusDict[@"XC_kAXXCAttributeFocusedApplications"]
-                                    : nil;
-                                id rootElem = ([focused isKindOfClass:NSArray.class] && focused.count > 0)
-                                    ? focused.firstObject
-                                    : systemApp;
+                            enter(@"focusedApp", sysErr);
+                            [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
+                                       forElement:systemApp
+                                          session:session
+                                            proxy:proxy
+                                          timeout:remaining(0.5)
+                                       completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
+                                maybeRetry41(focusErr, ^{
+                                    maybeRecoverAX(focusErr, ^{
+                                        NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
+                                            ? focusDict[@"XC_kAXXCAttributeFocusedApplications"]
+                                            : nil;
+                                        id rootElem = ([focused isKindOfClass:NSArray.class] && focused.count > 0)
+                                            ? focused.firstObject
+                                            : systemApp;
 
-                                int rootPID = 0;
-                                if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
-                                    @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
-                                }
-                                if (rootPID > 0 && rootPID == (int)getpid()) {
-                                    // Fast local UIKit walk when T3PhoneBridge itself is foregrounded (avoids self-AX deadlock).
-                                    NSArray *selfElems = T3CollectSelfUIKitElements(clampedDepth, clampedNodes);
-                                    if (selfElems != nil) {
-                                        T3RecordAuthorizedOK();
-                                        finish(@{
-                                            @"pts": ptsArr,
-                                            @"elements": selfElems,
-                                            @"timedOut": @(NO),
-                                        }, nil);
-                                        return;
-                                    }
-                                }
-
-                                enter([NSString stringWithFormat:@"snapshot(pid %d%@)", rootPID,
-                                       rootElem == systemApp ? @", system app" : @""], focusErr);
-                                [self fetchSnapshotForElement:rootElem
-                                                   attributes:attrs
-                                                   parameters:params
-                                                      session:session
-                                                        proxy:proxy
-                                                      timeout:remaining(1.2)
-                                                   completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
-                                    if (snapshot) {
-                                        id rootSnap = T3UnwrapSnapshotRoot(snapshot);
-                                        T3RecordAuthorizedOK();
-                                        NSMutableArray<NSDictionary<NSString *, id> *> *out =
-                                            [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
-                                        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-                                        [self collectSnapshotElements:rootSnap
-                                                         screenBounds:screenBounds
-                                                                depth:0
-                                                             maxDepth:clampedDepth
-                                                             maxNodes:clampedNodes
-                                                                  out:out
-                                                             seenKeys:seen];
-                                        finish(@{
-                                            @"pts": ptsArr,
-                                            @"elements": out,
-                                            @"timedOut": @(NO),
-                                        }, nil);
-                                        return;
-                                    }
-                                    maybeRetry41(snapErr, ^{
-                                        if (snapErr) T3RecordDaemonError(snapErr);
-                                        // If foreground app timed out and we still have >=350ms, try SpringBoard root once.
-                                        NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
-                                        if (rootElem != systemApp && rem >= 0.35) {
-                                            enter(@"systemSnapshot", snapErr);
-                                            [self fetchSnapshotForElement:systemApp
-                                                               attributes:attrs
-                                                               parameters:params
-                                                                  session:session
-                                                                    proxy:proxy
-                                                                  timeout:rem
-                                                               completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
-                                                if (sbSnap) {
-                                                    id rootSnap = T3UnwrapSnapshotRoot(sbSnap);
-                                                    T3RecordAuthorizedOK();
-                                                    NSMutableArray<NSDictionary<NSString *, id> *> *out =
-                                                        [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
-                                                    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-                                                    [self collectSnapshotElements:rootSnap
-                                                                     screenBounds:screenBounds
-                                                                            depth:0
-                                                                         maxDepth:clampedDepth
-                                                                         maxNodes:clampedNodes
-                                                                              out:out
-                                                                         seenKeys:seen];
-                                                    finish(@{
-                                                        @"pts": ptsArr,
-                                                        @"elements": out,
-                                                        @"timedOut": @(NO),
-                                                    }, nil);
-                                                } else {
-                                                    if (sbErr) T3RecordDaemonError(sbErr);
-                                                    finish(timedOutResult(), nil);
-                                                }
-                                            }];
-                                            return;
+                                        int rootPID = 0;
+                                        if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
+                                            @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
                                         }
-                                        finish(timedOutResult(), nil);
+                                        if (rootPID > 0 && rootPID == (int)getpid()) {
+                                            // Fast local UIKit walk when T3PhoneBridge itself is foregrounded (avoids self-AX deadlock).
+                                            NSArray *selfElems = T3CollectSelfUIKitElements(clampedDepth, clampedNodes);
+                                            if (selfElems != nil) {
+                                                T3RecordAuthorizedOK();
+                                                finish(@{
+                                                    @"pts": ptsArr,
+                                                    @"elements": selfElems,
+                                                    @"timedOut": @(NO),
+                                                }, nil);
+                                                return;
+                                            }
+                                        }
+
+                                        enter([NSString stringWithFormat:@"snapshot(pid %d%@)", rootPID,
+                                               rootElem == systemApp ? @", system app" : @""], focusErr);
+                                        [self fetchSnapshotForElement:rootElem
+                                                           attributes:attrs
+                                                           parameters:params
+                                                              session:session
+                                                                proxy:proxy
+                                                              timeout:remaining(1.2)
+                                                           completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
+                                            if (snapshot) {
+                                                id rootSnap = T3UnwrapSnapshotRoot(snapshot);
+                                                T3RecordAuthorizedOK();
+                                                NSMutableArray<NSDictionary<NSString *, id> *> *out =
+                                                    [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
+                                                NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                                [self collectSnapshotElements:rootSnap
+                                                                 screenBounds:screenBounds
+                                                                        depth:0
+                                                                     maxDepth:clampedDepth
+                                                                     maxNodes:clampedNodes
+                                                                          out:out
+                                                                     seenKeys:seen];
+                                                finish(@{
+                                                    @"pts": ptsArr,
+                                                    @"elements": out,
+                                                    @"timedOut": @(NO),
+                                                }, nil);
+                                                return;
+                                            }
+                                            maybeRetry41(snapErr, ^{
+                                                maybeRecoverAX(snapErr, ^{
+                                                    if (snapErr) T3RecordDaemonError(snapErr);
+                                                    // If foreground app timed out and we still have >=350ms, try SpringBoard root once.
+                                                    NSTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
+                                                    if (rootElem != systemApp && rem >= 0.35) {
+                                                        enter(@"systemSnapshot", snapErr);
+                                                        [self fetchSnapshotForElement:systemApp
+                                                                           attributes:attrs
+                                                                           parameters:params
+                                                                              session:session
+                                                                                proxy:proxy
+                                                                              timeout:rem
+                                                                           completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
+                                                            if (sbSnap) {
+                                                                id rootSnap = T3UnwrapSnapshotRoot(sbSnap);
+                                                                T3RecordAuthorizedOK();
+                                                                NSMutableArray<NSDictionary<NSString *, id> *> *out =
+                                                                    [NSMutableArray arrayWithCapacity:(NSUInteger)MIN(clampedNodes, 128)];
+                                                                NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                                                [self collectSnapshotElements:rootSnap
+                                                                                 screenBounds:screenBounds
+                                                                                        depth:0
+                                                                                     maxDepth:clampedDepth
+                                                                                     maxNodes:clampedNodes
+                                                                                          out:out
+                                                                                     seenKeys:seen];
+                                                                finish(@{
+                                                                    @"pts": ptsArr,
+                                                                    @"elements": out,
+                                                                    @"timedOut": @(NO),
+                                                                }, nil);
+                                                            } else {
+                                                                maybeRecoverAX(sbErr, ^{
+                                                                    if (sbErr) T3RecordDaemonError(sbErr);
+                                                                    enter(@"systemSnapshotFailed", sbErr);
+                                                                    finish(failedResult(sbErr ?: snapErr), nil);
+                                                                });
+                                                            }
+                                                        }];
+                                                        return;
+                                                    }
+                                                    enter(@"snapshotFailed", snapErr);
+                                                    finish(failedResult(snapErr ?: focusErr), nil);
+                                                });
+                                            });
+                                        }];
                                     });
-                                }];
-                            });
-                        }];
+                                });
+                            }];
+                        });
                     });
                 }];
             });
@@ -2559,10 +2707,11 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
 }
 
 + (void)fetchPageSourceXML:(T3AutoStringCompletion)completion {
-    [self fetchPageSourceXMLAllowAuthRetry:YES completion:completion];
+    [self fetchPageSourceXMLAllowAuthRetry:YES allowAXRecovery:YES completion:completion];
 }
 
 + (void)fetchPageSourceXMLAllowAuthRetry:(BOOL)allowAuthRetry
+                         allowAXRecovery:(BOOL)allowAXRecovery
                               completion:(T3AutoStringCompletion)completion {
     [gStateLock lock];
     id session = gRetainedSession;
@@ -2605,13 +2754,32 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
         if (err && allowAuthRetry && T3IsNotAuthorizedError(err)) {
             if (!disarmForRetry()) return;
             T3RetryAfterEnableAutomationMode(err, ^{
-                [self fetchPageSourceXMLAllowAuthRetry:NO completion:completion];
+                [self fetchPageSourceXMLAllowAuthRetry:NO allowAXRecovery:allowAXRecovery completion:completion];
             }, ^(NSError *combinedError) {
                 completion(nil, combinedError);
             });
             return;
         }
         onNon41();
+    };
+
+    void (^maybeRecoverAX)(NSError * _Nullable, dispatch_block_t) = ^(NSError * _Nullable err, dispatch_block_t onNoRecovery) {
+        if (err && T3ErrorMatchesAXReset(err)) {
+            if (allowAXRecovery && disarmForRetry()) {
+                T3InvalidateAccessibilityState(@"axReset=retry");
+                [self ensureAccessibilityLoadedWithTimeout:1.0
+                                               forceReload:YES
+                                                completion:^(NSError * _Nullable reloadErr) {
+                    (void)reloadErr;
+                    [self fetchPageSourceXMLAllowAuthRetry:allowAuthRetry
+                                           allowAXRecovery:NO
+                                                completion:completion];
+                }];
+                return;
+            }
+            T3InvalidateAccessibilityState(nil);
+        }
+        onNoRecovery();
     };
 
     void (^serializeAndFinish)(id) = ^(id snapshotObj) {
@@ -2631,73 +2799,81 @@ static NSArray<NSDictionary<NSString *, id> *> * _Nullable T3CollectSelfUIKitEle
                                           timeout:1.0
                                        completion:^(id _Nullable systemApp, NSError * _Nullable sysErr) {
                     maybeRetry41(sysErr, ^{
-                        if (!systemApp) {
-                            finish(nil, sysErr ?: T3MakeError(-68, @"System application AX element unavailable"));
-                            return;
-                        }
+                        maybeRecoverAX(sysErr, ^{
+                            if (!systemApp) {
+                                finish(nil, sysErr ?: T3MakeError(-68, @"System application AX element unavailable"));
+                                return;
+                            }
 
-                        [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
-                                   forElement:systemApp
-                                      session:session
-                                        proxy:proxy
-                                      timeout:0.8
-                                   completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
-                            maybeRetry41(focusErr, ^{
-                                NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
-                                    ? focusDict[@"XC_kAXXCAttributeFocusedApplications"]
-                                    : nil;
-                                id rootElem = ([focused isKindOfClass:NSArray.class] && focused.count > 0)
-                                    ? focused.firstObject
-                                    : systemApp;
+                            [self fetchAttributes:@[@"XC_kAXXCAttributeFocusedApplications"]
+                                       forElement:systemApp
+                                          session:session
+                                            proxy:proxy
+                                          timeout:0.8
+                                       completion:^(NSDictionary * _Nullable focusDict, NSError * _Nullable focusErr) {
+                                maybeRetry41(focusErr, ^{
+                                    maybeRecoverAX(focusErr, ^{
+                                        NSArray *focused = [focusDict isKindOfClass:NSDictionary.class]
+                                            ? focusDict[@"XC_kAXXCAttributeFocusedApplications"]
+                                            : nil;
+                                        id rootElem = ([focused isKindOfClass:NSArray.class] && focused.count > 0)
+                                            ? focused.firstObject
+                                            : systemApp;
 
-                                int rootPID = 0;
-                                if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
-                                    @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
-                                }
-                                if (rootPID > 0 && rootPID == (int)getpid()) {
-                                    NSString *selfXML = T3SerializeSelfUIHierarchyXML(NO);
-                                    if (selfXML.length > 0) {
-                                        T3RecordAuthorizedOK();
-                                        finish(selfXML, nil);
-                                        return;
-                                    }
-                                }
-
-                                [self fetchSnapshotForElement:rootElem
-                                                   attributes:attrs
-                                                   parameters:params
-                                                      session:session
-                                                        proxy:proxy
-                                                      timeout:2.2
-                                                   completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
-                                    if (snapshot) {
-                                        serializeAndFinish(snapshot);
-                                        return;
-                                    }
-                                    maybeRetry41(snapErr, ^{
-                                        if (snapErr) T3RecordDaemonError(snapErr);
-                                        if (rootElem != systemApp) {
-                                            [self fetchSnapshotForElement:systemApp
-                                                               attributes:attrs
-                                                               parameters:params
-                                                                  session:session
-                                                                    proxy:proxy
-                                                                  timeout:1.0
-                                                               completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
-                                                if (sbSnap) {
-                                                    serializeAndFinish(sbSnap);
-                                                } else {
-                                                    if (sbErr) T3RecordDaemonError(sbErr);
-                                                    finish(nil, sbErr ?: snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
-                                                }
-                                            }];
-                                            return;
+                                        int rootPID = 0;
+                                        if ([rootElem respondsToSelector:@selector(processIdentifier)]) {
+                                            @try { rootPID = [rootElem processIdentifier]; } @catch (__unused NSException *ex) {}
                                         }
-                                        finish(nil, snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
+                                        if (rootPID > 0 && rootPID == (int)getpid()) {
+                                            NSString *selfXML = T3SerializeSelfUIHierarchyXML(NO);
+                                            if (selfXML.length > 0) {
+                                                T3RecordAuthorizedOK();
+                                                finish(selfXML, nil);
+                                                return;
+                                            }
+                                        }
+
+                                        [self fetchSnapshotForElement:rootElem
+                                                           attributes:attrs
+                                                           parameters:params
+                                                              session:session
+                                                                proxy:proxy
+                                                              timeout:2.2
+                                                           completion:^(id _Nullable snapshot, NSError * _Nullable snapErr) {
+                                            if (snapshot) {
+                                                serializeAndFinish(snapshot);
+                                                return;
+                                            }
+                                            maybeRetry41(snapErr, ^{
+                                                maybeRecoverAX(snapErr, ^{
+                                                    if (snapErr) T3RecordDaemonError(snapErr);
+                                                    if (rootElem != systemApp) {
+                                                        [self fetchSnapshotForElement:systemApp
+                                                                           attributes:attrs
+                                                                           parameters:params
+                                                                              session:session
+                                                                                proxy:proxy
+                                                                              timeout:1.0
+                                                                           completion:^(id _Nullable sbSnap, NSError * _Nullable sbErr) {
+                                                            if (sbSnap) {
+                                                                serializeAndFinish(sbSnap);
+                                                            } else {
+                                                                maybeRecoverAX(sbErr, ^{
+                                                                    if (sbErr) T3RecordDaemonError(sbErr);
+                                                                    finish(nil, sbErr ?: snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
+                                                                });
+                                                            }
+                                                        }];
+                                                        return;
+                                                    }
+                                                    finish(nil, snapErr ?: T3MakeError(-66, @"Page source snapshot failed"));
+                                                });
+                                            });
+                                        }];
                                     });
-                                }];
-                            });
-                        }];
+                                });
+                            }];
+                        });
                     });
                 }];
             });

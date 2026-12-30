@@ -538,15 +538,55 @@ final class InProcessWDAServer {
         maxDepth: Int = elementMaxDepth,
         maxChildren: Int = elementMaxChildren,
         maxNodes: Int = 120,
-        timeout: TimeInterval = 1.5
+        timeout: TimeInterval = 1.5,
+        allowOCRFallback: Bool = true
     ) async throws -> [String: Any] {
-        let payload = try await driver.elementsJSON(
+        var payload = try await driver.elementsJSON(
             maxDepth: maxDepth,
             maxChildren: maxChildren,
             maxNodes: maxNodes,
             timeout: timeout
         )
-        if (payload["timedOut"] as? Bool) != true {
+        let axElems = (payload["elements"] as? [[String: Any]]) ?? []
+        let axTimedOut = (payload["timedOut"] as? Bool) ?? false
+        if !axElems.isEmpty {
+            if !axTimedOut {
+                updateElementCache(from: payload)
+            }
+            return payload
+        }
+
+        // When AX returns empty (e.g., AX server unavailable, WebKit/Safari, or canvas app),
+        // fall back to on-device Vision OCR so compact refs, tap_label, and scroll_to stay usable.
+        if allowOCRFallback && gate.snapshot.hold == nil {
+            do {
+                let ocrJPEG = try await driver.screenshotJPEG(maxDim: 960, quality: 0.65)
+                try gate.check()
+                let size = driver.windowSizePoints()
+                let ocrElems = try await VisionOCRTree.buildElements(
+                    from: ocrJPEG,
+                    screenPoints: CGSize(width: size.width, height: size.height),
+                    maxItems: maxNodes
+                )
+                try gate.check()
+                if !ocrElems.isEmpty {
+                    payload["elements"] = ocrElems
+                    payload["source"] = "ocr"
+                    if axTimedOut {
+                        payload["axTimedOut"] = true
+                    }
+                    payload["timedOut"] = false
+                    updateElementCache(from: payload)
+                    return payload
+                }
+            } catch let hold as AgentHold {
+                throw hold
+            } catch {
+                // Keep original AX payload/diagnostics if OCR capture or recognition fails.
+            }
+        }
+
+        if !axTimedOut {
             updateElementCache(from: payload)
         }
         return payload
@@ -885,6 +925,9 @@ final class InProcessWDAServer {
 
                 var elements: [[String: Any]] = []
                 var timedOut = false
+                var elemSource: String?
+                var axError: String?
+                var stalledAt: String?
                 var jpegData: Data?
 
                 do {
@@ -900,6 +943,9 @@ final class InProcessWDAServer {
                         jpegData = try await jpegTask
                         elements = (elemPayload["elements"] as? [[String: Any]]) ?? []
                         timedOut = (elemPayload["timedOut"] as? Bool) ?? false
+                        elemSource = elemPayload["source"] as? String
+                        axError = elemPayload["axError"] as? String
+                        stalledAt = elemPayload["stalledAt"] as? String
                     } else if wantsJPEG {
                         jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
                     } else if wantsElements {
@@ -911,7 +957,10 @@ final class InProcessWDAServer {
                         )
                         elements = (elemPayload["elements"] as? [[String: Any]]) ?? []
                         timedOut = (elemPayload["timedOut"] as? Bool) ?? false
-                        if fallbackJPEGIfEmpty && elements.isEmpty && gate.snapshot.hold == nil {
+                        elemSource = elemPayload["source"] as? String
+                        axError = elemPayload["axError"] as? String
+                        stalledAt = elemPayload["stalledAt"] as? String
+                        if fallbackJPEGIfEmpty && (elements.isEmpty || elemSource == "ocr") && gate.snapshot.hold == nil {
                             jpegData = try await driver.screenshotJPEG(maxDim: maxDim, quality: quality)
                         }
                     }
@@ -933,6 +982,15 @@ final class InProcessWDAServer {
                     "timedOut": timedOut,
                     "elapsedMs": Int(((CFAbsoluteTimeGetCurrent() - obsStart) * 1000.0).rounded())
                 ]
+                if let elemSource {
+                    payload["source"] = elemSource
+                }
+                if let axError {
+                    payload["axError"] = axError
+                }
+                if let stalledAt {
+                    payload["stalledAt"] = stalledAt
+                }
                 if let jpegData {
                     payload["jpeg_b64"] = jpegData.base64EncodedString()
                 }
@@ -1601,6 +1659,15 @@ final class InProcessWDAServer {
                 let elemPayload = try await elemTask
                 response["elements"] = elemPayload["elements"] ?? []
                 response["timedOut"] = elemPayload["timedOut"] ?? false
+                if let source = elemPayload["source"] as? String {
+                    response["source"] = source
+                }
+                if let axError = elemPayload["axError"] as? String {
+                    response["axError"] = axError
+                }
+                if let stalledAt = elemPayload["stalledAt"] as? String {
+                    response["stalledAt"] = stalledAt
+                }
             } catch {
                 if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
                     return .json(423, ["error": hold.code, "message": hold.message, "results": results])
@@ -1621,11 +1688,22 @@ final class InProcessWDAServer {
             }
             if observe.wantsElements {
                 let elems: [[String: Any]]
+                var elemSource: String?
                 do {
                     let elemPayload = try await fetchAndCacheElements()
                     elems = (elemPayload["elements"] as? [[String: Any]]) ?? []
+                    elemSource = elemPayload["source"] as? String
                     response["elements"] = elems
                     response["timedOut"] = elemPayload["timedOut"] ?? false
+                    if let elemSource {
+                        response["source"] = elemSource
+                    }
+                    if let axError = elemPayload["axError"] as? String {
+                        response["axError"] = axError
+                    }
+                    if let stalledAt = elemPayload["stalledAt"] as? String {
+                        response["stalledAt"] = stalledAt
+                    }
                 } catch {
                     if let hold = (error as? AgentHold) ?? gate.snapshot.hold {
                         return .json(423, ["error": hold.code, "message": hold.message, "results": results])
@@ -1634,7 +1712,7 @@ final class InProcessWDAServer {
                     response["elements"] = []
                     response["timedOut"] = true
                 }
-                if observe.fallbackJPEGIfEmpty && elems.isEmpty && gate.snapshot.hold == nil {
+                if observe.fallbackJPEGIfEmpty && (elems.isEmpty || elemSource == "ocr") && gate.snapshot.hold == nil {
                     do {
                         let jpegData = try await driver.screenshotJPEG(maxDim: observe.maxDim, quality: observe.quality)
                         response["jpeg_b64"] = jpegData.base64EncodedString()

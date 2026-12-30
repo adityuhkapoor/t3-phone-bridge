@@ -53,6 +53,48 @@ enum VisionOCRTree {
         return formatXML(items: items, screenPoints: screenPoints)
     }
 
+    /// Recognizes text on `imageData` (PNG or JPEG) and emits compact `/elements`-schema dictionaries
+    /// (`r`, `t`, `l`, `c`, `b`) in exact top-left UIKit point coordinates.
+    static func buildElements(
+        from imageData: Data,
+        screenPoints: CGSize,
+        maxItems: Int = 120
+    ) async throws -> [[String: Any]] {
+        let clampedMax = max(1, min(maxItems, 400))
+        let items = try await recognizeText(
+            from: imageData,
+            screenPoints: screenPoints,
+            maxItems: clampedMax
+        )
+        return formatElements(items: items)
+    }
+
+    static func formatElements(items: [RecognizedItem]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        out.reserveCapacity(items.count)
+        var seen: Set<String> = []
+        for item in items {
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let label = trimmed.count > 80 ? String(trimmed.prefix(80)) : trimmed
+            let rx = Int(max(0, item.x.rounded()))
+            let ry = Int(max(0, item.y.rounded()))
+            let rw = Int(max(1, item.width.rounded()))
+            let rh = Int(max(1, item.height.rounded()))
+            let key = "\(rx),\(ry),\(rw),\(rh)|\(label)"
+            guard seen.insert(key).inserted else { continue }
+            let ref = "e\(out.count + 1)"
+            out.append([
+                "r": ref,
+                "t": "Txt",
+                "l": label,
+                "c": [rx + rw / 2, ry + rh / 2],
+                "b": [rx, ry, rw, rh]
+            ])
+        }
+        return out
+    }
+
     static func formatXML(items: [RecognizedItem], screenPoints: CGSize) -> String {
         let w = Int(max(0, screenPoints.width.rounded()))
         let h = Int(max(0, screenPoints.height.rounded()))
