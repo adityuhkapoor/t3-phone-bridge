@@ -2584,3 +2584,306 @@ test "v93_wait_for_label_and_dial_dtmf_helpers" {
     assert(t3_phone_mcp.bridge.is_ui_mutating_op("dial_dtmf"))
     assert(!t3_phone_mcp.bridge.is_ui_mutating_op("wait_for_label"))
 }
+
+test "needs_user_auth_detection_positive_and_negative_cases" {
+    // Positive: needsUserAuth:true at top-level and nested
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"needsUserAuth\":true}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"value\":{\"needsUserAuth\":true}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"heal\":{\"needsUserAuth\":true}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"heal\":{\"value\":{\"needsUserAuth\":true}}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"wda\":{\"value\":{\"needsUserAuth\":true}}}"))
+
+    // Positive: error == "needs_user_authorize" top-level and nested
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"ok\":false,\"error\":\"needs_user_authorize\"}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"value\":{\"error\":\"needs_user_authorize\"}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"heal\":{\"error\":\"needs_user_authorize\"}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"results\":[{\"ok\":true},{\"ok\":false,\"error\":\"needs_user_authorize\"}]}"))
+
+    // Positive: automationModeRequiresAuth:true with disabled/unauthorized/unhealed
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"automationModeRequiresAuth\":true,\"automationModeEnabled\":false}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"automationModeRequiresAuth\":true,\"authorized\":false}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"automationModeRequiresAuth\":true,\"healed\":false}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"value\":{\"automationModeRequiresAuth\":true,\"automationModeEnabled\":false}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"heal\":{\"automationModeRequiresAuth\":true,\"healed\":false}}"))
+
+    // Positive: known error message substrings (including case-insensitive interactive auth)
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"error\":\"XCTDaemonErrorDomain(41)\"}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"message\":\"Timed out waiting for enableAutomationMode\"}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"error\":\"Interactive Authentication Required to enable automation\"}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"detail\":\"state=ready auth=DENIED(41)\"}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("{\"value\":{\"authorized\":false,\"detail\":\"SESSION=OPEN auth=DENIED(41)\"}}"))
+    assert(t3_phone_mcp.bridge.response_needs_user_auth("XCTDaemonErrorDomain(41): enableAutomationMode failed"))
+
+    // Negative: healthy / authorized states (including historical auth=DENIED(41) in detail)
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"value\":{\"authorized\":true,\"ready\":true,\"needsUserAuth\":false,\"automationModeEnabled\":true,\"automationModeRequiresAuth\":true,\"detail\":\"SESSION=OPEN auth=DENIED(41) autoMode=OK\"}}"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"authorized\":true,\"automationModeEnabled\":true}"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"authorized\":true,\"automationModeEnabled\":true,\"automationModeRequiresAuth\":true,\"healed\":true}"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"automationModeRequiresAuth\":true}"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"needsUserAuth\":false,\"authorized\":true}"))
+
+    // Negative: locked without auth41
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{\"locked\":true,\"error\":\"device_locked\",\"message\":\"Phone is locked\"}"))
+
+    // Negative: empty, whitespace, malformed, non-object JSON
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth(""))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("   \n\t  "))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("{bad json"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("[1,2,3]"))
+    assert(!t3_phone_mcp.bridge.response_needs_user_auth("\"ok\""))
+}
+
+priv fn serve_needs_user_auth_act_observe_batch(
+    listen_fd: i32,
+    heal_hits: std.sync.Atomic<u64>,
+    agent_state_hits: std.sync.Atomic<u64>,
+    wda_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 6 requests total:
+    //   act -> POST /wda/batch (503 needsUserAuth:true) + POST /agent-state
+    //   observe_with_wait -> GET /observe (503 needsUserAuth:true) + POST /agent-state
+    //   batch -> POST /wda/batch (503 skip_interactive_required + needsUserAuth:true) + POST /agent-state
+    while served < 6u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        if req.starts_with("POST /heal") {
+            let _ = heal_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"healed\":false}")
+        } else if req.starts_with("POST /agent-state ") {
+            assert(body_in.contains("\"state\":\"needs_user\""))
+            assert(body_in.contains("Tap Authorize Control in T3 Bridge"))
+            let _ = agent_state_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else if req.starts_with("POST /wda/batch ") {
+            let n = wda_hits.fetch_add(1u64, .AcqRel)
+            if n == 0u64 {
+                send_json_resp(cfd, "503 Service Unavailable", "{\"ok\":false,\"needsUserAuth\":true,\"error\":\"XCTDaemonErrorDomain(41)\"}")
+            } else {
+                send_json_resp(cfd, "503 Service Unavailable", "{\"ok\":false,\"needsUserAuth\":true,\"error\":\"skip_interactive_required\"}")
+            }
+        } else if req.starts_with("GET /observe") {
+            let _ = wda_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "503 Service Unavailable", "{\"ok\":false,\"needsUserAuth\":true,\"error\":\"needs_user_authorize\"}")
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "wda_503_needs_user_auth_skips_heal_and_notifies_live_activity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let heal_hits = std.sync.Atomic.new(0u64)
+        let agent_state_hits = std.sync.Atomic.new(0u64)
+        let wda_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_needs_user_auth_act_observe_batch(raw_lf, heal_hits, agent_state_hits, wda_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let act_args = try { std.json.Value.parse("{\"op\":\"tap\",\"x\":10,\"y\":20}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let ar = t3_phone_mcp.bridge.act(mut client, act_args)
+            assert(ar.image_b64.is_none())
+            assert(ar.text_json.contains("\"ok\":false"))
+            assert(ar.text_json.contains("\"needsUserAuth\":true"))
+            assert(ar.text_json.contains("\"wdaAuthorized\":false"))
+            assert(ar.text_json.contains("\"error\":\"needs_user_authorize\""))
+            assert(ar.text_json.contains("\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID).\""))
+            assert(heal_hits.load(.Acquire) == 0u64)
+            assert(agent_state_hits.load(.Acquire) == 1u64)
+
+            let obr = t3_phone_mcp.bridge.observe_with_wait(mut client, "auto", 480i64, 0.55, "", 0i64)
+            assert(obr.image_b64.is_none())
+            assert(obr.text_json.contains("\"needsUserAuth\":true"))
+            assert(obr.text_json.contains("\"error\":\"needs_user_authorize\""))
+            assert(heal_hits.load(.Acquire) == 0u64)
+            assert(agent_state_hits.load(.Acquire) == 2u64)
+
+            let batch_args = try { std.json.Value.parse("{\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20}]}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            let br = t3_phone_mcp.bridge.batch(mut client, batch_args)
+            assert(br.image_b64.is_none())
+            assert(br.text_json.contains("\"needsUserAuth\":true"))
+            assert(br.text_json.contains("\"error\":\"needs_user_authorize\""))
+            assert(heal_hits.load(.Acquire) == 0u64)
+            assert(agent_state_hits.load(.Acquire) == 3u64)
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(heal_hits.load(.Acquire) == 0u64)
+        assert(agent_state_hits.load(.Acquire) == 3u64)
+        assert(wda_hits.load(.Acquire) == 3u64)
+    }
+}
+
+priv fn serve_heal_needs_user_auth(
+    listen_fd: i32,
+    heal_hits: std.sync.Atomic<u64>,
+    agent_state_hits: std.sync.Atomic<u64>,
+)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 0: POST /heal (interactive=false) -> 200 {"healed":false,"automationModeRequiresAuth":true}
+    // 1: POST /agent-state -> 200 {"ok":true}
+    // 2: POST /heal?interactive=1 -> 200 {"healed":false,"automationModeRequiresAuth":true} (NO agent-state!)
+    // 3: POST /heal (interactive=false) -> 503 {"needsUserAuth":true,"error":"needs_user_authorize"}
+    // 4: POST /agent-state -> 200 {"ok":true}
+    while served < 5u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        let body_in = req_body_of(req)
+        if req.starts_with("POST /heal?interactive=1 ") {
+            let _ = heal_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"healed\":false,\"automationModeRequiresAuth\":true}")
+        } else if req.starts_with("POST /heal ") {
+            let h = heal_hits.fetch_add(1u64, .AcqRel)
+            if h == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"healed\":false,\"automationModeRequiresAuth\":true}")
+            } else {
+                send_json_resp(cfd, "503 Service Unavailable", "{\"needsUserAuth\":true,\"error\":\"needs_user_authorize\"}")
+            }
+        } else if req.starts_with("POST /agent-state ") {
+            assert(body_in.contains("\"state\":\"needs_user\""))
+            assert(body_in.contains("Tap Authorize Control in T3 Bridge"))
+            let _ = agent_state_hits.fetch_add(1u64, .AcqRel)
+            send_json_resp(cfd, "200 OK", "{\"ok\":true}")
+        } else {
+            send_json_resp(cfd, "404 Not Found", "{\"error\":\"unexpected\"}")
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "heal_needs_user_auth_notifies_live_activity_and_enriches_json" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let heal_hits = std.sync.Atomic.new(0u64)
+        let agent_state_hits = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_heal_needs_user_auth(raw_lf, heal_hits, agent_state_hits)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let h1 = t3_phone_mcp.bridge.heal(mut client, false, false)
+            assert(h1.contains("\"needsUserAuth\":true"))
+            assert(h1.contains("\"wdaAuthorized\":false"))
+            assert(h1.contains("\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID), or call phone_heal(interactive=true) while T3 Bridge is open.\""))
+            assert(agent_state_hits.load(.Acquire) == 1u64)
+
+            // interactive=true must NOT trigger non-interactive needs_user alert/enrichment
+            let h2 = t3_phone_mcp.bridge.heal(mut client, true, false)
+            assert(!h2.contains("\"actionRequired\""))
+            assert(agent_state_hits.load(.Acquire) == 1u64)
+
+            // non-2xx with needsUserAuth:true triggers alert/enrichment
+            let h3 = t3_phone_mcp.bridge.heal(mut client, false, false)
+            assert(h3.contains("\"httpStatus\":503"))
+            assert(h3.contains("\"needsUserAuth\":true"))
+            assert(h3.contains("\"wdaAuthorized\":false"))
+            assert(h3.contains("\"actionRequired\""))
+            assert(agent_state_hits.load(.Acquire) == 2u64)
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(heal_hits.load(.Acquire) == 3u64)
+        assert(agent_state_hits.load(.Acquire) == 2u64)
+    }
+}
+
+priv fn serve_status_honesty_check(listen_fd: i32, wda_calls: std.sync.Atomic<u64>)
+    needs { std.sys.Net }
+{
+    let lf = std.os.from_raw(listen_fd)
+    let served: u64 = 0u64
+    // 4 status() calls -> 8 GET /status requests (ctl then wda each time)
+    while served < 8u64 {
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(cfd) = cfd_opt else { break }
+        let req = read_full_http_req(cfd)
+        assert(req.starts_with("GET /status "))
+        if (served % 2u64) == 0u64 {
+            send_json_resp(cfd, "200 OK", "{\"bridgeConnected\":true,\"wdaReady\":false}")
+        } else {
+            let n = wda_calls.fetch_add(1u64, .AcqRel)
+            if n == 0u64 {
+                send_json_resp(cfd, "200 OK", "{\"value\":{\"automationModeEnabled\":false,\"automationModeRequiresAuth\":true}}")
+            } else if n == 1u64 {
+                send_json_resp(cfd, "200 OK", "{\"value\":{\"detail\":\"auth=DENIED(41)\"}}")
+            } else if n == 2u64 {
+                send_json_resp(cfd, "200 OK", "{\"value\":{\"automationModeEnabled\":true,\"automationModeRequiresAuth\":true}}")
+            } else {
+                send_json_resp(cfd, "200 OK", "{\"value\":{\"authorized\":true,\"ready\":true,\"needsUserAuth\":false,\"automationModeEnabled\":true,\"automationModeRequiresAuth\":true,\"detail\":\"SESSION=OPEN auth=DENIED(41) autoMode=OK\"}}")
+            }
+        }
+        std.sys.Net.close_quiet(move cfd)
+        served = served + 1u64
+    }
+    std.sys.Net.close_quiet(move lf)
+}
+
+test "status_surfaces_top_level_needs_user_auth_when_wda_auth_lapsed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)? } catch { std.Malformed { .. } => { assert(false); return } }
+        let lf = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let port = try { std.sys.Net.local_port(lf)? } catch { std.sys.IoError { .. } => 0u16 }
+        let raw_lf = std.os.into_raw(move lf)
+        let wda_calls = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                serve_status_honesty_check(raw_lf, wda_calls)
+            }
+            let ep = t3_phone_mcp.http.Endpoint { host: "127.0.0.1", port: port }
+            let client = t3_phone_mcp.bridge.BridgeClient.new_with_endpoints(ep.clone(), ep)
+
+            let s1 = t3_phone_mcp.bridge.status(mut client)
+            let p1 = try { std.json.Value.parse(s1)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            assert(t3_phone_mcp.bridge.jbool(p1, "needsUserAuth") is .Some(true))
+
+            let s2 = t3_phone_mcp.bridge.status(mut client)
+            let p2 = try { std.json.Value.parse(s2)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            assert(t3_phone_mcp.bridge.jbool(p2, "needsUserAuth") is .Some(true))
+
+            let s3 = t3_phone_mcp.bridge.status(mut client)
+            let p3 = try { std.json.Value.parse(s3)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            assert(t3_phone_mcp.bridge.jbool(p3, "needsUserAuth").is_none())
+
+            let s4 = t3_phone_mcp.bridge.status(mut client)
+            let p4 = try { std.json.Value.parse(s4)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            assert(t3_phone_mcp.bridge.jbool(p4, "needsUserAuth").is_none())
+
+            client.wda.close()
+            client.ctl.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert(wda_calls.load(.Acquire) == 4u64)
+    }
+}

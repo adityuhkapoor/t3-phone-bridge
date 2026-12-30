@@ -217,6 +217,22 @@ static void T3RecordAuthorizedOK(void) {
     gLastAuthError = @"";
     gLastAuthErrorDomain = @"";
     gLastAuthErrorCode = 0;
+    if (gLastDetail.length > 0) {
+        NSSet<NSString *> *staleTags = [NSSet setWithArray:@[
+            @"auth=DENIED(41)",
+            @"autoHeal41=retry",
+            @"autoHeal41=skip_interactive_required",
+            @"auth=LAPSED(xam)"
+        ]];
+        NSArray<NSString *> *tokens = [gLastDetail componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSMutableArray<NSString *> *kept = [NSMutableArray arrayWithCapacity:tokens.count + 1];
+        for (NSString *tok in tokens) {
+            if (tok.length == 0 || [staleTags containsObject:tok]) continue;
+            [kept addObject:tok];
+        }
+        gLastDetail = [kept componentsJoinedByString:@" "];
+    }
+    T3AppendDetailLocked(@"auth=OK");
     [gStateLock unlock];
 }
 
@@ -272,9 +288,27 @@ static NSError *T3CombineAuth41Error(NSError *originalError, NSError * _Nullable
                            userInfo:userInfo];
 }
 
+static BOOL T3CanSilentlyEnableAutomationMode(void) {
+    NSNumber *reqAuth = [T3InProcessAutomation automationModeRequiresAuthentication];
+    return reqAuth != nil && [reqAuth boolValue] == NO;
+}
+
 static void T3RetryAfterEnableAutomationMode(NSError *originalError,
                                              void (^retryBlock)(void),
                                              void (^failBlock)(NSError *combinedError)) {
+    if (!T3CanSilentlyEnableAutomationMode()) {
+        [gStateLock lock];
+        T3AppendDetailLocked(@"autoHeal41=skip_interactive_required");
+        [gStateLock unlock];
+        NSString *msg = [NSString stringWithFormat:@"%@; interactive authentication required; open T3 Bridge and tap Authorize Control",
+                         T3FormatNSError(originalError)];
+        NSError *combined = [NSError errorWithDomain:originalError.domain ?: @"XCTDaemonErrorDomain"
+                                                code:originalError.code
+                                            userInfo:@{NSLocalizedDescriptionKey: msg}];
+        T3RecordAuthFailure(combined);
+        failBlock(combined);
+        return;
+    }
     T3RecordAutoHealAttempt();
     [T3InProcessAutomation enableAutomationModeWithCompletion:^(NSError * _Nullable autoErr) {
         if (autoErr == nil) {
@@ -518,7 +552,21 @@ static id _Nullable T3SharedXAMObserver(void) {
     [gStateLock lock];
     BOOL ok = (gRetainedSession != nil && gRetainedProxy != nil && gAuthProbed && gIsAuthorized);
     [gStateLock unlock];
-    return ok;
+    if (!ok) {
+        return NO;
+    }
+    NSNumber *xamEnabled = [self automationModeEnabled];
+    NSNumber *xamReqAuth = [self automationModeRequiresAuthentication];
+    if (xamEnabled != nil && ![xamEnabled boolValue] &&
+        xamReqAuth != nil && [xamReqAuth boolValue]) {
+        [gStateLock lock];
+        gIsAuthorized = NO;
+        gAXLoaded = NO;
+        T3AppendDetailLocked(@"auth=LAPSED(xam)");
+        [gStateLock unlock];
+        return NO;
+    }
+    return YES;
 }
 
 + (BOOL)hasProbedAuthorization {
