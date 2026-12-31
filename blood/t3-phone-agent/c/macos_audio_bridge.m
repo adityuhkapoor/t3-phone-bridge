@@ -248,6 +248,14 @@ int32_t t3pa_sys_ring_test(void) {
     capture(r, input, 512, 1);
     ok &= drain(r, output, 512) && !memcmp(input, output, sizeof(input));
     free(r);
+    // A speech reset discards queued samples and a partial analysis frame.
+    if (tap || engine || recognizer) return 0;
+    capture(&ring, input, 512, 1);
+    analysisFrames = 3;
+    discardAudio();
+    ok &= !analysisFrames && !drain(&ring, output, 1);
+    capture(&ring, input + 1, 1, 1);
+    ok &= drain(&ring, output, 1) && output[0] == input[1];
     return ok;
 }
 
@@ -786,10 +794,11 @@ int32_t t3pa_sys_tts_speak(const uint8_t *ptr, uint64_t len, int64_t maxWait) {
     @autoreleasepool {
         if (!t3pa_sys_tts_begin(ptr, len)) return 0;
         int64_t deadline = nowMs() + maxWait;
-        while (t3pa_sys_tts_busy()) {
+        int busy;
+        while ((busy = t3pa_sys_tts_busy()) > 0) {
             if (nowMs() >= deadline) { t3pa_sys_tts_stop(); return 0; }
         }
-        return 1;
+        return busy == 0;
     }
 }
 int32_t t3pa_sys_play_pcm_i16(const uint8_t *pcm_bytes, uint64_t byte_len, int32_t sample_rate) {

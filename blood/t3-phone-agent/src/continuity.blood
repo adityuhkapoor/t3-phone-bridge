@@ -239,7 +239,7 @@ pub fn hangup() -> str needs { std.sys.Clock, t3_phone_agent.macos.AudioSys } {
     if press(v.end) { "" } else { "hangup_failed" }
 }
 
-pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> str
+pub fn prepare_and_dial(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> str
     needs { std.sys.Clock, t3_phone_agent.macos.AudioSys }
 {
     if !t3_phone_agent.ivr.valid_dial(digits) { return "missing_dial" }
@@ -251,6 +251,14 @@ pub fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snaps
     let route = t3_phone_agent.macos.AudioSys.continuity_route()
     if route < 0i32 { return "virtual_mic_failed" }
     if (lock.with { mut s => s.speech_ready = route > 0i32; s.hangup }) { return "cancelled" }
+    // Acquire and verify the input before Phone can open its call stream.
+    // The live loop owns the lease until stt_stop, including tap refreshes.
+    dial_number(digits,lock)
+}
+
+priv fn dial_number(digits: str, lock: std.sync.Mutex<t3_phone_agent.status.Snapshot>) -> str
+    needs { std.sys.Clock, t3_phone_agent.macos.AudioSys }
+{
     if t3_phone_agent.macos.AudioSys.continuity_dial(digits) == 0i32 { return "dial_failed" }
     let clock = std.time.Timer.start()
     let confirmed = false

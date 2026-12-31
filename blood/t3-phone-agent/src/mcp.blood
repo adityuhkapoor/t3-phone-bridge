@@ -9,7 +9,7 @@ pub const SCHEMA: str = r#"[
 {"name":"call_start","description":"Place a real call. Use only with authorization. Slot values are bound locally at server startup.","inputSchema":{"type":"object","properties":{"playbook":{"type":"string"},"async":{"type":"boolean"}},"required":["playbook"],"additionalProperties":false}},
 {"name":"call_send_dtmf","description":"Send non-sensitive keypad input on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"digits":{"type":"string"}},"required":["digits"],"additionalProperties":false}},
 {"name":"call_send_secret_dtmf","description":"Send a locally bound numeric slot by name on an active call.","inputSchema":{"type":"object","properties":{"slot":{"type":"string"}},"required":["slot"],"additionalProperties":false}},
-{"name":"call_speak","description":"Speak public text on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
+{"name":"call_speak","description":"Speak public text on an active call. Never pass secrets here.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bargeIn":{"type":"boolean","default":true,"description":"Allow incoming speech to interrupt this utterance. Set false for a short IVR response."}},"required":["text"],"additionalProperties":false}},
 {"name":"call_hangup","description":"End the active call.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}
 ]"#
 
@@ -107,7 +107,11 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
         "call_speak" => "|text|",
         _ => "",
     }
-    let flags = if name == "call_start" { "|async|" } else { "" }
+    let flags = match name {
+        "call_start" => "|async|",
+        "call_speak" => "|bargeIn|",
+        _ => "",
+    }
     let ints = if name == "call_wait_prompt" { "|afterCount|timeoutMs|" } else { "" }
     if !t3_phone_agent.json.fields(args,allowed,ints,flags,"") { return invalid }
     if name == "call_wait_prompt" {
@@ -143,7 +147,7 @@ priv fn invoke(c: Config, name: str, args: std.json.Value, lock: std.sync.Mutex<
                 if c.continuity && !(lock.with { mut s => s.speech_ready }) {
                     return (false,"{\"ok\":false,\"status\":\"virtual_mic_required\"}")
                 }
-                .Speak { text: text }
+                .Speak { text: text, barge_in: t3_phone_agent.json.flag(args,"bargeIn",true) }
             }
         }
         if !t3_phone_agent.status.enqueue(lock,action) { return busy }
@@ -204,7 +208,10 @@ priv fn control(c: Config, name: str, raw: str) -> (bool,str)
             if !t3_phone_agent.macos.begin(text) { return (false,"{\"ok\":false,\"status\":\"tts_failed\"}") }
             defer t3_phone_agent.macos.AudioSys.tts_stop()
             let timer = std.time.Timer.start()
-            while t3_phone_agent.macos.AudioSys.tts_busy() != 0i32 {
+            while true {
+                let busy = t3_phone_agent.macos.AudioSys.tts_busy()
+                if busy < 0i32 { return (false,"{\"ok\":false,\"status\":\"tts_failed\"}") }
+                if busy == 0i32 { break }
                 if timer.elapsed_ms() > 15000u64 { return (false,"{\"ok\":false,\"status\":\"tts_timeout\"}") }
                 match gw.guard() { .Ok => (), other => { return result(other) } }
                 std.time.sleep(std.time.millis(100i64))

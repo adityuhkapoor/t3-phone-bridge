@@ -33,6 +33,10 @@ clang "${hal_flags[@]}" c/test_input_route.c .build/lib/input_route.o -framework
 for unit in bridge_output macos_audio_bridge; do
   clang "${hal_flags[@]}" -fobjc-arc -Wno-unused-parameter -c "c/$unit.m" -o ".build/lib/$unit.o"
 done
+# Build only. Running this test requires the installed, idle HAL device.
+clang "${hal_flags[@]}" -fobjc-arc -Wno-unused-parameter -x objective-c hal/test_live_bridge.c -x none \
+  .build/lib/bridge_output.o .build/lib/input_route.o -framework AVFoundation -framework Foundation \
+  -framework CoreAudio -framework CoreFoundation -o .build/hal/test_live_bridge
 swiftc -warnings-as-errors -parse-as-library -O -target "$(uname -m)-apple-macos14.0" -c c/analyzer.swift -o .build/lib/analyzer.o
 mkdir -p .build/lib/swift
 cp "$(xcrun --show-sdk-path)"/usr/lib/swift/*.tbd .build/lib/swift/
