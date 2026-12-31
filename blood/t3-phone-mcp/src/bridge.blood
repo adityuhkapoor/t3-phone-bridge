@@ -4234,7 +4234,7 @@ pub fn build_mirroring_doctor_json(awdl_active: bool, stealth_on: bool, app_runn
         } else if stealth_on {
             "Firewall Stealth Mode is enabled (blocks peer-to-peer mirroring); run scripts/t3-phone-doctor.sh --fix to disable it."
         } else {
-            "awdl0 is inactive (Wi-Fi/AWDL required for iPhone Mirroring); toggle Wi-Fi or run scripts/t3-phone-doctor.sh --fix."
+            "awdl0 is down (AWDL required for iPhone Mirroring); run sudo ifconfig awdl0 up or scripts/t3-phone-doctor.sh --fix."
         }
         "{\"ready\":false,\"awdlActive\":${awdl_active},\"stealthMode\":${stealth_on},\"appRunning\":${app_running},\"hint\":${std.json.encode(hint)}}"
     }
@@ -4255,7 +4255,7 @@ pub fn build_mirroring_doctor_json_with_hybrid(
         } else if stealth_on {
             "Firewall Stealth Mode is enabled (blocks peer-to-peer mirroring); run scripts/t3-phone-doctor.sh --fix to disable it."
         } else {
-            "awdl0 is inactive (Wi-Fi/AWDL required for iPhone Mirroring); toggle Wi-Fi or run scripts/t3-phone-doctor.sh --fix."
+            "awdl0 is down (AWDL required for iPhone Mirroring); run sudo ifconfig awdl0 up or scripts/t3-phone-doctor.sh --fix."
         }
         "{\"ready\":false,\"awdlActive\":${awdl_active},\"stealthMode\":${stealth_on},\"appRunning\":${app_running},\"hybridMirrorActive\":${hybrid_active},\"hint\":${std.json.encode(hint)}}"
     }
@@ -4420,11 +4420,35 @@ priv fn attempt_coredevice_resurrect(
     }
 }
 
+pub fn should_attempt_mirror_reconnect_on_heal(http_status: u16, body_json: str) -> bool {
+    if http_status != 423u16 {
+        return false
+    }
+    let parsed = try {
+        std.json.Value.parse(body_json)?
+    } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    if jbool(parsed, "paused") is .Some(true) {
+        return false
+    }
+    if jstr(parsed, "error") is .Some(err_code) {
+        if err_code == "paused_by_user" {
+            return false
+        }
+        if err_code == "device_locked" || err_code == "locked" {
+            return true
+        }
+    }
+    jbool(parsed, "locked") is .Some(true)
+}
+
 priv fn finalize_heal_response(
     mut b: BridgeClient,
     r: t3_phone_mcp.http.HttpResponse,
     interactive: bool,
     resurrected: bool,
+    mirror_reconnected: bool,
     t0: std.time.Timer,
 ) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -4457,13 +4481,14 @@ priv fn finalize_heal_response(
         notify_needs_user_auth(mut b)
     }
     let res_kv = if resurrected { ",\"resurrected\":true" } else { "" }
+    let mirror_kv = if mirror_reconnected { ",\"mirrorReconnected\":true" } else { "" }
     let auth_kv = if needs_auth {
         ",\"needsUserAuth\":true,\"wdaAuthorized\":false,\"actionRequired\":\"Open T3 Bridge on iPhone and tap Authorize Control (Face ID), or call phone_heal(interactive=true) while T3 Bridge is open.\""
     } else {
         ""
     }
     let ms = t0.elapsed_ms()
-    "{\"httpStatus\":${r.status}${res_kv}${auth_kv},\"heal\":${body_json},\"ms\":${ms}}"
+    "{\"httpStatus\":${r.status}${res_kv}${mirror_kv}${auth_kv},\"heal\":${body_json},\"ms\":${ms}}"
 }
 
 pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
@@ -4478,6 +4503,62 @@ pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
                 std.json.Value.parse_bytes(r.body.view_of())?.encode()
             } catch {
                 std.json.Bad { .. } => std.json.encode(try { r.body.to_str()? } catch { std.Malformed { .. } => "" })
+            }
+            if should_attempt_mirror_reconnect_on_heal(r.status, body_json) && b.allow_hybrid_mirror {
+                if resolve_hybrid_bgcua_bin() is .Some(bgcua_bin) {
+                    if probe_mirror_window_and_state(bgcua_bin) is .Some((mw, st)) {
+                        match st {
+                            .ConnectReady { .. } => {
+                                let conn_payload = "{\"wid\":${mw.wid},\"steps\":[{\"op\":\"tree\"},{\"op\":\"press\",\"role\":\"AXButton\",\"text\":\"Connect\"}]}"
+                                let _ = run_bgcua_cmd(bgcua_bin, "batch", .Some(conn_payload), 5000u64)
+                                let poll_t0 = std.time.Timer.start()
+                                let unlocked = false
+                                while poll_t0.elapsed_ms() < 8000u64 {
+                                    let rem = 8000u64 - poll_t0.elapsed_ms()
+                                    let pt = if rem < 1500u64 { rem } else { 1500u64 }
+                                    if ctl_req(mut b, "GET", "/status", "", pt) is .Some(sr) {
+                                        if sr.status == 200u16 {
+                                            let parsed_opt: Option<std.json.Value> = try {
+                                                Option.Some(std.json.Value.parse_bytes(sr.body.view_of())?)
+                                            } catch {
+                                                std.json.Bad { .. } => Option.None
+                                            }
+                                            if parsed_opt is .Some(v) {
+                                                let bc = jbool(v, "bridgeConnected") ?? false
+                                                let wr = jbool(v, "wdaReady") ?? false
+                                                let is_locked = jbool(v, "locked") ?? false
+                                                let is_paused = jbool(v, "paused") ?? false
+                                                if bc && wr && !is_locked && !is_paused {
+                                                    unlocked = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let elapsed_now = poll_t0.elapsed_ms()
+                                    if elapsed_now >= 8000u64 {
+                                        break
+                                    }
+                                    let rem2 = 8000u64 - elapsed_now
+                                    let nap = if rem2 < 500u64 { rem2 } else { 500u64 }
+                                    std.time.sleep(std.time.millis(nap.to_i64()))
+                                }
+                                if unlocked {
+                                    match ctl_req(mut b, "POST", path, "{}", timeout_ms) {
+                                        .Some(r2) => {
+                                            return finalize_heal_response(mut b, r2, interactive, false, true, t0)
+                                        }
+                                        .None => {
+                                            let ms = t0.elapsed_ms()
+                                            return "{\"ok\":false,\"mirrorReconnected\":true,\"error\":\"ctl unreachable after mirror reconnect\",\"ms\":${ms}}"
+                                        }
+                                    }
+                                }
+                            }
+                            .AuthRequired | .PhoneInUse | .Connected | .Connecting | .Disconnected => ()
+                        }
+                    }
+                }
             }
             let disconnected = r.status == 503u16
                 || body_json.contains("\"bridgeConnected\":false")
@@ -4534,7 +4615,7 @@ pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
                             }
                             match ctl_req(mut b, "POST", path, "{}", timeout_ms) {
                                 .Some(r2) => {
-                                    return finalize_heal_response(mut b, r2, interactive, true, t0)
+                                    return finalize_heal_response(mut b, r2, interactive, true, false, t0)
                                 }
                                 .None => {
                                     let ms = t0.elapsed_ms()
@@ -4547,7 +4628,7 @@ pub fn heal(mut b: BridgeClient, interactive: bool, resurrect: bool) -> str
                     }
                 }
             }
-            finalize_heal_response(mut b, r, interactive, false, t0)
+            finalize_heal_response(mut b, r, interactive, false, false, t0)
         }
         .None => {
             let ms = t0.elapsed_ms()

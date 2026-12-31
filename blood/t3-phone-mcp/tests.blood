@@ -2887,3 +2887,43 @@ test "status_surfaces_top_level_needs_user_auth_when_wda_auth_lapsed" {
         assert(wda_calls.load(.Acquire) == 4u64)
     }
 }
+
+test "v94_awdl_hint_recommends_ifconfig_up_not_wifi_toggle" {
+    let basic = t3_phone_mcp.bridge.build_mirroring_doctor_json(false, false, false)
+    assert(basic.contains("sudo ifconfig awdl0 up"))
+    assert(basic.contains("scripts/t3-phone-doctor.sh --fix"))
+    assert(!basic.contains("toggle Wi-Fi"))
+
+    let hybrid = t3_phone_mcp.bridge.build_mirroring_doctor_json_with_hybrid(false, false, true, false)
+    assert(hybrid.contains("sudo ifconfig awdl0 up"))
+    assert(hybrid.contains("scripts/t3-phone-doctor.sh --fix"))
+    assert(!hybrid.contains("toggle Wi-Fi"))
+}
+
+test "v94_should_attempt_mirror_reconnect_on_heal_respects_pause_shield" {
+    // Locked (not paused) -> safe to trigger iPhone Mirroring Connect button.
+    assert(t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(
+        423u16,
+        "{\"error\":\"device_locked\",\"paused\":false,\"locked\":true}",
+    ))
+    assert(t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(
+        423u16,
+        "{\"error\":\"locked\",\"locked\":true}",
+    ))
+
+    // User Pause hold -> MUST NEVER attempt mirror reconnect.
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(
+        423u16,
+        "{\"error\":\"paused_by_user\",\"paused\":true,\"locked\":false}",
+    ))
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(
+        423u16,
+        "{\"error\":\"device_locked\",\"paused\":true,\"locked\":true}",
+    ))
+
+    // Non-423 or malformed / unknown 423 -> fail closed.
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(200u16, "{\"locked\":true}"))
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(503u16, "{\"error\":\"device_locked\"}"))
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(423u16, "not-json"))
+    assert(!t3_phone_mcp.bridge.should_attempt_mirror_reconnect_on_heal(423u16, "{\"error\":\"other\"}"))
+}
