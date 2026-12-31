@@ -109,6 +109,69 @@ pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
     }
 }
 
+pub const MAX_PEERS: u64 = 8u64
+
+/// Parses one or more gateway WebSocket URLs separated by commas or newlines.
+/// Trims whitespace, drops empty entries, deduplicates preserving order, and caps at `MAX_PEERS`.
+pub fn parse_gateway_urls(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.split("\n")
+    let li: u64 = 0u64
+    while li < lines.len() && out.len() < MAX_PEERS {
+        let cr_parts = lines[li].split("\r")
+        let ri: u64 = 0u64
+        while ri < cr_parts.len() && out.len() < MAX_PEERS {
+            let comma_parts = cr_parts[ri].split(",")
+            let ci: u64 = 0u64
+            while ci < comma_parts.len() && out.len() < MAX_PEERS {
+                let trimmed = comma_parts[ci].trim()
+                if !trimmed.is_empty() {
+                    let dup = false
+                    let di: u64 = 0u64
+                    while di < out.len() {
+                        if out[di] == trimmed {
+                            dup = true
+                            break
+                        }
+                        di = di + 1u64
+                    }
+                    if !dup {
+                        out.push(trimmed.clone())
+                    }
+                }
+                ci = ci + 1u64
+            }
+            ri = ri + 1u64
+        }
+        li = li + 1u64
+    }
+    out
+}
+
+pub fn clone_vec_u8(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    if src.len > 0u64 {
+        out.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wake_all_fds(fds: [i32]) needs { PipeSys } {
+    let i: u64 = 0u64
+    while i < fds.len {
+        let fd = fds[i]
+        if fd >= 0i32 {
+            wake_pipe_signal(fd)
+        }
+        i = i + 1u64
+    }
+}
+
+pub struct TaggedHttpReq {
+    pub peer_idx: u64,
+    pub req: HttpReqData,
+}
+
 pub struct MetricsData {
     pub agent: AgentActivity,
     pub agent_seq: u64,
@@ -121,6 +184,8 @@ pub struct MetricsData {
     pub paused: bool,
     pub locked: bool,
     pub ws_connected: bool,
+    pub connected_peers: u64,
+    pub total_peers: u64,
     pub frames_sent: u64,
     pub bytes_sent: u64,
     pub syslog_lines: u64,
@@ -148,6 +213,8 @@ pub fn MetricsData.initial() -> MetricsData {
         paused: false,
         locked: false,
         ws_connected: false,
+        connected_peers: 0u64,
+        total_peers: 0u64,
         frames_sent: 0u64,
         bytes_sent: 0u64,
         syslog_lines: 0u64,
@@ -215,6 +282,10 @@ pub fn MetricsData.snapshot_json(m: MetricsData, now_ns: u64) -> str {
     push_json_bool(mut out, m.ws_connected)
     out.push_str(",\"ws_connected\":")
     push_json_bool(mut out, m.ws_connected)
+    out.push_str(",\"connected_peers\":")
+    out.push_u64(m.connected_peers)
+    out.push_str(",\"total_peers\":")
+    out.push_u64(m.total_peers)
     out.push_str(",\"frames_sent\":")
     out.push_u64(m.frames_sent)
     out.push_str(",\"bytes_sent\":")
@@ -255,19 +326,81 @@ pub fn MetricsData.snapshot_json(m: MetricsData, now_ns: u64) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"state\":\"error\"}" }
 }
 
+pub struct PeerState {
+    pub latest_frame: Option<Vec<u8>>,
+    pub ctrl_outbox: Vec<str>,
+    pub syslog_outbox: Vec<str>,
+    pub ws_wake_wr: i32,
+    pub in_flight_http: u64,
+    pub connected: bool,
+    pub auth_expired: bool,
+    pub reconnect_count: u64,
+    pub last_disconnect_reason: str,
+    pub last_wake_reason: str,
+    pub last_disconnect_ns: Option<u64>,
+}
+
+pub fn PeerState.new(ws_wake_wr: i32) -> PeerState {
+    PeerState {
+        latest_frame: .None,
+        ctrl_outbox: [],
+        syslog_outbox: [],
+        ws_wake_wr: ws_wake_wr,
+        in_flight_http: 0u64,
+        connected: false,
+        auth_expired: false,
+        reconnect_count: 0u64,
+        last_disconnect_reason: "",
+        last_wake_reason: "",
+        last_disconnect_ns: .None,
+    }
+}
+
+priv fn count_connected_peers(peers: [PeerState]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < peers.len {
+        if peers[i].connected {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
 pub struct SessionShared {
     pub cancelled: bool,
     pub jwt: str,
     pub jwt_gen: u64,
     pub net_gen: u64,
     pub promo_gen: u64,
-    pub in_flight_http: u64,
-    pub latest_frame: Option<Vec<u8>>,
-    pub ctrl_outbox: Vec<str>,
-    pub syslog_outbox: Vec<str>,
-    pub ws_wake_wr: i32,
+    pub peers: Vec<PeerState>,
     pub ingest_wake_wr: i32,
     pub health_wake_wr: i32,
+}
+
+pub fn SessionShared.new_multi(
+    jwt: str,
+    ws_wake_wrs: [i32],
+    ingest_wake_wr: i32,
+    health_wake_wr: i32,
+) -> SessionShared {
+    let peers: Vec<PeerState> = []
+    let i: u64 = 0u64
+    while i < ws_wake_wrs.len {
+        peers.push(PeerState.new(ws_wake_wrs[i]))
+        i = i + 1u64
+    }
+    SessionShared {
+        cancelled: false,
+        jwt: jwt.clone(),
+        jwt_gen: 0u64,
+        net_gen: 0u64,
+        promo_gen: 0u64,
+        peers: move peers,
+        ingest_wake_wr: ingest_wake_wr,
+        health_wake_wr: health_wake_wr,
+    }
 }
 
 pub fn SessionShared.new(
@@ -276,19 +409,26 @@ pub fn SessionShared.new(
     ingest_wake_wr: i32,
     health_wake_wr: i32,
 ) -> SessionShared {
-    SessionShared {
-        cancelled: false,
-        jwt: jwt.clone(),
-        jwt_gen: 0u64,
-        net_gen: 0u64,
-        promo_gen: 0u64,
-        in_flight_http: 0u64,
-        latest_frame: .None,
-        ctrl_outbox: [],
-        syslog_outbox: [],
-        ws_wake_wr: ws_wake_wr,
-        ingest_wake_wr: ingest_wake_wr,
-        health_wake_wr: health_wake_wr,
+    SessionShared.new_multi(jwt, [ws_wake_wr], ingest_wake_wr, health_wake_wr)
+}
+
+pub fn session_push_ctrl_for_peer(
+    shared: Shared<Mutex<SessionShared>>,
+    peer_idx: u64,
+    move msg: str,
+) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        if peer_idx < s.peers.len() {
+            if s.peers[peer_idx].ctrl_outbox.len() < 256u64 {
+                s.peers[peer_idx].ctrl_outbox.push(move msg)
+            }
+            s.peers[peer_idx].ws_wake_wr
+        } else {
+            -1i32
+        }
+    }
+    if wake_fd >= 0i32 {
+        wake_pipe_signal(wake_fd)
     }
 }
 
@@ -296,18 +436,44 @@ pub fn session_push_ctrl(
     shared: Shared<Mutex<SessionShared>>,
     move msg: str,
 ) needs { PipeSys } {
-    let wake_fd = Shared.with_mutex(shared) { mut s =>
-        if s.ctrl_outbox.len() < 256u64 {
-            s.ctrl_outbox.push(move msg)
+    session_push_ctrl_for_peer(shared, 0u64, move msg)
+}
+
+pub fn session_begin_http_req_for_peer(
+    shared: Shared<Mutex<SessionShared>>,
+    peer_idx: u64,
+) {
+    Shared.with_mutex(shared) { mut s =>
+        if peer_idx < s.peers.len() {
+            s.peers[peer_idx].in_flight_http = s.peers[peer_idx].in_flight_http + 1u64
         }
-        s.ws_wake_wr
     }
-    wake_pipe_signal(wake_fd)
 }
 
 pub fn session_begin_http_req(shared: Shared<Mutex<SessionShared>>) {
-    Shared.with_mutex(shared) { mut s =>
-        s.in_flight_http = s.in_flight_http + 1u64
+    session_begin_http_req_for_peer(shared, 0u64)
+}
+
+pub fn session_finish_http_resp_for_peer(
+    shared: Shared<Mutex<SessionShared>>,
+    peer_idx: u64,
+    move msg: str,
+) needs { PipeSys } {
+    let wake_fd = Shared.with_mutex(shared) { mut s =>
+        if peer_idx < s.peers.len() {
+            if s.peers[peer_idx].in_flight_http > 0u64 {
+                s.peers[peer_idx].in_flight_http = s.peers[peer_idx].in_flight_http - 1u64
+            }
+            if s.peers[peer_idx].ctrl_outbox.len() < 256u64 {
+                s.peers[peer_idx].ctrl_outbox.push(move msg)
+            }
+            s.peers[peer_idx].ws_wake_wr
+        } else {
+            -1i32
+        }
+    }
+    if wake_fd >= 0i32 {
+        wake_pipe_signal(wake_fd)
     }
 }
 
@@ -315,33 +481,54 @@ pub fn session_finish_http_resp(
     shared: Shared<Mutex<SessionShared>>,
     move msg: str,
 ) needs { PipeSys } {
-    let wake_fd = Shared.with_mutex(shared) { mut s =>
-        if s.in_flight_http > 0u64 {
-            s.in_flight_http = s.in_flight_http - 1u64
-        }
-        if s.ctrl_outbox.len() < 256u64 {
-            s.ctrl_outbox.push(move msg)
-        }
-        s.ws_wake_wr
-    }
-    wake_pipe_signal(wake_fd)
+    session_finish_http_resp_for_peer(shared, 0u64, move msg)
 }
 
 pub fn session_push_frame(
     shared: Shared<Mutex<SessionShared>>,
     move pkt: Vec<u8>,
 ) needs { PipeSys } {
-    let wake_fd = Shared.with_mutex(shared) { mut s =>
-        // 1-slot overwrite queue: stale frames are always dropped (zero bufferbloat).
-        s.latest_frame = .Some(move pkt)
-        s.ws_wake_wr
+    let wake_fds: Vec<i32> = Shared.with_mutex(shared) { mut s =>
+        let targets: Vec<u64> = []
+        if s.peers.len() == 1u64 {
+            // Single-peer mode preserves pre-connect frame staging.
+            targets.push(0u64)
+        } else {
+            let i: u64 = 0u64
+            while i < s.peers.len() {
+                if s.peers[i].connected {
+                    targets.push(i)
+                }
+                i = i + 1u64
+            }
+        }
+        let fds: Vec<i32> = []
+        let tlen = targets.len()
+        if tlen > 0u64 {
+            let ti: u64 = 0u64
+            while ti + 1u64 < tlen {
+                let idx = targets[ti]
+                // 1-slot overwrite queue: stale frames are always dropped (zero bufferbloat).
+                s.peers[idx].latest_frame = .Some(clone_vec_u8(pkt))
+                fds.push(s.peers[idx].ws_wake_wr)
+                ti = ti + 1u64
+            }
+            let last_idx = targets[tlen - 1u64]
+            s.peers[last_idx].latest_frame = .Some(move pkt)
+            fds.push(s.peers[last_idx].ws_wake_wr)
+        }
+        fds
     }
-    wake_pipe_signal(wake_fd)
+    wake_all_fds(wake_fds)
 }
 
 pub fn session_clear_frame(shared: Shared<Mutex<SessionShared>>) {
     Shared.with_mutex(shared) { mut s =>
-        s.latest_frame = .None
+        let i: u64 = 0u64
+        while i < s.peers.len() {
+            s.peers[i].latest_frame = .None
+            i = i + 1u64
+        }
     }
 }
 
@@ -353,48 +540,245 @@ pub fn session_notify_health_change(shared: Shared<Mutex<SessionShared>>) needs 
 }
 
 pub fn session_notify_promo(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
-    let wake_fd = Shared.with_mutex(shared) { mut s =>
+    let wake_fds: Vec<i32> = Shared.with_mutex(shared) { mut s =>
         s.promo_gen = s.promo_gen + 1u64
-        s.ws_wake_wr
+        let fds: Vec<i32> = []
+        let i: u64 = 0u64
+        while i < s.peers.len() {
+            fds.push(s.peers[i].ws_wake_wr)
+            i = i + 1u64
+        }
+        fds
     }
-    wake_pipe_signal(wake_fd)
+    wake_all_fds(wake_fds)
 }
 
 pub fn session_notify_network_change(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
-    let (ws_fd, h_fd) = Shared.with_mutex(shared) { mut s =>
+    let wake_fds: Vec<i32> = Shared.with_mutex(shared) { mut s =>
         s.net_gen = s.net_gen + 1u64
-        (s.ws_wake_wr, s.health_wake_wr)
+        let fds: Vec<i32> = []
+        let i: u64 = 0u64
+        while i < s.peers.len() {
+            fds.push(s.peers[i].ws_wake_wr)
+            i = i + 1u64
+        }
+        fds.push(s.health_wake_wr)
+        fds
     }
-    wake_pipe_signal(ws_fd)
-    wake_pipe_signal(h_fd)
+    wake_all_fds(wake_fds)
 }
 
-pub fn session_update_jwt(shared: Shared<Mutex<SessionShared>>, new_jwt: str) needs { PipeSys } {
-    let wake_fd = Shared.with_mutex(shared) { mut s =>
+pub fn session_update_jwt(shared: Shared<Mutex<SessionShared>>, new_jwt: str) -> bool needs { PipeSys } {
+    let (changed, wake_fds): (bool, Vec<i32>) = Shared.with_mutex(shared) { mut s =>
         if s.jwt != new_jwt {
             s.jwt = new_jwt.clone()
             s.jwt_gen = s.jwt_gen + 1u64
             s.net_gen = s.net_gen + 1u64
-            s.ws_wake_wr
+            let fds: Vec<i32> = []
+            let i: u64 = 0u64
+            while i < s.peers.len() {
+                s.peers[i].auth_expired = false
+                fds.push(s.peers[i].ws_wake_wr)
+                i = i + 1u64
+            }
+            (true, fds)
         } else {
-            -1i32
+            (false, [])
         }
     }
-    if wake_fd >= 0i32 {
-        wake_pipe_signal(wake_fd)
-    }
+    wake_all_fds(wake_fds)
+    changed
 }
 
 pub fn session_cancel(shared: Shared<Mutex<SessionShared>>) needs { PipeSys } {
-    let (w1, w2, w3) = Shared.with_mutex(shared) { mut s =>
+    let wake_fds: Vec<i32> = Shared.with_mutex(shared) { mut s =>
         s.cancelled = true
-        (s.ws_wake_wr, s.ingest_wake_wr, s.health_wake_wr)
+        let fds: Vec<i32> = []
+        let i: u64 = 0u64
+        while i < s.peers.len() {
+            fds.push(s.peers[i].ws_wake_wr)
+            i = i + 1u64
+        }
+        fds.push(s.ingest_wake_wr)
+        fds.push(s.health_wake_wr)
+        fds
     }
-    wake_pipe_signal(w1)
-    wake_pipe_signal(w2)
-    wake_pipe_signal(w3)
+    wake_all_fds(wake_fds)
 }
 
 pub fn session_is_cancelled(shared: Shared<Mutex<SessionShared>>) -> bool {
     Shared.with_mutex(shared) { mut s => s.cancelled }
+}
+
+// Lock order across the entire crate: ALWAYS lock `session` before `metrics`.
+
+pub fn peer_set_last_error_if_offline(
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    err: str,
+) {
+    Shared.with_mutex(session) { mut s =>
+        if count_connected_peers(s.peers) == 0u64 {
+            Shared.with_mutex(metrics) { mut m =>
+                m.last_error = err.clone()
+            }
+        }
+    }
+}
+
+pub fn peer_mark_connected(
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    peer_idx: u64,
+    now_ns: u64,
+) {
+    Shared.with_mutex(session) { mut s =>
+        let peer_reconnects: u64 = 0u64
+        let peer_disc_ns: Option<u64> = .None
+        let peer_disc_reason: str = ""
+        if peer_idx < s.peers.len() {
+            s.peers[peer_idx].connected = true
+            s.peers[peer_idx].auth_expired = false
+            peer_reconnects = s.peers[peer_idx].reconnect_count
+            peer_disc_ns = s.peers[peer_idx].last_disconnect_ns
+            peer_disc_reason = s.peers[peer_idx].last_disconnect_reason.clone()
+        }
+        let total = count_connected_peers(s.peers)
+        Shared.with_mutex(metrics) { mut m =>
+            if peer_reconnects > 0u64 {
+                if peer_disc_ns is .Some(disc_ns) {
+                    if now_ns >= disc_ns {
+                        m.last_wake_recovery_ms = (now_ns - disc_ns) / 1_000_000u64
+                    }
+                }
+                if m.last_wake_reason.is_empty() && !peer_disc_reason.is_empty() {
+                    m.last_wake_reason = peer_disc_reason.clone()
+                }
+            }
+            m.connected_peers = total
+            m.ws_connected = (total > 0u64)
+            m.auth_expired = false
+            m.state = if m.wda_ready { "connected" } else { "active" }
+            m.last_error = ""
+        }
+    }
+}
+
+pub fn peer_mark_disconnected(
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    peer_idx: u64,
+    remote_stop: bool,
+    eff_reason: str,
+    disc_now_ns: u64,
+) {
+    Shared.with_mutex(session) { mut s =>
+        let was_connected = false
+        if peer_idx < s.peers.len() {
+            was_connected = s.peers[peer_idx].connected
+            s.peers[peer_idx].connected = false
+            if !remote_stop {
+                s.peers[peer_idx].last_disconnect_reason = eff_reason.clone()
+                s.peers[peer_idx].last_disconnect_ns = .Some(disc_now_ns)
+            }
+        }
+        let total = count_connected_peers(s.peers)
+        let any_expired = false
+        if total == 0u64 {
+            let i: u64 = 0u64
+            while i < s.peers.len() {
+                if s.peers[i].auth_expired {
+                    any_expired = true
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+        Shared.with_mutex(metrics) { mut m =>
+            m.connected_peers = total
+            m.ws_connected = (total > 0u64)
+            if !remote_stop && (was_connected || total == 0u64) {
+                m.last_disconnect_reason = eff_reason.clone()
+                m.last_disconnect_ns = .Some(disc_now_ns)
+                if eff_reason == "read_eof" {
+                    m.last_error = "WSS closed by peer (read_eof)"
+                } else if eff_reason == "read_error" {
+                    m.last_error = "WSS read error (read_error)"
+                } else if eff_reason == "write_error" {
+                    m.last_error = "WSS write error (write_error)"
+                } else if eff_reason == "protocol_error" {
+                    m.last_error = "WSS protocol error"
+                } else if eff_reason == "ws_closed" {
+                    m.last_error = "WSS closed by gateway"
+                }
+            }
+            if total == 0u64 {
+                if any_expired {
+                    m.auth_expired = true
+                    m.state = "auth_expired"
+                    m.last_error = AUTH_EXPIRED_ERROR
+                }
+                // Reconnects replay non-idle activity only, so discard the previous socket's snapshot.
+                m.agent = AgentActivity.idle()
+                m.agent_seq = m.agent_seq + 1u64
+            }
+        }
+    }
+}
+
+pub fn peer_mark_auth_expired(
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    peer_idx: u64,
+) {
+    Shared.with_mutex(session) { mut s =>
+        if peer_idx < s.peers.len() {
+            s.peers[peer_idx].auth_expired = true
+            s.peers[peer_idx].connected = false
+        }
+        let total = count_connected_peers(s.peers)
+        Shared.with_mutex(metrics) { mut m =>
+            m.connected_peers = total
+            m.ws_connected = (total > 0u64)
+            if total == 0u64 {
+                m.last_error = AUTH_EXPIRED_ERROR
+                m.state = "auth_expired"
+                m.auth_expired = true
+            }
+        }
+    }
+}
+
+pub fn peer_clear_auth_expired(
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+    peer_idx: u64,
+    stopped: bool,
+) {
+    Shared.with_mutex(session) { mut s =>
+        if peer_idx < s.peers.len() {
+            s.peers[peer_idx].auth_expired = false
+        }
+        let any_expired = false
+        let i: u64 = 0u64
+        while i < s.peers.len() {
+            if s.peers[i].auth_expired {
+                any_expired = true
+                break
+            }
+            i = i + 1u64
+        }
+        let total = count_connected_peers(s.peers)
+        Shared.with_mutex(metrics) { mut m =>
+            if !any_expired || total > 0u64 {
+                m.auth_expired = false
+                if total == 0u64 {
+                    m.last_error = ""
+                }
+            }
+            if !stopped {
+                m.last_wake_reason = "auth_refresh"
+            }
+        }
+    }
 }

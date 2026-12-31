@@ -27,6 +27,20 @@ enum BridgeDefaults {
         return ""
     }
 
+    static var defaultMeshPeers: [String] {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "T3DefaultMeshPeers") as? String else {
+            return []
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("$(") else {
+            return []
+        }
+        return trimmed
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     static let callbackScheme = "t3bridge"
     static let ingestPort: UInt16 = 18101
     static let sessionDurationSeconds: TimeInterval = 30 * 60
@@ -74,6 +88,8 @@ struct BridgeStatusSnapshot: Codable, Equatable {
     var wdaAuthorized: Bool
     var gatewayConnected: Bool
     var wsConnected: Bool
+    var connectedPeers: Int
+    var totalPeers: Int
     var framesSent: UInt64
     var bytesSent: UInt64
     var syslogLines: UInt64
@@ -95,6 +111,8 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         case wdaAuthorized = "wda_authorized"
         case gatewayConnected = "gateway_connected"
         case wsConnected = "ws_connected"
+        case connectedPeers = "connected_peers"
+        case totalPeers = "total_peers"
         case framesSent = "frames_sent"
         case bytesSent = "bytes_sent"
         case syslogLines = "syslog_lines"
@@ -117,6 +135,8 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         wdaAuthorized: Bool = false,
         gatewayConnected: Bool = false,
         wsConnected: Bool = false,
+        connectedPeers: Int = 0,
+        totalPeers: Int = 0,
         framesSent: UInt64 = 0,
         bytesSent: UInt64 = 0,
         syslogLines: UInt64 = 0,
@@ -137,6 +157,8 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         self.wdaAuthorized = wdaAuthorized
         self.gatewayConnected = gatewayConnected
         self.wsConnected = wsConnected
+        self.connectedPeers = connectedPeers
+        self.totalPeers = totalPeers
         self.framesSent = framesSent
         self.bytesSent = bytesSent
         self.syslogLines = syslogLines
@@ -162,6 +184,9 @@ struct BridgeStatusSnapshot: Codable, Equatable {
         let ws = try? c.decode(Bool.self, forKey: .wsConnected)
         gatewayConnected = gw ?? ws ?? false
         wsConnected = ws ?? gw ?? false
+        let fallbackPeers = wsConnected ? 1 : 0
+        connectedPeers = (try? c.decode(Int.self, forKey: .connectedPeers)) ?? fallbackPeers
+        totalPeers = (try? c.decode(Int.self, forKey: .totalPeers)) ?? fallbackPeers
         framesSent = (try? c.decode(UInt64.self, forKey: .framesSent)) ?? 0
         bytesSent = (try? c.decode(UInt64.self, forKey: .bytesSent)) ?? 0
         syslogLines = (try? c.decode(UInt64.self, forKey: .syslogLines)) ?? 0

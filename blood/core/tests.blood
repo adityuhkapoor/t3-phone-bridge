@@ -421,7 +421,7 @@ test "local_ingest_keepalive_overwrites_latest_frame_and_emits_backpressure" {
         }
 
         let latest_opt = Shared.with_mutex(session) { mut s =>
-            std.mem.replace(mut s.latest_frame, .None)
+            std.mem.replace(mut s.peers[0u64].latest_frame, .None)
         }
         session_cancel(session)
         let _ = std.sys.Thread.join(move t)
@@ -616,10 +616,11 @@ test "wss_client_hello_agent_state_and_remote_stop" {
         let ws_wake = make_wake_pipe()
         let session = Shared.new_mutex(SessionShared.new("test-jwt-123", ws_wake.wr, -1i32, -1i32))
         let metrics = Shared.new_mutex(MetricsData.initial())
-        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_ch = std.sync.Channel.new<TaggedHttpReq>(8u64)
         let req_sink = req_ch.sink()
 
-        let outcome = run_wss_once(
+        let outcome = run_wss_once_for_peer(
+            0u64,
             "ws://127.0.0.1:${port}/ws/bridge",
             "test-jwt-123",
             0u64,
@@ -737,9 +738,10 @@ test "wss_401_enters_auth_expired_and_wakes_on_jwt_update" {
             },
         }
 
-        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_ch = std.sync.Channel.new<TaggedHttpReq>(8u64)
         let req_sink = req_ch.sink()
-        let outcome = run_wss_once(
+        let outcome = run_wss_once_for_peer(
+            0u64,
             "ws://127.0.0.1:${port}/ws/bridge",
             "test-jwt-123",
             0u64,
@@ -932,10 +934,11 @@ test "wss_control_preempts_video_and_dispatches_http_req" {
         session_push_frame(session, encode_binary_frame(FRAME_KIND_JPEG, 300u32, 600u32, jpg))
         session_push_ctrl(session, encode_http_resp_json("r1", 200u16, [], std.bytes.of_str("{}")))
 
-        let req_ch = std.sync.Channel.new<HttpReqData>(8u64)
+        let req_ch = std.sync.Channel.new<TaggedHttpReq>(8u64)
         let req_sink = req_ch.sink()
 
-        let outcome = run_wss_once(
+        let outcome = run_wss_once_for_peer(
+            0u64,
             "ws://127.0.0.1:${port}/ws/bridge",
             "jwt",
             0u64,
@@ -953,7 +956,7 @@ test "wss_control_preempts_video_and_dispatches_http_req" {
         assert Shared.with_mutex(got_bin) { mut b => b }
 
         let got_req = match req_ch.try_recv() {
-            .Ok(r) => r.id == "r99" && r.path == "/status",
+            .Ok(t) => t.peer_idx == 0u64 && t.req.id == "r99" && t.req.path == "/status",
             .Err(_) => false,
         }
         assert got_req
@@ -1135,5 +1138,593 @@ test "wait_backoff_interruptible_wakes_immediately_on_network_change" {
         assert elapsed_ms < 1_000u64
         Shared.release_mutex(move session)
         wake_pipe_close(ws_wake)
+    }
+}
+
+// ============================================================================
+// Multi-Peer Concurrent WebSocket Fan-Out Tests
+// ============================================================================
+
+test "parse_gateway_urls_single_multi_trim_dedup_cap" {
+    let single = parse_gateway_urls("wss://host.example/ws/bridge")
+    assert single.len() == 1u64
+    assert single[0u64] == "wss://host.example/ws/bridge"
+
+    let multi = parse_gateway_urls("  wss://a.example/ws/bridge , wss://b.example/ws/bridge\nwss://a.example/ws/bridge\r\n, ,wss://c.example/ws/bridge  ")
+    assert multi.len() == 3u64
+    assert multi[0u64] == "wss://a.example/ws/bridge"
+    assert multi[1u64] == "wss://b.example/ws/bridge"
+    assert multi[2u64] == "wss://c.example/ws/bridge"
+
+    let empty = parse_gateway_urls(" , \n \r\n ")
+    assert empty.is_empty()
+
+    let capped = parse_gateway_urls("wss://p1/ws,wss://p2/ws,wss://p3/ws,wss://p4/ws,wss://p5/ws,wss://p6/ws,wss://p7/ws,wss://p8/ws,wss://p9/ws,wss://p10/ws")
+    assert capped.len() == MAX_PEERS
+    assert capped[0u64] == "wss://p1/ws"
+    assert capped[7u64] == "wss://p8/ws"
+}
+
+test "multi_peer_frame_fanout_ctrl_isolation_and_auth_isolation" {
+    provide { PipeSys } {
+        let w0 = make_wake_pipe()
+        let w1 = make_wake_pipe()
+        let ing = make_wake_pipe()
+        let hlth = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new_multi("jwt-1", [w0.wr, w1.wr], ing.wr, hlth.wr))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        Shared.with_mutex(metrics) { mut m =>
+            m.total_peers = 2u64
+        }
+
+        // Peer 0 connects; peer 1 stays offline.
+        peer_mark_connected(session, metrics, 0u64, 1000u64)
+        let (ws_c1, cp1, ae1) = Shared.with_mutex(metrics) { mut m =>
+            (m.ws_connected, m.connected_peers, m.auth_expired)
+        }
+        assert ws_c1 && cp1 == 1u64 && !ae1
+
+        // Peer 1 getting 401 must NOT mark aggregate metrics auth_expired while peer 0 is connected.
+        peer_mark_auth_expired(session, metrics, 1u64)
+        let (ws_c2, cp2, ae2, st2) = Shared.with_mutex(metrics) { mut m =>
+            (m.ws_connected, m.connected_peers, m.auth_expired, m.state.clone())
+        }
+        assert ws_c2 && cp2 == 1u64 && !ae2 && st2 != "auth_expired"
+
+        // Frame fan-out while only peer 0 connected: ONLY peer 0 gets the frame.
+        let jpg1: [u8; 4] = [0xFFu8, 0xD8u8, 0x01u8, 0xD9u8]
+        session_push_frame(session, encode_binary_frame(FRAME_KIND_JPEG, 320u32, 640u32, jpg1))
+        let (p0_has1, p1_has1) = Shared.with_mutex(session) { mut s =>
+            (s.peers[0u64].latest_frame.is_some(), s.peers[1u64].latest_frame.is_some())
+        }
+        assert p0_has1 && !p1_has1
+
+        // Peer 1 connects too -> BOTH connected, frame fan-out copies to BOTH.
+        peer_mark_connected(session, metrics, 1u64, 2000u64)
+        let cp3 = Shared.with_mutex(metrics) { mut m => m.connected_peers }
+        assert cp3 == 2u64
+
+        // Double-marking peer 1 connected must NOT double-increment connected_peers.
+        peer_mark_connected(session, metrics, 1u64, 2500u64)
+        let cp3_dup = Shared.with_mutex(metrics) { mut m => m.connected_peers }
+        assert cp3_dup == 2u64
+
+        let jpg2: [u8; 4] = [0xFFu8, 0xD8u8, 0x02u8, 0xD9u8]
+        session_push_frame(session, encode_binary_frame(FRAME_KIND_JPEG, 400u32, 800u32, jpg2))
+        let (p0_b, p1_b) = Shared.with_mutex(session) { mut s =>
+            let b0: u8 = match s.peers[0u64].latest_frame { .Some(f) => f[18u64], .None => 0u8 }
+            let b1: u8 = match s.peers[1u64].latest_frame { .Some(f) => f[18u64], .None => 0u8 }
+            (b0, b1)
+        }
+        assert p0_b == 0x02u8 && p1_b == 0x02u8
+
+        // HTTP response routing isolation: peer 1 response goes ONLY to peer 1 outbox.
+        session_begin_http_req_for_peer(session, 0u64)
+        session_begin_http_req_for_peer(session, 1u64)
+        session_finish_http_resp_for_peer(session, 1u64, "{\"type\":\"http_resp\",\"id\":\"p1\"}")
+        let (p0_in, p1_in, p0_c, p1_c) = Shared.with_mutex(session) { mut s =>
+            (s.peers[0u64].in_flight_http, s.peers[1u64].in_flight_http, s.peers[0u64].ctrl_outbox.len(), s.peers[1u64].ctrl_outbox.len())
+        }
+        assert p0_in == 1u64 && p1_in == 0u64 && p0_c == 0u64 && p1_c == 1u64
+
+        // Broadcast JWT update clears auth_expired, increments both gens, and wakes all peer pipes.
+        let jwt_changed = session_update_jwt(session, "jwt-2")
+        assert jwt_changed
+        let (jg, ng) = Shared.with_mutex(session) { mut s => (s.jwt_gen, s.net_gen) }
+        assert jg == 1u64 && ng == 1u64
+
+        // Disconnecting peer 0 keeps peer 1 connected; double-disconnect does not underflow.
+        peer_mark_disconnected(session, metrics, 0u64, false, "read_eof", 3000u64)
+        peer_mark_disconnected(session, metrics, 0u64, false, "read_eof", 3100u64)
+        let (ws_c4, cp4) = Shared.with_mutex(metrics) { mut m => (m.ws_connected, m.connected_peers) }
+        assert ws_c4 && cp4 == 1u64
+
+        // Disconnecting last peer -> auth_expired can now fire when 0 peers connected.
+        peer_mark_disconnected(session, metrics, 1u64, false, "read_eof", 3200u64)
+        peer_mark_auth_expired(session, metrics, 0u64)
+        let (ws_c5, cp5, ae5, st5) = Shared.with_mutex(metrics) { mut m =>
+            (m.ws_connected, m.connected_peers, m.auth_expired, m.state.clone())
+        }
+        assert !ws_c5 && cp5 == 0u64 && ae5 && st5 == "auth_expired"
+
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        wake_pipe_close(w0)
+        wake_pipe_close(w1)
+        wake_pipe_close(ing)
+        wake_pipe_close(hlth)
+    }
+}
+
+priv struct MultiPeerMockArgs {
+    listen_fd: i32,
+    req_id: str,
+    close_after_resp: bool,
+    connected_flag: Shared<Mutex<bool>>,
+    got_own_resp: Shared<Mutex<bool>>,
+    got_other_resp: Shared<Mutex<bool>>,
+    other_req_id: str,
+    hold_open_signal: Shared<Mutex<bool>>,
+    did_close_flag: Shared<Mutex<bool>>,
+}
+
+priv fn multi_peer_mock_ws_server(move args: MultiPeerMockArgs) needs { std.sys.Net, std.sys.Clock } {
+    let MultiPeerMockArgs {
+        listen_fd,
+        req_id,
+        close_after_resp,
+        connected_flag,
+        got_own_resp,
+        got_other_resp,
+        other_req_id,
+        hold_open_signal,
+        did_close_flag,
+    } = move args
+    let lf = std.os.from_raw(listen_fd)
+    let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lf)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move cfd_opt {
+        .Some(cfd) => {
+            let rx = std.bytes.Bytes.with_capacity(4096u64)
+            while find_crlf_crlf(rx.view_of()).is_none() {
+                let n = try { std.sys.Net.recv_upto(cfd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            let head_str = try { rx.to_str()? } catch { std.Malformed { .. } => "" }
+            let key: str = ""
+            let lines = head_str.split("\r\n")
+            let li: u64 = 1u64
+            while li < lines.len() {
+                let line = lines[li]
+                let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+                if col_opt is .Some(col) {
+                    if ascii_lower(line[0u64..col].trim()) == "sec-websocket-key" {
+                        key = line[(col + 1u64)..line.len()].trim()
+                    }
+                }
+                li = li + 1u64
+            }
+            let accept = http.websocket_accept_key(key)
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+            let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(resp))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+
+            let ws_rx = std.bytes.Bytes.with_capacity(4096u64)
+            // Wait for initial hello
+            let _ = ws_server_read_frame(cfd, mut ws_rx)
+            Shared.with_mutex(connected_flag) { mut b => b = true }
+
+            // Wait until both peers are connected (hold_open_signal becomes true) or timeout
+            let w: u64 = 0u64
+            while w < 200u64 {
+                let go = Shared.with_mutex(hold_open_signal) { mut b => b }
+                if go {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+                w = w + 1u64
+            }
+
+            // Send this peer's unique http_req
+            ws_server_send_text(
+                cfd,
+                "{\"type\":\"http_req\",\"id\":\"${req_id}\",\"method\":\"GET\",\"path\":\"/status\",\"headers\":[],\"body_b64\":\"\"}",
+            )
+
+            // Read frames until we see http_resp
+            let tries: u64 = 0u64
+            while tries < 20u64 {
+                if ws_server_read_frame(cfd, mut ws_rx) is .Some((op, pay)) {
+                    if op == 1u8 {
+                        let txt = try { std.text.from_utf8(pay)? } catch { std.Malformed { .. } => "" }
+                        if txt.contains("\"type\":\"http_resp\"") {
+                            if txt.contains("\"id\":\"${req_id}\"") {
+                                Shared.with_mutex(got_own_resp) { mut b => b = true }
+                            }
+                            if txt.contains("\"id\":\"${other_req_id}\"") {
+                                Shared.with_mutex(got_other_resp) { mut b => b = true }
+                            }
+                            break
+                        }
+                    }
+                } else {
+                    break
+                }
+                tries = tries + 1u64
+            }
+
+            if close_after_resp {
+                // Close peer 1 once test signals it (did_close_flag used as trigger from parent, or close immediately after wait)
+                let cw: u64 = 0u64
+                while cw < 200u64 {
+                    let close_now = Shared.with_mutex(did_close_flag) { mut b => b }
+                    if close_now {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+                    cw = cw + 1u64
+                }
+                std.sys.Net.close_quiet(move cfd)
+            } else {
+                // Peer 2 stays open until test finishes and sets did_close_flag
+                let kw: u64 = 0u64
+                while kw < 500u64 {
+                    let close_now = Shared.with_mutex(did_close_flag) { mut b => b }
+                    if close_now {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+                    kw = kw + 1u64
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+        },
+        .None => (),
+    }
+    std.sys.Net.close_quiet(move lf)
+    Shared.release_mutex(move connected_flag)
+    Shared.release_mutex(move got_own_resp)
+    Shared.release_mutex(move got_other_resp)
+    Shared.release_mutex(move hold_open_signal)
+    Shared.release_mutex(move did_close_flag)
+}
+
+test "multi_peer_two_gateways_http_routing_and_isolation" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd1, p1) = listen_ephemeral()
+        let (lfd2, p2) = listen_ephemeral()
+        assert lfd1 >= 0i32 && p1 != 0u16
+        assert lfd2 >= 0i32 && p2 != 0u16
+
+        let p1_conn = Shared.new_mutex(false)
+        let p2_conn = Shared.new_mutex(false)
+        let p1_own = Shared.new_mutex(false)
+        let p2_own = Shared.new_mutex(false)
+        let p1_other = Shared.new_mutex(false)
+        let p2_other = Shared.new_mutex(false)
+        let go_req = Shared.new_mutex(false)
+        let p1_close = Shared.new_mutex(false)
+        let p2_close = Shared.new_mutex(false)
+
+        let a1 = MultiPeerMockArgs {
+            listen_fd: lfd1,
+            req_id: "peer1-req-alpha",
+            close_after_resp: true,
+            connected_flag: p1_conn.share(),
+            got_own_resp: p1_own.share(),
+            got_other_resp: p1_other.share(),
+            other_req_id: "peer2-req-beta",
+            hold_open_signal: go_req.share(),
+            did_close_flag: p1_close.share(),
+        }
+        let a2 = MultiPeerMockArgs {
+            listen_fd: lfd2,
+            req_id: "peer2-req-beta",
+            close_after_resp: false,
+            connected_flag: p2_conn.share(),
+            got_own_resp: p2_own.share(),
+            got_other_resp: p2_other.share(),
+            other_req_id: "peer1-req-alpha",
+            hold_open_signal: go_req.share(),
+            did_close_flag: p2_close.share(),
+        }
+        let t1 = match std.sys.Thread.spawn(move a1, std.sys.Thread.Options {}, { move a => multi_peer_mock_ws_server(move a) }) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MultiPeerMockArgs { listen_fd: ef, req_id: _, close_after_resp: _, connected_flag: c, got_own_resp: o1, got_other_resp: o2, other_req_id: _, hold_open_signal: hs, did_close_flag: dc } = move e.arg
+                std.sys.Net.close_quiet(std.os.from_raw(ef))
+                std.sys.Net.close_quiet(std.os.from_raw(lfd2))
+                Shared.release_mutex(move c)
+                Shared.release_mutex(move o1)
+                Shared.release_mutex(move o2)
+                Shared.release_mutex(move hs)
+                Shared.release_mutex(move dc)
+                Shared.release_mutex(move p1_conn)
+                Shared.release_mutex(move p2_conn)
+                Shared.release_mutex(move p1_own)
+                Shared.release_mutex(move p2_own)
+                Shared.release_mutex(move p1_other)
+                Shared.release_mutex(move p2_other)
+                Shared.release_mutex(move go_req)
+                Shared.release_mutex(move p1_close)
+                Shared.release_mutex(move p2_close)
+                assert false
+                return
+            },
+        }
+        let t2 = match std.sys.Thread.spawn(move a2, std.sys.Thread.Options {}, { move a => multi_peer_mock_ws_server(move a) }) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MultiPeerMockArgs { listen_fd: ef, req_id: _, close_after_resp: _, connected_flag: c, got_own_resp: o1, got_other_resp: o2, other_req_id: _, hold_open_signal: hs, did_close_flag: dc } = move e.arg
+                std.sys.Net.close_quiet(std.os.from_raw(ef))
+                Shared.release_mutex(move c)
+                Shared.release_mutex(move o1)
+                Shared.release_mutex(move o2)
+                Shared.release_mutex(move hs)
+                Shared.release_mutex(move dc)
+                Shared.with_mutex(go_req) { mut b => b = true }
+                Shared.with_mutex(p1_close) { mut b => b = true }
+                let _ = std.sys.Thread.join(move t1)
+                Shared.release_mutex(move p1_conn)
+                Shared.release_mutex(move p2_conn)
+                Shared.release_mutex(move p1_own)
+                Shared.release_mutex(move p2_own)
+                Shared.release_mutex(move p1_other)
+                Shared.release_mutex(move p2_other)
+                Shared.release_mutex(move go_req)
+                Shared.release_mutex(move p1_close)
+                Shared.release_mutex(move p2_close)
+                assert false
+                return
+            },
+        }
+
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        let combined_urls = "ws://127.0.0.1:${p1}/ws/bridge,ws://127.0.0.1:${p2}/ws/bridge"
+        let sess_res = spawn_session(combined_urls, "jwt-multi", metrics)
+        let .Ok(active) = sess_res else {
+            Shared.with_mutex(go_req) { mut b => b = true }
+            Shared.with_mutex(p1_close) { mut b => b = true }
+            Shared.with_mutex(p2_close) { mut b => b = true }
+            let _ = std.sys.Thread.join(move t1)
+            let _ = std.sys.Thread.join(move t2)
+            Shared.release_mutex(move metrics)
+            Shared.release_mutex(move p1_conn)
+            Shared.release_mutex(move p2_conn)
+            Shared.release_mutex(move p1_own)
+            Shared.release_mutex(move p2_own)
+            Shared.release_mutex(move p1_other)
+            Shared.release_mutex(move p2_other)
+            Shared.release_mutex(move go_req)
+            Shared.release_mutex(move p1_close)
+            Shared.release_mutex(move p2_close)
+            assert false
+            return
+        }
+
+        // Wait until BOTH peers connect
+        let both_up = false
+        let wi: u64 = 0u64
+        while wi < 300u64 {
+            let (cp, tp, wsc) = Shared.with_mutex(metrics) { mut m =>
+                (m.connected_peers, m.total_peers, m.ws_connected)
+            }
+            if cp == 2u64 && tp == 2u64 && wsc {
+                both_up = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            wi = wi + 1u64
+        }
+        assert both_up
+        let snap2 = Shared.with_mutex(metrics) { mut m => m.snapshot_json(std.sys.Clock.now()) }
+        assert snap2.contains("\"connected_peers\":2")
+        assert snap2.contains("\"total_peers\":2")
+        assert snap2.contains("\"ws_connected\":true")
+
+        // Signal both mock gateways to send distinct http_req IDs
+        Shared.with_mutex(go_req) { mut b => b = true }
+
+        let both_routed = false
+        let ri: u64 = 0u64
+        while ri < 300u64 {
+            let ok1 = Shared.with_mutex(p1_own) { mut b => b }
+            let ok2 = Shared.with_mutex(p2_own) { mut b => b }
+            if ok1 && ok2 {
+                both_routed = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            ri = ri + 1u64
+        }
+        assert both_routed
+        assert !Shared.with_mutex(p1_other) { mut b => b }
+        assert !Shared.with_mutex(p2_other) { mut b => b }
+
+        // Close peer 1 (and its listener exits); verify peer 2 stays connected (connected_peers == 1, ws_connected == true)
+        Shared.with_mutex(p1_close) { mut b => b = true }
+        let _ = std.sys.Thread.join(move t1)
+
+        let dropped_to_one = false
+        let di: u64 = 0u64
+        while di < 300u64 {
+            let (cp, wsc) = Shared.with_mutex(metrics) { mut m => (m.connected_peers, m.ws_connected) }
+            if cp == 1u64 && wsc {
+                dropped_to_one = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            di = di + 1u64
+        }
+        assert dropped_to_one
+
+        // Cleanly stop session and join peer 2
+        Shared.with_mutex(p2_close) { mut b => b = true }
+        stop_active_session(move active)
+        let _ = std.sys.Thread.join(move t2)
+
+        let (final_cp, final_tp, final_wsc, final_st) = Shared.with_mutex(metrics) { mut m =>
+            (m.connected_peers, m.total_peers, m.ws_connected, m.state.clone())
+        }
+        assert final_cp == 0u64
+        assert final_tp == 0u64
+        assert !final_wsc
+        assert final_st == "idle"
+
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move p1_conn)
+        Shared.release_mutex(move p2_conn)
+        Shared.release_mutex(move p1_own)
+        Shared.release_mutex(move p2_own)
+        Shared.release_mutex(move p1_other)
+        Shared.release_mutex(move p2_other)
+        Shared.release_mutex(move go_req)
+        Shared.release_mutex(move p1_close)
+        Shared.release_mutex(move p2_close)
+    }
+}
+
+test "multi_peer_stop_from_one_peer_does_not_cancel_other_peer" {
+    provide { std.sys.Host, std.sys.Threads.Live, PipeSys, StatusNotify, SockUtil } {
+        let (lfd, port) = listen_ephemeral()
+        assert lfd >= 0i32 && port != 0u16
+        let saw_hello = Shared.new_mutex(false)
+        let saw_auth = Shared.new_mutex(false)
+        let sargs = MockWsArgs {
+            listen_fd: lfd,
+            reject_401: false,
+            saw_hello: saw_hello.share(),
+            saw_auth_hdr: saw_auth.share(),
+        }
+        let srv_t = match std.sys.Thread.spawn(
+            move sargs,
+            std.sys.Thread.Options {},
+            { move a => mock_ws_server(move a) },
+        ) {
+            .Ok(t) => t,
+            .Err(e) => {
+                let MockWsArgs { listen_fd: efd, reject_401: _, saw_hello: eh, saw_auth_hdr: ea } = move e.arg
+                let ef = std.os.from_raw(efd)
+                std.sys.Net.close_quiet(move ef)
+                Shared.release_mutex(move eh)
+                Shared.release_mutex(move ea)
+                Shared.release_mutex(move saw_hello)
+                Shared.release_mutex(move saw_auth)
+                assert false
+                return
+            },
+        }
+
+        let w0 = make_wake_pipe()
+        let w1 = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new_multi("test-jwt-123", [w0.wr, w1.wr], -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        Shared.with_mutex(metrics) { mut m =>
+            m.total_peers = 2u64
+        }
+        // Peer 1 (index 1) is already connected and healthy.
+        peer_mark_connected(session, metrics, 1u64, 1000u64)
+
+        let req_ch = std.sync.Channel.new<TaggedHttpReq>(8u64)
+        let req_sink = req_ch.sink()
+
+        // Peer 0 (index 0) connects and receives GatewayMsg.Stop from mock server.
+        let outcome = run_wss_once_for_peer(
+            0u64,
+            "ws://127.0.0.1:${port}/ws/bridge",
+            "test-jwt-123",
+            0u64,
+            0u64,
+            w0.rd,
+            session,
+            metrics,
+            req_sink,
+            { => tls.TrustStore.new() },
+        )
+
+        let _ = std.sys.Thread.join(move srv_t)
+        assert !outcome.stop
+        assert outcome.reason == "peer_stop"
+        assert !session_is_cancelled(session)
+        let (cp, wsc) = Shared.with_mutex(metrics) { mut m => (m.connected_peers, m.ws_connected) }
+        assert cp == 1u64 && wsc
+
+        std.sync.Sink.release(move req_sink)
+        std.sync.Channel.release(move req_ch)
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        Shared.release_mutex(move saw_hello)
+        Shared.release_mutex(move saw_auth)
+        wake_pipe_close(w0)
+        wake_pipe_close(w1)
+    }
+}
+
+test "update_jwt_unchanged_returns_false_and_preserves_auth_expired" {
+    provide { PipeSys } {
+        let w0 = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new("jwt-same", w0.wr, -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+
+        peer_mark_auth_expired(session, metrics, 0u64)
+        let (p0_exp_before, m_exp_before) = (
+            Shared.with_mutex(session) { mut s => s.peers[0u64].auth_expired },
+            Shared.with_mutex(metrics) { mut m => m.auth_expired },
+        )
+        assert p0_exp_before && m_exp_before
+
+        // Identical JWT must return false and leave auth_expired intact.
+        let changed_same = session_update_jwt(session, "jwt-same")
+        assert !changed_same
+        let (p0_exp_after, m_exp_after, jg_after) = (
+            Shared.with_mutex(session) { mut s => s.peers[0u64].auth_expired },
+            Shared.with_mutex(metrics) { mut m => m.auth_expired },
+            Shared.with_mutex(session) { mut s => s.jwt_gen },
+        )
+        assert p0_exp_after && m_exp_after && jg_after == 0u64
+
+        // Distinct JWT returns true, clears peer auth_expired, and increments jwt_gen.
+        let changed_new = session_update_jwt(session, "jwt-fresh")
+        assert changed_new
+        let (p0_exp_new, jg_new) = Shared.with_mutex(session) { mut s =>
+            (s.peers[0u64].auth_expired, s.jwt_gen)
+        }
+        assert !p0_exp_new && jg_new == 1u64
+
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        wake_pipe_close(w0)
+    }
+}
+
+test "peer_disconnect_to_zero_reasserts_auth_expired_if_any_peer_expired" {
+    provide { PipeSys } {
+        let w0 = make_wake_pipe()
+        let w1 = make_wake_pipe()
+        let session = Shared.new_mutex(SessionShared.new_multi("jwt-1", [w0.wr, w1.wr], -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        Shared.with_mutex(metrics) { mut m =>
+            m.total_peers = 2u64
+        }
+
+        // Peer 0 hits 401 while Peer 1 is healthy -> aggregate auth_expired stays false.
+        peer_mark_connected(session, metrics, 1u64, 1000u64)
+        peer_mark_auth_expired(session, metrics, 0u64)
+        let (ae_while_p1_up, cp_up) = Shared.with_mutex(metrics) { mut m =>
+            (m.auth_expired, m.connected_peers)
+        }
+        assert !ae_while_p1_up && cp_up == 1u64
+
+        // Peer 1 disconnects (total -> 0) -> aggregate auth_expired and state must be re-asserted!
+        peer_mark_disconnected(session, metrics, 1u64, false, "read_eof", 2000u64)
+        let (ae_after, st_after, cp_after, wsc_after) = Shared.with_mutex(metrics) { mut m =>
+            (m.auth_expired, m.state.clone(), m.connected_peers, m.ws_connected)
+        }
+        assert ae_after && st_after == "auth_expired" && cp_after == 0u64 && !wsc_after
+
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        wake_pipe_close(w0)
+        wake_pipe_close(w1)
     }
 }

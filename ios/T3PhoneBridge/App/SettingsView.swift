@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var showPairingImporter = false
     @State private var newProfileName = ""
     @State private var newProfileURL = ""
+    @State private var newMeshPeerURL = ""
 
     var body: some View {
         NavigationStack {
@@ -17,6 +18,7 @@ struct SettingsView: View {
                 alwaysOnSection
                 feedbackSection
                 gatewaySection
+                meshPeersSection
                 pairingSection
                 diagnosticsSection
             }
@@ -101,6 +103,50 @@ struct SettingsView: View {
                 newProfileURL = ""
             }
             .disabled(newProfileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private var normalizedDraftPeer: String? {
+        BridgeController.normalizePeerBaseURL(newMeshPeerURL)
+    }
+
+    private var meshPeersSection: some View {
+        Section("Mesh Peers") {
+            if controller.status.totalPeers > 1 {
+                LabeledContent(
+                    "Connected",
+                    value: "\(controller.status.connectedPeers) of \(controller.status.totalPeers) peers"
+                )
+                .monospacedDigit()
+            }
+            ForEach(controller.meshPeerURLs, id: \.self) { peer in
+                Text(peer)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .swipeActions {
+                        Button("Delete", role: .destructive) {
+                            controller.removeMeshPeer(peer)
+                        }
+                    }
+            }
+            TextField("https://peer.example or ws://100.x.y.z:8443", text: $newMeshPeerURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .submitLabel(.done)
+                .onSubmit(addMeshPeer)
+            Button("Add", action: addMeshPeer)
+                .disabled(normalizedDraftPeer.map { draft in
+                    controller.meshPeerURLs.contains { $0.lowercased() == draft.lowercased() }
+                } ?? true)
+        }
+    }
+
+    private func addMeshPeer() {
+        if controller.addMeshPeer(newMeshPeerURL) {
+            newMeshPeerURL = ""
         }
     }
 

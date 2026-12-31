@@ -2236,3 +2236,281 @@ test "e2e client disconnect mid mutating wda preserves fifo mutual exclusion" {
         let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     }
 }
+
+// ============================================================================
+// Multi-Address Public Listener & Native Service Rendering Tests
+// ============================================================================
+
+test "parse_public_addrs single multi trim dedup empty and limit" {
+    // Single address
+    match t3_bridge_gateway.server.parse_public_addrs("127.0.0.1:8443") {
+        .Ok(list) => {
+            assert list.len() == 1u64
+            assert list[0u64] == "127.0.0.1:8443"
+        }
+        .Err(_) => { assert false }
+    }
+
+    // Multiple addresses with whitespace and trailing comma
+    match t3_bridge_gateway.server.parse_public_addrs(" 127.0.0.1:8443 , 100.64.0.1:8443 , ") {
+        .Ok(list) => {
+            assert list.len() == 2u64
+            assert list[0u64] == "127.0.0.1:8443"
+            assert list[1u64] == "100.64.0.1:8443"
+        }
+        .Err(_) => { assert false }
+    }
+
+    // Dedup non-ephemeral duplicates (including duplicates that would exceed max 4 if not deduped)
+    match t3_bridge_gateway.server.parse_public_addrs("127.0.0.1:8443, 127.0.0.1:8443, 100.64.0.1:8443, 100.64.0.2:8443, 100.64.0.3:8443, 100.64.0.1:8443") {
+        .Ok(list) => {
+            assert list.len() == 4u64
+            assert list[0u64] == "127.0.0.1:8443"
+            assert list[1u64] == "100.64.0.1:8443"
+            assert list[2u64] == "100.64.0.2:8443"
+            assert list[3u64] == "100.64.0.3:8443"
+        }
+        .Err(_) => { assert false }
+    }
+
+    // Ephemeral :0 addresses are preserved so multi-bind loopback tests allocate distinct ports
+    match t3_bridge_gateway.server.parse_public_addrs("127.0.0.1:0, 127.0.0.1:0") {
+        .Ok(list) => {
+            assert list.len() == 2u64
+            assert list[0u64] == "127.0.0.1:0"
+            assert list[1u64] == "127.0.0.1:0"
+        }
+        .Err(_) => { assert false }
+    }
+
+    // Empty and whitespace-only rejected
+    assert t3_bridge_gateway.server.parse_public_addrs("").is_err()
+    assert t3_bridge_gateway.server.parse_public_addrs("   ,  , ").is_err()
+
+    // >4 distinct addresses rejected
+    assert t3_bridge_gateway.server.parse_public_addrs("127.0.0.1:8441,127.0.0.1:8442,127.0.0.1:8443,127.0.0.1:8444,127.0.0.1:8445").is_err()
+}
+
+test "e2e multi-address public bind serves healthz on both and ws proxy on second" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("t3gw-multi-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Rollback check: failing second address returns Err without leaking the first listener
+        assert t3_bridge_gateway.server.bind_listeners("127.0.0.1:0,not-an-ip:99999", "127.0.0.1:0", "127.0.0.1:0").is_err()
+
+        let bound = match t3_bridge_gateway.server.bind_listeners("127.0.0.1:0,127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0") {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+                return
+            }
+        }
+        assert bound.pub_ports.len() == 2u64
+        assert bound.pub_fds.len() == 2u64
+        let pub1 = bound.pub_ports[0u64]
+        let pub2 = bound.pub_ports[1u64]
+        let wda_p = bound.wda_port
+        let ctl_p = bound.ctl_port
+        assert pub1 > 0u16 && pub2 > 0u16
+        assert pub1 != pub2
+        assert bound.pub_port == pub1
+
+        let origin = "http://127.0.0.1:${pub1}"
+        let wss = "ws://127.0.0.1:${pub1}/ws/bridge"
+        let auth = match t3_bridge_gateway.auth.AuthState.load(tmp.path(), "127.0.0.1", origin, 1800u64, move .Some("7777"), move .None) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }; return }
+        }
+        let cfg = t3_bridge_gateway.state.GatewayConfig {
+            public_addr: "127.0.0.1:${pub1},127.0.0.1:${pub2}",
+            wda_addr: "127.0.0.1:${wda_p}",
+            ctl_addr: "127.0.0.1:${ctl_p}",
+            public_url: origin.clone(),
+            gateway_wss_url: wss,
+            rp_id: "127.0.0.1",
+            origin: origin,
+            wda_timeout_ns: 5_000_000_000u64,
+            wda_hold_ns: 500_000_000u64,
+            jwt_ttl_sec: 1800u64,
+            dev_pin_enabled: true,
+        }
+        let srv = t3_bridge_gateway.server.GatewayServer.new(bound, move cfg, move auth, std.sys.Clock.now())
+        let stop = std.sync.Atomic.new(false)
+        let srv_ch = std.sync.Channel.new<t3_bridge_gateway.server.GatewayServer>(1u64)
+        let _ = srv_ch.try_send(move srv)
+
+        scope {
+            let server_task = fork {
+                if srv_ch.try_recv() is .Ok(s) {
+                    let _ = s.run(stop, false)
+                }
+            }
+
+            // GET /healthz succeeds on BOTH public listeners
+            let h1 = http_get(pub1, "/healthz")
+            assert h1.status == 200u16
+            assert test_body_str(h1) == "{\"ok\":true}"
+            let h2 = http_get(pub2, "/healthz")
+            assert h2.status == 200u16
+            assert test_body_str(h2) == "{\"ok\":true}"
+
+            // Authenticate via port #1 and upgrade /ws/bridge via port #2
+            let pin_r = http_post_json(pub1, "/auth/pin", "{\"pin\":\"7777\"}")
+            assert pin_r.status == 200u16
+            let jwt = node_field_str(parse_json_doc(test_body_str(pin_r)).root(), "jwt")
+            let ws = match ws_connect(pub2, "/ws/bridge?token=${jwt}") {
+                .Ok(c) => c,
+                .Err(_) => {
+                    assert false
+                    stop.store(true, .Release)
+                    std.tasks.Task.join_ok(move server_task)
+                    return
+                }
+            }
+            assert ws_send_text(ws, "{\"type\":\"hello\",\"device\":\"MultiTest\",\"ios\":\"18.7.8\",\"wdaReady\":true,\"wdaAuthorized\":true,\"transport\":\"inproc_wda\"}")
+            std.time.sleep(std.time.millis(30i64))
+
+            // Proxy a WDA request over the bridge connected on public listener #2
+            let wda_task = fork {
+                http_get(wda_p, "/status")
+            }
+            let req_doc = parse_json_doc(recv_next_http_req_text(mut ws, 2000u64))
+            assert node_field_str(req_doc.root(), "path") == "/status"
+            let req_id = node_field_str(req_doc.root(), "id")
+            let resp_b64 = std.enc.base64_str(std.bytes.of_str("{\"value\":{\"ready\":true,\"via\":\"pub2\"}}"), .Standard)
+            assert ws_send_text(ws, "{\"type\":\"http_resp\",\"id\":\"${req_id}\",\"status\":200,\"headers\":[[\"Content-Type\",\"application/json\"]],\"body_b64\":\"${resp_b64}\"}")
+            let wda_resp = std.tasks.Task.join_ok(move wda_task)
+            assert wda_resp.status == 200u16
+            assert test_body_str(wda_resp).contains("\"via\":\"pub2\"")
+
+            ws_close_fd(ws)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move server_task)
+        }
+        std.sync.Channel.release(move srv_ch)
+        let _ = try { tmp.close()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+}
+
+test "service args and platform render helpers" {
+    let args = t3_bridge_gateway.service.build_service_args(
+        "127.0.0.1:8443,100.64.0.1:8443",
+        "127.0.0.1:8100",
+        "127.0.0.1:8101",
+        "https://gw.example.test",
+        .Some("gw.example.test"),
+        "/var/lib/t3-bridge",
+        1800u64,
+        30u64,
+        6u64,
+    )
+    assert args.contains("--public-addr")
+    assert args.contains("127.0.0.1:8443,100.64.0.1:8443")
+    assert args.contains("--rp-id")
+    assert args.contains("gw.example.test")
+    assert args.contains("--data-dir")
+    assert args.contains("/var/lib/t3-bridge")
+    assert !args.contains("--dev-pin")
+    assert !args.contains("--enroll-token")
+
+    // Blank rp_id is omitted
+    let args_no_rp = t3_bridge_gateway.service.build_service_args(
+        "127.0.0.1:8443",
+        "127.0.0.1:8100",
+        "127.0.0.1:8101",
+        "https://gw.example.test",
+        .Some("   "),
+        "/var/lib/t3-bridge",
+        900u64,
+        20u64,
+        5u64,
+    )
+    assert !args_no_rp.contains("--rp-id")
+
+    // macOS LaunchAgent plist rendering + XML escaping
+    let plist_args = t3_bridge_gateway.service.build_service_args(
+        "127.0.0.1:8443,100.64.0.1:8443",
+        "127.0.0.1:8100",
+        "127.0.0.1:8101",
+        "https://gw.example.test?a=1&b=<2>",
+        .Some("rp\"id'x"),
+        "/opt/t3 & data",
+        1800u64,
+        30u64,
+        6u64,
+    )
+    let plist = t3_bridge_gateway.service.render_launchagent_plist(
+        "/opt/t3/t3-bridge-gateway",
+        plist_args,
+        "/var/log/t3 & gw/gateway.log",
+    )
+    assert plist.contains("<string>com.t3bridge.gateway</string>")
+    assert plist.contains("<key>RunAtLoad</key>\n  <true/>")
+    assert plist.contains("<key>KeepAlive</key>\n  <true/>")
+    assert plist.contains("<key>ThrottleInterval</key>\n  <integer>5</integer>")
+    assert plist.contains("<string>/opt/t3/t3-bridge-gateway</string>")
+    assert plist.contains("<string>https://gw.example.test?a=1&amp;b=&lt;2&gt;</string>")
+    assert plist.contains("<string>rp&quot;id&apos;x</string>")
+    assert plist.contains("<string>/opt/t3 &amp; data</string>")
+    assert plist.contains("<string>/var/log/t3 &amp; gw/gateway.log</string>")
+    assert !plist.contains("--dev-pin")
+    assert !plist.contains("--enroll-token")
+
+    // Linux systemd user unit rendering + quoting
+    let unit_args: Vec<str> = ["--public-addr", "127.0.0.1:8443,100.64.0.1:8443", "--data-dir", "/var/lib/my app/100%$$x"]
+    let unit = t3_bridge_gateway.service.render_systemd_unit("/opt/my bin/t3-bridge-gateway", unit_args)
+    assert unit.contains("[Unit]")
+    assert unit.contains("[Service]")
+    assert unit.contains("[Install]")
+    assert unit.contains("Restart=always")
+    assert unit.contains("RestartSec=3")
+    assert unit.contains("WantedBy=default.target")
+    assert unit.contains("ExecStart=\"/opt/my bin/t3-bridge-gateway\" --public-addr 127.0.0.1:8443,100.64.0.1:8443 --data-dir \"/var/lib/my app/100%%$$$$x\"")
+
+    // Windows run.cmd valid rendering
+    let win_args = t3_bridge_gateway.service.build_service_args(
+        "127.0.0.1:8443,100.64.0.1:8443",
+        "127.0.0.1:8100",
+        "127.0.0.1:8101",
+        "https://gw.example.test",
+        .None,
+        "C:\\Program Data\\t3-bridge",
+        1800u64,
+        30u64,
+        6u64,
+    )
+    let win_cmd = t3_bridge_gateway.service.render_windows_run_cmd(
+        "C:\\Program Files\\T3Bridge\\t3-bridge-gateway.exe",
+        win_args,
+        "C:\\Program Data\\t3-bridge\\gateway.log",
+    )
+    assert win_cmd.contains("\"C:\\Program Files\\T3Bridge\\t3-bridge-gateway.exe\"")
+    assert win_cmd.contains("\"127.0.0.1:8443,100.64.0.1:8443\"")
+    assert win_cmd.contains("\"C:\\Program Data\\t3-bridge\"")
+    assert win_cmd.contains(">> \"C:\\Program Data\\t3-bridge\\gateway.log\" 2>&1")
+
+    // Windows run.cmd rejects dangerous characters in args, bin_path, and log_path
+    let bad_samples: Vec<str> = [
+        "a\rb",
+        "a\nb",
+        "a\u{0000}b",
+        "a\"b",
+        "a&b",
+        "a|b",
+        "a<b",
+        "a>b",
+        "a^b",
+        "a%PATH%b",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_samples.len() {
+        let bad_arg: Vec<str> = ["--data-dir", bad_samples[bi].clone()]
+        assert t3_bridge_gateway.service.validate_windows_cmd_arg(bad_samples[bi]).is_err()
+        assert t3_bridge_gateway.service.render_windows_run_cmd_checked("C:\\t3\\gw.exe", bad_arg, "C:\\t3\\gw.log").is_err()
+        assert t3_bridge_gateway.service.render_windows_run_cmd("C:\\t3\\gw.exe", bad_arg, "C:\\t3\\gw.log") == ""
+        bi = bi + 1u64
+    }
+    assert t3_bridge_gateway.service.render_windows_run_cmd_checked("C:\\t3\\gw&evil.exe", Vec.new(), "C:\\t3\\gw.log").is_err()
+    assert t3_bridge_gateway.service.render_windows_run_cmd_checked("C:\\t3\\gw.exe", Vec.new(), "C:\\t3\\gw|evil.log").is_err()
+}

@@ -3,6 +3,7 @@ target/
 **/target/
 build/
 **/build/
+**/.build/
 DerivedData/
 *.a
 *.o

@@ -3,7 +3,7 @@ namespace t3bridge_core
 priv const HTTP_WORKER_COUNT: u64 = 3u64
 
 priv struct HttpWorkerArgs {
-    rx: std.sync.Receiver<HttpReqData>,
+    rx: std.sync.Receiver<TaggedHttpReq>,
     pool: Shared<Mutex<LocalHttpPoolState>>,
     session: Shared<Mutex<SessionShared>>,
     metrics: Shared<Mutex<MetricsData>>,
@@ -15,15 +15,16 @@ priv fn http_worker_entry(move args: HttpWorkerArgs)
 {
     let HttpWorkerArgs { rx, pool, session, metrics, wda_port } = move args
     while true {
-        let req_opt: Option<HttpReqData> = try {
+        let tagged_opt: Option<TaggedHttpReq> = try {
             .Some(rx.recv()?)
         } catch {
             std.sync.ChannelClosed {} => .None,
         }
-        let .Some(req) = req_opt else { break }
+        let .Some(tagged) = tagged_opt else { break }
         if session_is_cancelled(session) {
             break
         }
+        let TaggedHttpReq { peer_idx, req } = move tagged
         let body_bytes: Vec<u8> = if req.body_b64.is_empty() {
             []
         } else {
@@ -60,7 +61,7 @@ priv fn http_worker_entry(move args: HttpWorkerArgs)
         Shared.with_mutex(metrics) { mut m =>
             m.http_proxied = m.http_proxied + 1u64
         }
-        session_finish_http_resp(session, move resp_json)
+        session_finish_http_resp_for_peer(session, peer_idx, move resp_json)
     }
     std.sync.Receiver.release(move rx)
     Shared.release_mutex(move pool)
@@ -225,12 +226,117 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
 }
 
 pub struct SessionThreadArgs {
-    pub gateway_wss_url: str,
-    pub ws_wake: PipeFds,
+    pub gateway_wss_urls: Vec<str>,
+    pub ws_wakes: Vec<PipeFds>,
     pub ingest_wake: PipeFds,
     pub health_wake: PipeFds,
     pub session: Shared<Mutex<SessionShared>>,
     pub metrics: Shared<Mutex<MetricsData>>,
+}
+
+priv struct PeerWsThreadArgs {
+    peer_idx: u64,
+    gateway_wss_url: str,
+    wake_rd_fd: i32,
+    req_sink: std.sync.Sink<TaggedHttpReq>,
+    session: Shared<Mutex<SessionShared>>,
+    metrics: Shared<Mutex<MetricsData>>,
+}
+
+priv fn peer_ws_loop(move args: PeerWsThreadArgs)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, PipeSys, StatusNotify, SockUtil }
+{
+    let PeerWsThreadArgs {
+        peer_idx,
+        gateway_wss_url,
+        wake_rd_fd,
+        req_sink,
+        session,
+        metrics,
+    } = move args
+
+    let attempt: u32 = 0u32
+    while !session_is_cancelled(session) {
+        let (cur_jwt, cur_jwt_gen, cur_net_gen) = Shared.with_mutex(session) { mut s =>
+            (s.jwt.clone(), s.jwt_gen, s.net_gen)
+        }
+        let conn_start_ns = std.sys.Clock.now()
+        let outcome = run_wss_once_for_peer(
+            peer_idx,
+            gateway_wss_url,
+            cur_jwt,
+            cur_jwt_gen,
+            cur_net_gen,
+            wake_rd_fd,
+            session,
+            metrics,
+            req_sink,
+            load_trust_store,
+        )
+        if outcome.stop || session_is_cancelled(session) {
+            break
+        }
+
+        let now_after = std.sys.Clock.now()
+        let (latest_net_gen, latest_jwt_gen) = Shared.with_mutex(session) { mut s => (s.net_gen, s.jwt_gen) }
+        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen) || (latest_jwt_gen != cur_jwt_gen)
+        if saw_net_change {
+            attempt = 0u32
+        } else if now_after > conn_start_ns && (now_after - conn_start_ns) > 10_000_000_000u64 {
+            attempt = 0u32
+        } else if attempt < 16u32 {
+            attempt = attempt + 1u32
+        }
+
+        let wake_reason = if saw_net_change {
+            if !outcome.reason.is_empty() { outcome.reason.clone() } else { "net_switch" }
+        } else {
+            outcome.reason.clone()
+        }
+        Shared.with_mutex(session) { mut s =>
+            if peer_idx < s.peers.len() {
+                s.peers[peer_idx].reconnect_count = s.peers[peer_idx].reconnect_count + 1u64
+                if !wake_reason.is_empty() {
+                    s.peers[peer_idx].last_wake_reason = wake_reason.clone()
+                }
+            }
+            Shared.with_mutex(metrics) { mut m =>
+                m.reconnect_count = m.reconnect_count + 1u64
+                if !wake_reason.is_empty() {
+                    m.last_wake_reason = wake_reason.clone()
+                }
+                if m.connected_peers == 0u64 {
+                    m.state = "reconnecting"
+                }
+            }
+        }
+        notify_status_changed()
+
+        if saw_net_change {
+            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff, wake/unlock, or JWT refresh
+            continue
+        }
+
+        let wait_ms = backoff_with_jitter_ms(attempt, std.sys.Clock.now())
+        if wait_ms > 0u64 {
+            let woken = wait_backoff_interruptible(wake_rd_fd, session, wait_ms, latest_net_gen, latest_jwt_gen)
+            if woken {
+                attempt = 0u32
+                Shared.with_mutex(session) { mut s =>
+                    if peer_idx < s.peers.len() {
+                        s.peers[peer_idx].last_wake_reason = "wake_interrupt"
+                    }
+                    Shared.with_mutex(metrics) { mut m =>
+                        m.last_wake_reason = "wake_interrupt"
+                    }
+                }
+            }
+        }
+    }
+
+    std.sync.Sink.release(move req_sink)
+    Shared.release_mutex(move session)
+    Shared.release_mutex(move metrics)
 }
 
 priv fn wait_backoff_interruptible(
@@ -289,19 +395,23 @@ pub fn session_main_thread(move args: SessionThreadArgs)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify, SockUtil }
 {
     let SessionThreadArgs {
-        gateway_wss_url,
-        ws_wake,
+        gateway_wss_urls,
+        ws_wakes,
         ingest_wake,
         health_wake,
         session,
         metrics,
     } = move args
 
+    let total_peers = gateway_wss_urls.len()
     let start_ns = std.sys.Clock.now()
     Shared.with_mutex(metrics) { mut m =>
         m.state = "connecting"
         m.last_error = ""
         m.auth_expired = false
+        m.ws_connected = false
+        m.connected_peers = 0u64
+        m.total_peers = total_peers
         m.reconnect_count = 0u64
         m.last_disconnect_reason = ""
         m.last_wake_reason = ""
@@ -312,8 +422,7 @@ pub fn session_main_thread(move args: SessionThreadArgs)
     notify_status_changed()
 
     let pool = Shared.new_mutex(LocalHttpPoolState.new())
-    let req_ch = std.sync.Channel.new<HttpReqData>(64u64)
-    let req_sink = req_ch.sink()
+    let req_ch = std.sync.Channel.new<TaggedHttpReq>(64u64)
 
     // 1. Spawn ReplayKit ingest server on 127.0.0.1:18101
     let ingest_args = IngestThreadArgs {
@@ -371,72 +480,42 @@ pub fn session_main_thread(move args: SessionThreadArgs)
         wi = wi + 1u64
     }
 
-    // 4. Auto-reconnecting outbound WSS loop
-    let attempt: u32 = 0u32
-    while !session_is_cancelled(session) {
-        let (cur_jwt, cur_jwt_gen, cur_net_gen) = Shared.with_mutex(session) { mut s =>
-            (s.jwt.clone(), s.jwt_gen, s.net_gen)
+    // 4. Spawn one independent auto-reconnecting WSS loop thread per peer URL
+    let peer_threads: Vec<std.sys.Thread<()>> = []
+    let pi: u64 = 0u64
+    while pi < total_peers && pi < ws_wakes.len() {
+        let peer_sink = req_ch.sink()
+        let pargs = PeerWsThreadArgs {
+            peer_idx: pi,
+            gateway_wss_url: gateway_wss_urls[pi].clone(),
+            wake_rd_fd: ws_wakes[pi].rd,
+            req_sink: move peer_sink,
+            session: session.share(),
+            metrics: metrics.share(),
         }
-        let conn_start_ns = std.sys.Clock.now()
-        let outcome = run_wss_once(
-            gateway_wss_url,
-            cur_jwt,
-            cur_jwt_gen,
-            cur_net_gen,
-            ws_wake.rd,
-            session,
-            metrics,
-            req_sink,
-            load_trust_store,
-        )
-        if outcome.stop || session_is_cancelled(session) {
-            break
+        match std.sys.Thread.spawn(
+            move pargs,
+            std.sys.Thread.Options { name: .Some("t3bridge-ws-${pi}") },
+            { move a => peer_ws_loop(move a) },
+        ) {
+            .Ok(t) => peer_threads.push(move t),
+            .Err(e) => {
+                let PeerWsThreadArgs { peer_idx: _, gateway_wss_url: _, wake_rd_fd: _, req_sink: ers, session: es, metrics: em } = move e.arg
+                std.sync.Sink.release(move ers)
+                Shared.release_mutex(move es)
+                Shared.release_mutex(move em)
+            },
         }
-
-        let now_after = std.sys.Clock.now()
-        let (latest_net_gen, latest_jwt_gen) = Shared.with_mutex(session) { mut s => (s.net_gen, s.jwt_gen) }
-        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen) || (latest_jwt_gen != cur_jwt_gen)
-        if saw_net_change {
-            attempt = 0u32
-        } else if now_after > conn_start_ns && (now_after - conn_start_ns) > 10_000_000_000u64 {
-            attempt = 0u32
-        } else if attempt < 16u32 {
-            attempt = attempt + 1u32
-        }
-
-        Shared.with_mutex(metrics) { mut m =>
-            m.reconnect_count = m.reconnect_count + 1u64
-            if saw_net_change {
-                m.last_wake_reason = if !outcome.reason.is_empty() { outcome.reason.clone() } else { "net_switch" }
-            } else if !outcome.reason.is_empty() {
-                m.last_wake_reason = outcome.reason.clone()
-            }
-            m.state = "reconnecting"
-        }
-        notify_status_changed()
-
-        if saw_net_change {
-            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff, wake/unlock, or JWT refresh
-            continue
-        }
-
-        let wait_ms = backoff_with_jitter_ms(attempt, std.sys.Clock.now())
-        if wait_ms > 0u64 {
-            let woken = wait_backoff_interruptible(ws_wake.rd, session, wait_ms, latest_net_gen, latest_jwt_gen)
-            if woken {
-                attempt = 0u32
-                Shared.with_mutex(metrics) { mut m =>
-                    m.last_wake_reason = "wake_interrupt"
-                }
-            }
-        }
+        pi = pi + 1u64
     }
 
-    // 5. Clean teardown: cancel, close channel, join all child threads, drain pool, close pipes
+    // 5. Clean teardown: join all peers first, then cancel, close channel, join workers/health/ingest, close all pipes
+    for pt in move peer_threads {
+        let _ = std.sys.Thread.join(move pt)
+    }
+
     session_cancel(session)
-    std.sync.Sink.close(req_sink)
     std.sync.Channel.close(req_ch)
-    std.sync.Sink.release(move req_sink)
 
     for t in move worker_threads {
         let _ = std.sys.Thread.join(move t)
@@ -464,12 +543,18 @@ pub fn session_main_thread(move args: SessionThreadArgs)
     pool_clear(pool)
     Shared.release_mutex(move pool)
 
-    wake_pipe_close(ws_wake)
+    let ci: u64 = 0u64
+    while ci < ws_wakes.len() {
+        wake_pipe_close(ws_wakes[ci])
+        ci = ci + 1u64
+    }
     wake_pipe_close(ingest_wake)
     wake_pipe_close(health_wake)
 
     Shared.with_mutex(metrics) { mut m =>
         m.ws_connected = false
+        m.connected_peers = 0u64
+        m.total_peers = 0u64
         m.wda_ready = false
         m.wda_authorized = false
         m.paused = false
@@ -488,6 +573,14 @@ pub struct ActiveSession {
     pub thread: Option<std.sys.Thread<()>>,
 }
 
+priv fn close_all_pipes(pipes: [PipeFds]) needs { PipeSys } {
+    let i: u64 = 0u64
+    while i < pipes.len {
+        wake_pipe_close(pipes[i])
+        i = i + 1u64
+    }
+}
+
 pub fn spawn_session(
     gateway_wss_url: str,
     jwt: str,
@@ -495,20 +588,39 @@ pub fn spawn_session(
 ) -> Result<ActiveSession, str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, PipeSys, StatusNotify, SockUtil }
 {
-    let ws_wake = make_wake_pipe()
+    let urls = parse_gateway_urls(gateway_wss_url)
+    if urls.is_empty() {
+        return Result<ActiveSession, str>.Err("no valid gateway URLs")
+    }
+
+    let ws_wakes: Vec<PipeFds> = []
+    let ws_wake_wrs: Vec<i32> = []
+    let pipes_ok = true
+    let pi: u64 = 0u64
+    while pi < urls.len() {
+        let p = make_wake_pipe()
+        if p.rd < 0i32 || p.wr < 0i32 {
+            wake_pipe_close(p)
+            pipes_ok = false
+            break
+        }
+        ws_wakes.push(p)
+        ws_wake_wrs.push(p.wr)
+        pi = pi + 1u64
+    }
     let ingest_wake = make_wake_pipe()
     let health_wake = make_wake_pipe()
-    if ws_wake.rd < 0i32 || ingest_wake.rd < 0i32 || health_wake.rd < 0i32 {
-        wake_pipe_close(ws_wake)
+    if !pipes_ok || ingest_wake.rd < 0i32 || health_wake.rd < 0i32 {
+        close_all_pipes(ws_wakes)
         wake_pipe_close(ingest_wake)
         wake_pipe_close(health_wake)
         return Result<ActiveSession, str>.Err("failed to create wakeup pipes")
     }
 
-    let shared = Shared.new_mutex(SessionShared.new(jwt, ws_wake.wr, ingest_wake.wr, health_wake.wr))
+    let shared = Shared.new_mutex(SessionShared.new_multi(jwt, ws_wake_wrs, ingest_wake.wr, health_wake.wr))
     let targs = SessionThreadArgs {
-        gateway_wss_url: gateway_wss_url.clone(),
-        ws_wake: ws_wake,
+        gateway_wss_urls: move urls,
+        ws_wakes: move ws_wakes,
         ingest_wake: ingest_wake,
         health_wake: health_wake,
         session: shared.share(),
@@ -525,14 +637,14 @@ pub fn spawn_session(
         }),
         .Err(e) => {
             let SessionThreadArgs {
-                gateway_wss_url: _,
-                ws_wake: w1,
+                gateway_wss_urls: _,
+                ws_wakes: w1s,
                 ingest_wake: w2,
                 health_wake: w3,
                 session: es,
                 metrics: em,
             } = move e.arg
-            wake_pipe_close(w1)
+            close_all_pipes(w1s)
             wake_pipe_close(w2)
             wake_pipe_close(w3)
             Shared.release_mutex(move es)
