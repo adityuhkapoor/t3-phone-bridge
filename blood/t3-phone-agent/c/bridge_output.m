@@ -193,6 +193,10 @@ int32_t t3pa_sys_bridge_output_test(void) {
         output(0, NULL, NULL, NULL, &out, NULL, NULL);
         for (unsigned i = 0; i < 2048; ++i) ok &= !frames[i];
         for (unsigned i = 0; i < MaxFrames; ++i) ok &= !queue.pcm[i];
+        // An empty synthesis callback sequence must surface as a failure.
+        ok &= !publish(begin(), NULL, 0, YES, NO) && bridgeBusy() == -1;
+        bridgeStop();
+        ok &= bridgeBusy() == 0;
         return ok;
     }
 }

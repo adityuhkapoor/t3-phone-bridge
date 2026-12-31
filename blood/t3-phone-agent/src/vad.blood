@@ -47,6 +47,12 @@ pub fn Detector.end_of_turn(v: Detector, min_ms: i64) -> bool {
     !v.active && v.silence_ms >= min_ms
 }
 
+// Phone taps can carry the end of the previous prompt or short bursts of
+// sidetone. Keep the low-latency two-packet policy below for SIP only.
+pub fn Detector.phone_barge_in(v: Detector, elapsed_ms: i64, enabled: bool) -> bool {
+    enabled && elapsed_ms >= 700i64 && v.voiced_ms >= 200i64
+}
+
 pub fn Detector.barge_in(v: Detector) -> bool {
     v.voiced_ms >= 40i64
 }

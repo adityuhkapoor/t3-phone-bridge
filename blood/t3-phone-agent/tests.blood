@@ -882,3 +882,59 @@ test "digital_output_resamples_streams_and_wipes_on_barge_in" {
         assert(t3_phone_agent.macos.AudioSys.bridge_output_test() == 1i32)
     }
 }
+
+test "phone_barge_in_requires_grace_and_five_consecutive_voice_frames" {
+    let vad = t3_phone_agent.vad.Detector.new()
+    let pcm = t3_phone_agent.bench.wave(220.0,660.0,0.55,0.4)
+    let silence = Vec.filled(640u64,0u8)
+    let i = 0u64
+    while i < 5u64 {
+        let _ = vad.feed(pcm,8000u64)
+        assert(!vad.phone_barge_in(699i64,true))
+        i = i+1u64
+    }
+    assert(vad.voiced_ms == 200i64 && vad.phone_barge_in(700i64,true))
+    assert(!vad.phone_barge_in(1500i64,false))
+    let _ = vad.feed(silence,8000u64)
+    assert(vad.active && !vad.phone_barge_in(740i64,true))
+    i = 0u64
+    while i < 4u64 {
+        let _ = vad.feed(pcm,8000u64)
+        assert(!vad.phone_barge_in(780i64 + i.to_i64()*40i64,true))
+        i = i+1u64
+    }
+    let _ = vad.feed(pcm,8000u64)
+    assert(vad.phone_barge_in(940i64,true))
+}
+
+test "mcp_speech_barge_in_is_a_strict_per_utterance_boolean" {
+    provide { std.sys.Host } {
+        let c = t3_phone_agent.mcp.Config.empty()
+        c.continuity = true
+        let lock = std.sync.Mutex.new(t3_phone_agent.status.Snapshot { active: true, speech_ready: true })
+        let jobs = std.sync.Channel.new<(str,str,bool)>(1u64)
+        let replies = std.sync.Channel.new<(bool,str)>(1u64)
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_speak","arguments":{"text":"Please hold","bargeIn":false}}}"#
+        let bad = request.replace("false",r#""false""#)
+        assert((t3_phone_agent.mcp.rpc(c,bad,lock,jobs,replies) ?? "").contains("invalid_arguments"))
+        let wrong_tool = request.replace("call_speak","call_send_dtmf").replace(r#""text":"Please hold""#,r#""digits":"1""#)
+        assert((t3_phone_agent.mcp.rpc(c,wrong_tool,lock,jobs,replies) ?? "").contains("invalid_arguments"))
+        let requests = [request,request.replace(r#","bargeIn":false"#,""),request.replace("false","true")]
+        let i = 0u64
+        while i < requests.len() {
+            let response = t3_phone_agent.mcp.rpc(c,requests[i],lock,jobs,replies) ?? ""
+            assert(response.contains("queued") && !response.contains("Please hold"))
+            i = i+1u64
+        }
+        i = 0u64
+        while i < requests.len() {
+            let next = t3_phone_agent.status.take(lock)
+            assert(next is .Some(op) && op is .Speak { barge_in, .. } && barge_in == (i != 0u64))
+            i = i+1u64
+        }
+        assert(t3_phone_agent.status.take(lock).is_none())
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        let _ = std.sync.Mutex.into_inner(move lock)
+    }
+}

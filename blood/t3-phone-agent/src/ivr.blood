@@ -3,7 +3,7 @@ namespace t3_phone_agent.ivr
 pub enum IvrAction {
     Dtmf { digits: str }
     DtmfSecret { slot: str, suffix: str }
-    Speak { text: str }
+    Speak { text: str, barge_in: bool = true }
     SpeakSecret { slot: str, as_digits: bool }
     Wait
     Hangup

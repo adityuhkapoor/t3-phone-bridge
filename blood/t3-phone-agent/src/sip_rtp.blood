@@ -598,6 +598,7 @@ priv struct Playback {
     waiting: Vec<Vec<u8>> = [],
     cursor: u64 = 0u64,
     playing_speech: bool = false,
+    barge_in: bool = true,
     first: bool = false,
 }
 
@@ -623,7 +624,7 @@ priv fn Playback.start(mut p: Playback, action: t3_phone_agent.ivr.IvrAction,
             if !t3_phone_agent.vault.numeric(value) { return false }
             keys = "${t3_phone_agent.vault.digits_only(value)}${suffix}"
         }
-        .Speak { text } => { phrase = text.clone() }
+        .Speak { text, barge_in } => { phrase = text.clone(); p.barge_in = barge_in }
         .SpeakSecret { slot, as_digits } => {
             let .Some(value) = vault.get(slot) else { return false }
             phrase = if as_digits { t3_phone_agent.vault.spoken_digits(value) } else { value }
@@ -739,7 +740,7 @@ pub fn converse(sig: std.os.Fd, rtp: std.os.Fd, cfg: Route, d: Dialog, remote: M
                 if t3_phone_agent.macos.AudioSys.rtp_input(pcm.view_of()) == 0i32 { m.status = "stt_failed"; break }
                 let _ = vad.feed(pcm,8000u64)
                 if vad.voiced_ms == 20i64 { voice_start = queue.arrival }
-                if playback.playing_speech && vad.barge_in() {
+                if playback.playing_speech && playback.barge_in && vad.barge_in() {
                     playback.stop()
                     t3_phone_agent.status.barge_in(lock,std.sys.Clock.now()-voice_start)
                 }
