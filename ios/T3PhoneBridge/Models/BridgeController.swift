@@ -11,6 +11,9 @@ final class BridgeController: ObservableObject {
     @Published var gatewayBaseURL: String {
         didSet { UserDefaults.standard.set(gatewayBaseURL, forKey: Self.gatewayURLKey) }
     }
+    @Published var meshPeerURLs: [String] {
+        didSet { UserDefaults.standard.set(meshPeerURLs, forKey: Self.meshPeerURLsKey) }
+    }
     @Published var runnerBundleID: String {
         didSet { UserDefaults.standard.set(runnerBundleID, forKey: Self.runnerIDKey) }
     }
@@ -61,6 +64,7 @@ final class BridgeController: ObservableObject {
     private(set) var leaseDuration: TimeInterval = BridgeDefaults.sessionDurationSeconds
 
     private static let gatewayURLKey = "t3bridge.gatewayBaseURL"
+    private static let meshPeerURLsKey = "t3bridge.meshPeerURLs"
     private static let runnerIDKey = "t3bridge.runnerBundleID"
     private static let profilesKey = "t3bridge.gatewayProfiles"
     private static let lockAutoOffKey = "t3bridge.lockAutoOff"
@@ -121,6 +125,7 @@ final class BridgeController: ObservableObject {
     private var lastControlAuthError: String?
     private var didAttemptAutoStart = false
     private var savedBrightness: CGFloat?
+    private var activePairingPath: String?
 
     private init() {
         self.core = BridgeCoreFactory.makeDefault()
@@ -136,6 +141,8 @@ final class BridgeController: ObservableObject {
 
         let savedGateway = UserDefaults.standard.string(forKey: Self.gatewayURLKey) ?? ""
         self.gatewayBaseURL = savedGateway.isEmpty ? BridgeDefaults.defaultGatewayHTTPS : savedGateway
+
+        self.meshPeerURLs = Self.loadMeshPeers()
 
         let savedRunner = UserDefaults.standard.string(forKey: Self.runnerIDKey) ?? ""
         self.runnerBundleID = savedRunner.isEmpty ? BridgeDefaults.defaultRunnerBundleID : savedRunner
@@ -233,6 +240,207 @@ final class BridgeController: ObservableObject {
         let dir = docs.appendingPathComponent("DDI", isDirectory: true)
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func loadMeshPeers() -> [String] {
+        let rawList: [String]
+        if let saved = UserDefaults.standard.stringArray(forKey: meshPeerURLsKey) {
+            rawList = saved
+        } else {
+            rawList = BridgeDefaults.defaultMeshPeers
+        }
+        return normalizePeerList(rawList)
+    }
+
+    private static func isCleartextAllowedHost(_ rawHost: String) -> Bool {
+        var host = rawHost.lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+            return true
+        }
+        // RFC 6598 Tailscale CGNAT IPv4 (100.64.0.0/10) — WireGuard-encrypted at the kernel layer.
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let octets = parts.compactMap { UInt8($0) }
+            if octets.count == 4, octets[0] == 100, octets[1] >= 64, octets[1] <= 127 {
+                return true
+            }
+        }
+        // Tailscale IPv6 (fd7a:115c:a1e0::/48) — WireGuard-encrypted at the kernel layer.
+        if host.hasPrefix("fd7a:115c:a1e0:") {
+            return true
+        }
+        return false
+    }
+
+    static func normalizePeerBaseURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss",
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        if (scheme == "http" || scheme == "ws") && !isCleartextAllowedHost(host) {
+            return nil
+        }
+        components.scheme = scheme
+        components.query = nil
+        components.fragment = nil
+        var path = components.path
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path.lowercased().hasSuffix("/ws/bridge") {
+            path.removeLast("/ws/bridge".count)
+            while path.hasSuffix("/") {
+                path.removeLast()
+            }
+        }
+        components.path = path
+        guard var normalized = components.string else { return nil }
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    static func toWebSocketURL(_ raw: String) -> String? {
+        guard let base = normalizePeerBaseURL(raw),
+              var components = URLComponents(string: base),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        switch scheme {
+        case "http": components.scheme = "ws"
+        case "https": components.scheme = "wss"
+        case "ws", "wss": components.scheme = scheme
+        default: return nil
+        }
+        if !components.path.lowercased().hasSuffix("/ws/bridge") {
+            components.path += "/ws/bridge"
+        }
+        return components.string
+    }
+
+    static func toHTTPBaseURL(_ raw: String) -> String? {
+        guard let base = normalizePeerBaseURL(raw),
+              var components = URLComponents(string: base),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        switch scheme {
+        case "ws": components.scheme = "http"
+        case "wss": components.scheme = "https"
+        case "http", "https": components.scheme = scheme
+        default: return nil
+        }
+        return components.string
+    }
+
+    static func buildMeshWebSocketURLString(
+        primaryBaseURL: String,
+        authGatewayWSS: String?,
+        meshPeers: [String]
+    ) -> String {
+        var result: [String] = []
+        var seen = Set<String>()
+        func appendIfNew(_ candidate: String?) {
+            guard let ws = candidate.flatMap(toWebSocketURL) else { return }
+            let key = ws.lowercased()
+            if seen.insert(key).inserted {
+                result.append(ws)
+            }
+        }
+        appendIfNew(authGatewayWSS ?? primaryBaseURL)
+        if result.isEmpty {
+            appendIfNew(primaryBaseURL)
+        }
+        for peer in meshPeers {
+            appendIfNew(peer)
+        }
+        if result.isEmpty {
+            return authGatewayWSS ?? primaryBaseURL
+        }
+        return result.joined(separator: ",")
+    }
+
+    static func buildRefreshCandidateURLs(primaryBaseURL: String, meshPeers: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in [primaryBaseURL] + meshPeers {
+            guard let httpBase = toHTTPBaseURL(raw) else { continue }
+            let key = httpBase.lowercased()
+            if seen.insert(key).inserted {
+                result.append(httpBase)
+            }
+        }
+        return result
+    }
+
+    private static func normalizePeerList(_ rawList: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in rawList {
+            guard let normalized = normalizePeerBaseURL(raw) else { continue }
+            let key = normalized.lowercased()
+            if seen.insert(key).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    func addMeshPeer(_ raw: String) -> Bool {
+        guard let normalized = Self.normalizePeerBaseURL(raw) else { return false }
+        let key = normalized.lowercased()
+        guard !meshPeerURLs.contains(where: { $0.lowercased() == key }) else { return false }
+        meshPeerURLs.append(normalized)
+        restartCoreWithCurrentPeers()
+        return true
+    }
+
+    func removeMeshPeer(_ url: String) {
+        let targetKey = (Self.normalizePeerBaseURL(url) ?? url).lowercased()
+        let before = meshPeerURLs.count
+        meshPeerURLs.removeAll { (Self.normalizePeerBaseURL($0) ?? $0).lowercased() == targetKey }
+        if meshPeerURLs.count != before {
+            restartCoreWithCurrentPeers()
+        }
+    }
+
+    private func restartCoreWithCurrentPeers() {
+        guard isSessionActive, authPausedAt == nil, let current = authSession else { return }
+        let combinedWSS = Self.buildMeshWebSocketURLString(
+            primaryBaseURL: gatewayBaseURL,
+            authGatewayWSS: current.gatewayWSSURL,
+            meshPeers: meshPeerURLs
+        )
+        let ddiPath = ddiDirectoryURL?.path
+        let pairingPath = activePairingPath.flatMap {
+            FileManager.default.fileExists(atPath: $0) ? $0 : nil
+        }
+        _ = core.stopSession()
+        let rc = core.startSession(
+            pairingPath: pairingPath,
+            ddiDir: ddiPath,
+            runnerBundleID: runnerBundleID,
+            gatewayWSSURL: combinedWSS,
+            jwtToken: current.jwt
+        )
+        if rc != 0 {
+            stopSession()
+            bannerMessage = "Core restart failed (\(rc))"
+            return
+        }
+        lastFramesSent = core.statusSnapshot().framesSent
+        reconnectingSince = nil
+        settleAttempt = 0
+        refresh()
     }
 
     private static func loadProfiles(defaultURL: String) -> [GatewayProfile] {
@@ -556,12 +764,36 @@ final class BridgeController: ObservableObject {
         if let refreshTask { return try await refreshTask.value }
         guard let current = authSession else { throw PasskeyAuthError.unauthorized }
         let baseURL = gatewayBaseURL
+        let candidates = Self.buildRefreshCandidateURLs(primaryBaseURL: baseURL, meshPeers: meshPeerURLs)
         let task = Task { @MainActor in
             let result: Result<StoredAuthSession, Error>
-            do {
-                result = .success(try await authManager.refreshToken(gatewayBaseURLString: baseURL, current: current))
-            } catch {
-                result = .failure(error)
+            var lastTransientError: Error?
+            var primaryUnauthorized = false
+            var sawUnauthorized = false
+            var refreshed: StoredAuthSession?
+            for (index, candidate) in candidates.enumerated() {
+                // Signed out, signed in again, or switched gateway meanwhile: stop immediately.
+                guard authSession == current, gatewayBaseURL == baseURL else { throw CancellationError() }
+                do {
+                    refreshed = try await authManager.refreshToken(gatewayBaseURLString: candidate, current: current)
+                    break
+                } catch PasskeyAuthError.unauthorized {
+                    sawUnauthorized = true
+                    if index == 0 {
+                        primaryUnauthorized = true
+                    }
+                } catch {
+                    lastTransientError = error
+                }
+            }
+            if let refreshed {
+                result = .success(refreshed)
+            } else if primaryUnauthorized || sawUnauthorized {
+                result = .failure(PasskeyAuthError.unauthorized)
+            } else if let lastTransientError {
+                result = .failure(lastTransientError)
+            } else {
+                result = .failure(PasskeyAuthError.invalidGatewayURL)
             }
             // Signed out, signed in again, or switched gateway meanwhile: this answer, good or bad,
             // is about a session that no longer exists.
@@ -951,12 +1183,18 @@ final class BridgeController: ObservableObject {
 
             ddiPresent = Self.checkDDIDirectory()
             let ddiPath = ddiDirectoryURL?.path
+            activePairingPath = pairingPath
             lastFramesSent = core.statusSnapshot().framesSent
+            let combinedWSS = Self.buildMeshWebSocketURLString(
+                primaryBaseURL: gatewayBaseURL,
+                authGatewayWSS: validAuth.gatewayWSSURL,
+                meshPeers: meshPeerURLs
+            )
             let rc = core.startSession(
                 pairingPath: pairingPath,
                 ddiDir: ddiPath,
                 runnerBundleID: runnerBundleID,
-                gatewayWSSURL: validAuth.gatewayWSSURL,
+                gatewayWSSURL: combinedWSS,
                 jwtToken: validAuth.jwt
             )
 
@@ -1003,6 +1241,7 @@ final class BridgeController: ObservableObject {
         syncGate()
 
         _ = core.stopSession()
+        activePairingPath = nil
         inProcessWDA.stop()
         ingestServer.stop()
         audioKeepAlive.stop()

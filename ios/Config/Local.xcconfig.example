@@ -5,3 +5,5 @@ DEVELOPMENT_TEAM = YOUR_TEAM_ID
 APP_BUNDLE_PREFIX = com.example.t3bridge
 WDA_RUNNER_BUNDLE_ID = com.example.WebDriverAgentRunner.xctrunner
 T3_DEFAULT_GATEWAY_URL =
+// Optional comma-separated peer gateway URLs (e.g. ws:/$()/peer-1.example:8443/ws/bridge,https:/$()/peer-2.example).
+T3_DEFAULT_MESH_PEERS =

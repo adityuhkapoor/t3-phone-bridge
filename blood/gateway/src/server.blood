@@ -1,8 +1,12 @@
 namespace t3_bridge_gateway.server
 
+pub const MAX_PUBLIC_ADDRS: u64 = 4u64
+pub const TOK_PUB_BASE: u64 = 1u64
+pub const TOK_PUB_MAX: u64 = 8u64
 pub const TOK_PUB_LISTENER: u64 = 1u64
-pub const TOK_WDA_LISTENER: u64 = 2u64
-pub const TOK_CTL_LISTENER: u64 = 3u64
+pub const TOK_WDA_LISTENER: u64 = 10u64
+pub const TOK_CTL_LISTENER: u64 = 11u64
+pub const FIRST_CONN_ID: u64 = 100u64
 
 const MAX_STREAM_OUTBOX: u64 = 2_097_152u64 // 2 MiB backpressure cap for MJPEG/SSE viewers
 const BRIDGE_AGENT_HWM: u64 = 65_536u64 // Coalesce agent_state if bridge outbox exceeds 64 KiB
@@ -71,9 +75,11 @@ pub fn Conn.new(id: u64, fd: i32, role: ListenerRole, now_ns: u64) -> Conn {
 
 pub struct BoundListeners {
     pub pub_fd: i32,
+    pub pub_port: u16,
+    pub pub_fds: Vec<i32>,
+    pub pub_ports: Vec<u16>,
     pub wda_fd: i32,
     pub ctl_fd: i32,
-    pub pub_port: u16,
     pub wda_port: u16,
     pub ctl_port: u16,
 }
@@ -81,10 +87,49 @@ pub struct BoundListeners {
 pub struct GatewayServer {
     pub state: t3_bridge_gateway.state.GatewayState,
     pub pub_fd: i32,
+    pub pub_fds: Vec<i32>,
+    pub pub_ports: Vec<u16>,
     pub wda_fd: i32,
     pub ctl_fd: i32,
     pub next_conn_id: u64,
     pub conns: Map<u64, Conn>,
+}
+
+priv fn is_ephemeral_addr(addr: str) -> bool {
+    addr.ends_with(":0")
+}
+
+pub fn parse_public_addrs(raw: str) -> Result<Vec<str>, str> {
+    let parts = raw.split(",")
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let trimmed = parts[i].trim()
+        if !trimmed.is_empty() {
+            let is_dup = false
+            if !is_ephemeral_addr(trimmed) {
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j] == trimmed {
+                        is_dup = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+            }
+            if !is_dup {
+                out.push(trimmed.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    if out.is_empty() {
+        return .Err("empty public address list")
+    }
+    if out.len() > MAX_PUBLIC_ADDRS {
+        return .Err("too many public addresses (max ${MAX_PUBLIC_ADDRS})")
+    }
+    .Ok(out)
 }
 
 pub fn parse_socket_addr(raw: str) -> Result<std.sys.SocketAddr, str> {
@@ -166,31 +211,59 @@ priv fn bind_one(addr_str: str) -> Result<(i32, u16), str> needs { std.sys.Net }
     fd_res
 }
 
+priv fn close_all_fds(fds: [i32]) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < fds.len {
+        close_raw(fds[i])
+        i = i + 1u64
+    }
+}
+
 pub fn bind_listeners(pub_addr: str, wda_addr: str, ctl_addr: str) -> Result<BoundListeners, str> needs { std.sys.Net } {
-    let (pub_fd, pub_port) = match bind_one(pub_addr) {
-        .Ok(p) => p,
+    let pub_addrs = match parse_public_addrs(pub_addr) {
+        .Ok(list) => list,
         .Err(e) => { return .Err("public_addr ${e}") }
+    }
+    let pub_fds: Vec<i32> = Vec.with_capacity(pub_addrs.len())
+    let pub_ports: Vec<u16> = Vec.with_capacity(pub_addrs.len())
+    let i: u64 = 0u64
+    while i < pub_addrs.len() {
+        match bind_one(pub_addrs[i]) {
+            .Ok((fd, port)) => {
+                pub_fds.push(fd)
+                pub_ports.push(port)
+            }
+            .Err(e) => {
+                close_all_fds(pub_fds.view_of())
+                return .Err("public_addr ${e}")
+            }
+        }
+        i = i + 1u64
     }
     let (wda_fd, wda_port) = match bind_one(wda_addr) {
         .Ok(p) => p,
         .Err(e) => {
-            close_raw(pub_fd)
+            close_all_fds(pub_fds.view_of())
             return .Err("wda_addr ${e}")
         }
     }
     let (ctl_fd, ctl_port) = match bind_one(ctl_addr) {
         .Ok(p) => p,
         .Err(e) => {
-            close_raw(pub_fd)
+            close_all_fds(pub_fds.view_of())
             close_raw(wda_fd)
             return .Err("ctl_addr ${e}")
         }
     }
+    let first_fd = pub_fds[0u64]
+    let first_port = pub_ports[0u64]
     .Ok(BoundListeners {
-        pub_fd: pub_fd,
+        pub_fd: first_fd,
+        pub_port: first_port,
+        pub_fds: pub_fds,
+        pub_ports: pub_ports,
         wda_fd: wda_fd,
         ctl_fd: ctl_fd,
-        pub_port: pub_port,
         wda_port: wda_port,
         ctl_port: ctl_port,
     })
@@ -205,9 +278,11 @@ pub fn GatewayServer.new(
     GatewayServer {
         state: t3_bridge_gateway.state.GatewayState.new(move config, move auth, now_ns),
         pub_fd: bound.pub_fd,
+        pub_fds: bound.pub_fds.clone(),
+        pub_ports: bound.pub_ports.clone(),
         wda_fd: bound.wda_fd,
         ctl_fd: bound.ctl_fd,
-        next_conn_id: 10u64,
+        next_conn_id: FIRST_CONN_ID,
         conns: Map.new(),
     }
 }
@@ -1863,7 +1938,11 @@ priv fn compute_poll_timeout_ns(srv: GatewayServer, now_ns: u64) -> u64 {
 }
 
 pub fn GatewayServer.stop_all(mut srv: GatewayServer) needs { std.sys.Net } {
-    close_raw(srv.pub_fd)
+    if srv.pub_fds.is_empty() {
+        close_raw(srv.pub_fd)
+    } else {
+        close_all_fds(srv.pub_fds.view_of())
+    }
     close_raw(srv.wda_fd)
     close_raw(srv.ctl_fd)
     let keys = srv.conns.keys_view()
@@ -1891,10 +1970,19 @@ pub fn GatewayServer.run(
         return .Err("Poll.open failed")
     }
 
-    let ok1 = watch_fd(mut poller, srv.pub_fd, TOK_PUB_LISTENER, std.sys.Interest.of(.Readable))
+    let ok_pub = true
+    let pi: u64 = 0u64
+    while pi < srv.pub_fds.len() {
+        let tok = TOK_PUB_BASE + pi
+        if tok > TOK_PUB_MAX || !watch_fd(mut poller, srv.pub_fds[pi], tok, std.sys.Interest.of(.Readable)) {
+            ok_pub = false
+            break
+        }
+        pi = pi + 1u64
+    }
     let ok2 = watch_fd(mut poller, srv.wda_fd, TOK_WDA_LISTENER, std.sys.Interest.of(.Readable))
     let ok3 = watch_fd(mut poller, srv.ctl_fd, TOK_CTL_LISTENER, std.sys.Interest.of(.Readable))
-    if !ok1 || !ok2 || !ok3 {
+    if !ok_pub || !ok2 || !ok3 {
         let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
         srv.stop_all()
         return .Err("failed to register listener fds in poller")
@@ -1945,8 +2033,11 @@ pub fn GatewayServer.run(
         while ei < events.len() {
             let ev = events[ei]
             let tok = ev.token.raw
-            if tok == TOK_PUB_LISTENER {
-                accept_all(mut srv, mut poller, srv.pub_fd, .Public, ev_now)
+            if tok >= TOK_PUB_BASE && tok <= TOK_PUB_MAX {
+                let idx = tok - TOK_PUB_BASE
+                if idx < srv.pub_fds.len() {
+                    accept_all(mut srv, mut poller, srv.pub_fds[idx], .Public, ev_now)
+                }
             } else if tok == TOK_WDA_LISTENER {
                 accept_all(mut srv, mut poller, srv.wda_fd, .Wda, ev_now)
             } else if tok == TOK_CTL_LISTENER {

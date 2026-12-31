@@ -13,6 +13,8 @@ struct CliArgs {
     jwt_ttl_sec: u64,
     wda_timeout_sec: u64,
     wda_hold_sec: u64,
+    bin_path: Option<str>,
+    dry_run: bool,
     show_help: bool,
     bad_arg: Option<str>,
 }
@@ -59,6 +61,8 @@ priv fn parse_args() -> CliArgs needs { std.sys.Env } {
         jwt_ttl_sec: parse_u64_or(env_or("T3_BRIDGE_JWT_TTL_SEC", "1800"), 1800u64),
         wda_timeout_sec: parse_u64_or(env_or("T3_BRIDGE_WDA_TIMEOUT_SEC", "30"), 30u64),
         wda_hold_sec: parse_u64_or(env_or("T3_BRIDGE_WDA_HOLD_SEC", "6"), 6u64),
+        bin_path: .None,
+        dry_run: false,
         show_help: false,
         bad_arg: .None,
     }
@@ -124,6 +128,14 @@ priv fn parse_args() -> CliArgs needs { std.sys.Env } {
                 i = i + 1u64
                 args.wda_hold_sec = parse_u64_or(raw[i], args.wda_hold_sec)
             }
+        } else if flag == "--bin-path" {
+            if i + 1u64 < raw.len() {
+                i = i + 1u64
+                let v = raw[i]
+                args.bin_path = if v.is_empty() { .None } else { .Some(v.clone()) }
+            }
+        } else if flag == "--dry-run" {
+            args.dry_run = true
         } else if flag == "--help" || flag == "-h" {
             args.show_help = true
             return args
@@ -182,7 +194,7 @@ pub fn derive_origin_and_rp(public_url: str) -> (str, str, str) {
 
 priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("t3-bridge-gateway [install-service | uninstall-service] [flags]")
-    std.sys.Stdio.eprintln("  --public-addr <addr>    Public Funnel listener (default 127.0.0.1:8443)")
+    std.sys.Stdio.eprintln("  --public-addr <addr>    Public listener(s), comma-separated, max 4 (default 127.0.0.1:8443)")
     std.sys.Stdio.eprintln("  --wda-addr <addr>       Localhost WDA proxy (default 127.0.0.1:8100)")
     std.sys.Stdio.eprintln("  --ctl-addr <addr>       Localhost control/view/syslog (default 127.0.0.1:8101)")
     std.sys.Stdio.eprintln("  --public-url <url>      External HTTPS origin (e.g. https://host.example)")
@@ -193,6 +205,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --jwt-ttl-sec <sec>     JWT lifetime in seconds (default 1800)")
     std.sys.Stdio.eprintln("  --wda-timeout-sec <sec> WDA proxy request timeout (default 30)")
     std.sys.Stdio.eprintln("  --wda-hold-sec <sec>    Wait for bridge reconnect/handoff before failing (default 6)")
+    std.sys.Stdio.eprintln("  --bin-path <path>       Override gateway binary path for install-service")
+    std.sys.Stdio.eprintln("  --dry-run               Print service definition without modifying OS state")
 }
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -213,8 +227,45 @@ pub fn main() -> u8 {
             return 2u8
         }
         if args.subcommand is .Some(sub) {
-            std.sys.Stdio.eprintln("error: ${sub} not yet implemented in pure-Blood gateway (use existing LaunchAgent/Scheduled Task)")
-            return 1u8
+            if sub == "install-service" {
+                match t3_bridge_gateway.service.install_service(
+                    args.bin_path,
+                    args.public_addr,
+                    args.wda_addr,
+                    args.ctl_addr,
+                    args.public_url,
+                    args.rp_id,
+                    args.data_dir,
+                    args.jwt_ttl_sec,
+                    args.wda_timeout_sec,
+                    args.wda_hold_sec,
+                    args.dry_run,
+                ) {
+                    .Ok(msg) => {
+                        if args.dry_run {
+                            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+                        } else {
+                            write_stdout_line(msg)
+                        }
+                        return 0u8
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error installing service: ${e}")
+                        return 1u8
+                    }
+                }
+            } else {
+                match t3_bridge_gateway.service.uninstall_service(args.dry_run) {
+                    .Ok(msg) => {
+                        write_stdout_line(msg)
+                        return 0u8
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("error uninstalling service: ${e}")
+                        return 1u8
+                    }
+                }
+            }
         }
 
         let (origin, derived_rp, gateway_wss_url) = derive_origin_and_rp(args.public_url)

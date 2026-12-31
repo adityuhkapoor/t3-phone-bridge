@@ -354,6 +354,10 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
             throw InProcessWDAError(message: "Unsupported button: \(name)")
         }
 
+        let wasOwnAppActive = lower == "home"
+            ? await MainActor.run { UIApplication.shared.applicationState == .active }
+            : false
+
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             T3InProcessAutomation.performDeviceButtonPage(page, usage: usage, duration: 0.05) { error in
                 if let error {
@@ -361,6 +365,15 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
                 } else {
                     continuation.resume(returning: ())
                 }
+            }
+        }
+
+        if wasOwnAppActive {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            let stillActive = await MainActor.run { UIApplication.shared.applicationState == .active }
+            if stillActive {
+                try await launchApp(bundleID: "com.apple.springboard")
             }
         }
     }

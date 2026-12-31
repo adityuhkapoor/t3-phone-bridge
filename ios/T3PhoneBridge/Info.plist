@@ -50,6 +50,8 @@
 	<string>$(APP_BUNDLE_PREFIX).app.broadcast</string>
 	<key>T3DefaultGatewayURL</key>
 	<string>$(T3_DEFAULT_GATEWAY_URL)</string>
+	<key>T3DefaultMeshPeers</key>
+	<string>$(T3_DEFAULT_MESH_PEERS)</string>
 	<key>T3DefaultRunnerBundleID</key>
 	<string>$(WDA_RUNNER_BUNDLE_ID)</string>
 	<key>CFBundleURLTypes</key>

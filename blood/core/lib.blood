@@ -242,10 +242,14 @@ pub fn c_notify_health_change() {
 pub fn c_update_jwt(jwt_token: Option<std.ffi.CStr>) -> i32 {
     let .Some(new_jwt) = opt_cstr_to_string(jwt_token) else { return -1i32 }
     provide { PipeSys, GlobalSlot } {
-        with_session_slot { s_slot, _m =>
+        with_session_slot { s_slot, m_shared =>
             Shared.with_mutex(s_slot) { mut slot =>
                 if slot is .Some(ref_sess) {
-                    session_update_jwt(ref_sess.shared, new_jwt)
+                    if session_update_jwt(ref_sess.shared, new_jwt) {
+                        Shared.with_mutex(m_shared) { mut m =>
+                            m.auth_expired = false
+                        }
+                    }
                     0i32
                 } else {
                     -3i32
@@ -268,6 +272,8 @@ pub fn c_stop_session() -> i32 {
             }
             Shared.with_mutex(m_shared) { mut m =>
                 m.ws_connected = false
+                m.connected_peers = 0u64
+                m.total_peers = 0u64
                 m.wda_ready = false
                 m.wda_authorized = false
                 m.paused = false
