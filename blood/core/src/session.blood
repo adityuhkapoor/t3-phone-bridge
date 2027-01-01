@@ -120,7 +120,8 @@ priv fn wait_pipe_timeout(wake_rd_fd: i32, timeout_ms: u64) needs { std.sys.Poll
 }
 
 /// Battery-optimal diff-only health poller:
-/// - Polls localhost 127.0.0.1:8100/status every 15s when steady/healthy, 5s when unhealthy.
+/// - Polls localhost 127.0.0.1:8100/status every 15s when steady/healthy, 5s when unhealthy,
+///   and 30s when paused, locked, or persistently unauthorized (3+ unchanged polls).
 /// - Wakes immediately on network change, pause/lock gate change, or cancel via `wake_rd_fd`.
 /// - ONLY notifies WSS to emit a `hello` update when (wda_ready, wda_authorized, transport, auth_error, paused, locked) changed!
 priv fn health_thread_entry(move args: HealthThreadArgs)
@@ -134,6 +135,11 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
     let last_announced_transport: str = ""
     let last_announced_err: str = ""
     let has_announced = false
+    let prev_ready = false
+    let prev_auth = false
+    let prev_transport: str = ""
+    let has_polled = false
+    let unchanged_unauth_polls: u32 = 0u32
 
     while !session_is_cancelled(session) {
         let health = check_wda_health(pool, wda_port)
@@ -213,11 +219,18 @@ priv fn health_thread_entry(move args: HealthThreadArgs)
         if session_is_cancelled(session) {
             break
         }
-        let sleep_ms = if new_ready && new_auth {
-            HEALTH_POLL_STEADY_MS
+        if has_polled && !new_auth && new_ready == prev_ready && new_auth == prev_auth && new_transport == prev_transport {
+            if unchanged_unauth_polls < 100u32 {
+                unchanged_unauth_polls = unchanged_unauth_polls + 1u32
+            }
         } else {
-            HEALTH_POLL_UNHEALTHY_MS
+            unchanged_unauth_polls = 0u32
         }
+        has_polled = true
+        prev_ready = new_ready
+        prev_auth = new_auth
+        prev_transport = new_transport.clone()
+        let sleep_ms = health_poll_interval_ms(new_ready, new_auth, new_paused, new_locked, unchanged_unauth_polls)
         wait_pipe_timeout(wake_rd_fd, sleep_ms)
     }
     Shared.release_mutex(move pool)
@@ -278,8 +291,13 @@ priv fn peer_ws_loop(move args: PeerWsThreadArgs)
         }
 
         let now_after = std.sys.Clock.now()
-        let (latest_net_gen, latest_jwt_gen) = Shared.with_mutex(session) { mut s => (s.net_gen, s.jwt_gen) }
-        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen) || (latest_jwt_gen != cur_jwt_gen)
+        let (latest_net_gen, latest_jwt_gen, has_live_peer) = Shared.with_mutex(session) { mut s =>
+            let live = Shared.with_mutex(metrics) { mut m => m.connected_peers > 0u64 }
+            (s.net_gen, s.jwt_gen, live)
+        }
+        let was_auth_expired = outcome.reason == "auth_refresh" || outcome.reason == "jwt_changed"
+        let saw_jwt_change = (latest_jwt_gen != cur_jwt_gen) && (outcome.connected_once || was_auth_expired)
+        let saw_net_change = outcome.net_triggered || (latest_net_gen != cur_net_gen) || saw_jwt_change
         if saw_net_change {
             attempt = 0u32
         } else if now_after > conn_start_ns && (now_after - conn_start_ns) > 10_000_000_000u64 {
@@ -293,33 +311,41 @@ priv fn peer_ws_loop(move args: PeerWsThreadArgs)
         } else {
             outcome.reason.clone()
         }
+        let should_count_reconnect = !has_live_peer || outcome.connected_once
         Shared.with_mutex(session) { mut s =>
-            if peer_idx < s.peers.len() {
-                s.peers[peer_idx].reconnect_count = s.peers[peer_idx].reconnect_count + 1u64
-                if !wake_reason.is_empty() {
-                    s.peers[peer_idx].last_wake_reason = wake_reason.clone()
+            if should_count_reconnect {
+                if peer_idx < s.peers.len() {
+                    s.peers[peer_idx].reconnect_count = s.peers[peer_idx].reconnect_count + 1u64
+                    if !wake_reason.is_empty() {
+                        s.peers[peer_idx].last_wake_reason = wake_reason.clone()
+                    }
                 }
             }
             Shared.with_mutex(metrics) { mut m =>
-                m.reconnect_count = m.reconnect_count + 1u64
-                if !wake_reason.is_empty() {
-                    m.last_wake_reason = wake_reason.clone()
+                if should_count_reconnect {
+                    m.reconnect_count = m.reconnect_count + 1u64
+                    if !wake_reason.is_empty() {
+                        m.last_wake_reason = wake_reason.clone()
+                    }
                 }
                 if m.connected_peers == 0u64 {
                     m.state = "reconnecting"
                 }
             }
         }
-        notify_status_changed()
+        if should_count_reconnect {
+            notify_status_changed()
+        }
 
         if saw_net_change {
-            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff, wake/unlock, or JWT refresh
+            // Immediate 0ms reconnect on Wi-Fi <-> Cellular handoff, wake/unlock, or active/expired JWT refresh
             continue
         }
 
-        let wait_ms = backoff_with_jitter_ms(attempt, std.sys.Clock.now())
+        let wait_ms = peer_backoff_ms(attempt, has_live_peer, std.sys.Clock.now())
         if wait_ms > 0u64 {
-            let woken = wait_backoff_interruptible(wake_rd_fd, session, wait_ms, latest_net_gen, latest_jwt_gen)
+            let wake_on_jwt = outcome.connected_once || was_auth_expired
+            let woken = wait_backoff_interruptible_mode(wake_rd_fd, session, wait_ms, latest_net_gen, latest_jwt_gen, wake_on_jwt)
             if woken {
                 attempt = 0u32
                 Shared.with_mutex(session) { mut s =>
@@ -339,12 +365,13 @@ priv fn peer_ws_loop(move args: PeerWsThreadArgs)
     Shared.release_mutex(move metrics)
 }
 
-priv fn wait_backoff_interruptible(
+priv fn wait_backoff_interruptible_mode(
     wake_rd_fd: i32,
     session: Shared<Mutex<SessionShared>>,
     wait_ms: u64,
     start_net_gen: u64,
     start_jwt_gen: u64,
+    wake_on_jwt: bool,
 ) -> bool needs { std.sys.Poll, std.sys.Clock, PipeSys } {
     let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
     let poller_opt: Option<std.sys.Poller> = try {
@@ -369,7 +396,7 @@ priv fn wait_backoff_interruptible(
         if cancelled {
             break
         }
-        if cur_net != start_net_gen || cur_jwt != start_jwt_gen {
+        if cur_net != start_net_gen || (wake_on_jwt && cur_jwt != start_jwt_gen) {
             woken_by_net = true
             break
         }
@@ -389,6 +416,16 @@ priv fn wait_backoff_interruptible(
     }
     let _ = try { std.sys.Poll.close(mut poller)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
     woken_by_net
+}
+
+priv fn wait_backoff_interruptible(
+    wake_rd_fd: i32,
+    session: Shared<Mutex<SessionShared>>,
+    wait_ms: u64,
+    start_net_gen: u64,
+    start_jwt_gen: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock, PipeSys } {
+    wait_backoff_interruptible_mode(wake_rd_fd, session, wait_ms, start_net_gen, start_jwt_gen, true)
 }
 
 pub fn session_main_thread(move args: SessionThreadArgs)
