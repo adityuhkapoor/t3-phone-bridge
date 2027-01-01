@@ -10,9 +10,29 @@ pub const PING_INTERVAL_MS: u64 = 20_000u64
 pub const WS_DEAD_TIMEOUT_MS: u64 = 45_000u64
 pub const NET_CHANGE_PROBE_TIMEOUT_MS: u64 = 450u64
 
-// Battery-optimal health polling: 15s when steady/healthy, 5s when unhealthy/starting.
+// Battery-optimal health polling: 15s when steady/healthy, 5s when unhealthy/starting,
+// 30s when paused/locked or persistently unauthorized (3+ unchanged polls).
 pub const HEALTH_POLL_STEADY_MS: u64 = 15_000u64
 pub const HEALTH_POLL_UNHEALTHY_MS: u64 = 5_000u64
+pub const HEALTH_POLL_IDLE_MS: u64 = 30_000u64
+
+pub fn health_poll_interval_ms(
+    ready: bool,
+    authorized: bool,
+    paused: bool,
+    locked: bool,
+    unchanged_unauth_polls: u32,
+) -> u64 {
+    if paused || locked {
+        HEALTH_POLL_IDLE_MS
+    } else if ready && authorized {
+        HEALTH_POLL_STEADY_MS
+    } else if !authorized && unchanged_unauth_polls >= 3u32 {
+        HEALTH_POLL_IDLE_MS
+    } else {
+        HEALTH_POLL_UNHEALTHY_MS
+    }
+}
 
 pub const AUTH_EXPIRED_ERROR: str = "HTTP 401: session expired"
 pub const FRAME_MAGIC: u8 = 84u8 // 'T'
@@ -209,6 +229,26 @@ pub fn backoff_with_jitter_ms(attempt: u32, seed: u64) -> u64 {
     }
     if base == 0u64 {
         return 0u64
+    }
+    let span = base / 5u64
+    let delta = seed % (span * 2u64 + 1u64)
+    (base - span) + delta
+}
+
+pub fn peer_backoff_ms(attempt: u32, has_live_peer: bool, seed: u64) -> u64 {
+    if !has_live_peer || attempt < 3u32 {
+        return backoff_with_jitter_ms(attempt, seed)
+    }
+    let base: u64 = if attempt == 3u32 {
+        15_000u64
+    } else if attempt == 4u32 {
+        30_000u64
+    } else if attempt == 5u32 {
+        60_000u64
+    } else if attempt == 6u32 {
+        120_000u64
+    } else {
+        300_000u64
     }
     let span = base / 5u64
     let delta = seed % (span * 2u64 + 1u64)

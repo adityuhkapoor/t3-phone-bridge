@@ -44,17 +44,22 @@ final class SilentAudioKeepAlive: NSObject, AVAudioPlayerDelegate {
         observers.forEach(NotificationCenter.default.removeObserver)
     }
 
+    var isRunning: Bool {
+        wantsRunning
+    }
+
     func start() {
         wantsRunning = true
         recover()
     }
 
     func stop() {
-        guard wantsRunning else { return }
+        let wasActive = wantsRunning || player != nil || retryWork != nil || graceTask != .invalid
         wantsRunning = false
         cancelRetry()
         discardPlayer()
         endGrace()
+        guard wasActive else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 

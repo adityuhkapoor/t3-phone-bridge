@@ -1227,11 +1227,11 @@ test "multi_peer_frame_fanout_ctrl_isolation_and_auth_isolation" {
         }
         assert p0_in == 1u64 && p1_in == 0u64 && p0_c == 0u64 && p1_c == 1u64
 
-        // Broadcast JWT update clears auth_expired, increments both gens, and wakes all peer pipes.
+        // Broadcast JWT update clears auth_expired, increments only jwt_gen (not net_gen), and wakes connected/expired peers.
         let jwt_changed = session_update_jwt(session, "jwt-2")
         assert jwt_changed
         let (jg, ng) = Shared.with_mutex(session) { mut s => (s.jwt_gen, s.net_gen) }
-        assert jg == 1u64 && ng == 1u64
+        assert jg == 1u64 && ng == 0u64
 
         // Disconnecting peer 0 keeps peer 1 connected; double-disconnect does not underflow.
         peer_mark_disconnected(session, metrics, 0u64, false, "read_eof", 3000u64)
@@ -1727,4 +1727,97 @@ test "peer_disconnect_to_zero_reasserts_auth_expired_if_any_peer_expired" {
         wake_pipe_close(w0)
         wake_pipe_close(w1)
     }
+}
+
+priv fn pipe_has_data(rd_fd: i32) -> bool needs { PipeSys } {
+    let scratch: [u8; 16] = [0u8; 16]
+    let n = try {
+        PipeSys.read(rd_fd, mut scratch)?
+    } catch {
+        std.os.Errno { .. } => -1i64,
+    }
+    n > 0i64
+}
+
+test "peer_backoff_ms_scales_for_offline_secondary_peers_with_live_peer" {
+    // When no live peer exists, backoff stays <= 6000ms (5s + 20% jitter).
+    let a: u32 = 0u32
+    while a <= 10u32 {
+        let b = peer_backoff_ms(a, false, 999_999u64)
+        assert b <= 6_000u64
+        a = a + 1u32
+    }
+    assert peer_backoff_ms(0u32, true, 123u64) == 0u64
+    let b1 = peer_backoff_ms(1u32, true, 999u64)
+    assert b1 >= 80u64 && b1 <= 120u64
+    let b2 = peer_backoff_ms(2u32, true, 999u64)
+    assert b2 >= 200u64 && b2 <= 300u64
+
+    // With a live peer and attempt >= 3: 15s -> 30s -> 60s -> 120s -> 300s (±20% jitter).
+    let b3 = peer_backoff_ms(3u32, true, 12345u64)
+    assert b3 >= 12_000u64 && b3 <= 18_000u64
+    let b4 = peer_backoff_ms(4u32, true, 12345u64)
+    assert b4 >= 24_000u64 && b4 <= 36_000u64
+    let b5 = peer_backoff_ms(5u32, true, 12345u64)
+    assert b5 >= 48_000u64 && b5 <= 72_000u64
+    let b6 = peer_backoff_ms(6u32, true, 12345u64)
+    assert b6 >= 96_000u64 && b6 <= 144_000u64
+    let b7 = peer_backoff_ms(7u32, true, 12345u64)
+    assert b7 >= 240_000u64 && b7 <= 360_000u64
+    let b10 = peer_backoff_ms(10u32, true, 0u64)
+    assert b10 == 240_000u64
+}
+
+test "session_update_jwt_bumps_only_jwt_gen_and_skips_offline_peers" {
+    provide { PipeSys } {
+        let w0 = make_wake_pipe() // connected
+        let w1 = make_wake_pipe() // auth_expired (not connected)
+        let w2 = make_wake_pipe() // offline (neither connected nor auth_expired)
+        let session = Shared.new_mutex(SessionShared.new_multi("jwt-old", [w0.wr, w1.wr, w2.wr], -1i32, -1i32))
+        let metrics = Shared.new_mutex(MetricsData.initial())
+        Shared.with_mutex(metrics) { mut m =>
+            m.total_peers = 3u64
+        }
+
+        peer_mark_connected(session, metrics, 0u64, 1000u64)
+        peer_mark_auth_expired(session, metrics, 1u64)
+
+        let changed = session_update_jwt(session, "jwt-new")
+        assert changed
+        let (jg, ng, p1_exp) = Shared.with_mutex(session) { mut s =>
+            (s.jwt_gen, s.net_gen, s.peers[1u64].auth_expired)
+        }
+        assert jg == 1u64
+        assert ng == 0u64
+        assert !p1_exp
+
+        assert pipe_has_data(w0.rd)
+        assert pipe_has_data(w1.rd)
+        assert !pipe_has_data(w2.rd)
+
+        Shared.release_mutex(move session)
+        Shared.release_mutex(move metrics)
+        wake_pipe_close(w0)
+        wake_pipe_close(w1)
+        wake_pipe_close(w2)
+    }
+}
+
+test "health_poll_interval_ms_calms_when_idle_or_persistently_unauthorized" {
+    // Fresh unhealthy -> 5s
+    assert health_poll_interval_ms(false, false, false, false, 0u32) == HEALTH_POLL_UNHEALTHY_MS
+    assert health_poll_interval_ms(false, false, false, false, 2u32) == HEALTH_POLL_UNHEALTHY_MS
+    // 3+ unchanged unauthorized polls -> 30s
+    assert health_poll_interval_ms(false, false, false, false, 3u32) == HEALTH_POLL_IDLE_MS
+    assert health_poll_interval_ms(false, false, false, false, 10u32) == HEALTH_POLL_IDLE_MS
+    // Ready but not authorized for 3+ polls -> 30s
+    assert health_poll_interval_ms(true, false, false, false, 3u32) == HEALTH_POLL_IDLE_MS
+    // Authorized but not ready -> still 5s (not unauthorized)
+    assert health_poll_interval_ms(false, true, false, false, 5u32) == HEALTH_POLL_UNHEALTHY_MS
+    // Locked or paused -> 30s even when otherwise healthy or unhealthy
+    assert health_poll_interval_ms(true, true, true, false, 0u32) == HEALTH_POLL_IDLE_MS
+    assert health_poll_interval_ms(true, true, false, true, 0u32) == HEALTH_POLL_IDLE_MS
+    assert health_poll_interval_ms(false, false, true, false, 0u32) == HEALTH_POLL_IDLE_MS
+    // Steady healthy -> 15s
+    assert health_poll_interval_ms(true, true, false, false, 0u32) == HEALTH_POLL_STEADY_MS
 }

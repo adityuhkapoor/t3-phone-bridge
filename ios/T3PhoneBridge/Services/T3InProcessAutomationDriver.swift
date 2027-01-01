@@ -1,16 +1,75 @@
 import CoreGraphics
 import Foundation
 import UIKit
+import notify
+
+/// Lock-state probe via `com.apple.springboard.lockstate` Darwin notify, catching locked states
+/// during iOS's passcode grace period or on passcode-less devices where `isProtectedDataAvailable`
+/// may remain `true`.
+private enum DriverLockStateDetector {
+    private static let notificationName = "com.apple.springboard.lockstate"
+    private static let lock = NSLock()
+    private static var token: Int32 = -1 // NOTIFY_TOKEN_INVALID
+    private static var registered = false
+
+    /// Returns `true` when locked, `false` when unlocked, or `nil` if Darwin notify is unavailable.
+    static func isLocked() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !registered || token == -1 {
+            var newToken: Int32 = -1
+            let status = notify_register_check(notificationName, &newToken)
+            guard status == NOTIFY_STATUS_OK, newToken != -1 else {
+                return nil
+            }
+            token = newToken
+            registered = true
+        }
+
+        var state: UInt64 = 0
+        var status = notify_get_state(token, &state)
+        if status != NOTIFY_STATUS_OK {
+            notify_cancel(token)
+            token = -1
+            registered = false
+            var retryToken: Int32 = -1
+            guard notify_register_check(notificationName, &retryToken) == NOTIFY_STATUS_OK, retryToken != -1 else {
+                return nil
+            }
+            token = retryToken
+            registered = true
+            state = 0
+            status = notify_get_state(token, &state)
+            guard status == NOTIFY_STATUS_OK else {
+                return nil
+            }
+        }
+        return state != 0
+    }
+}
 
 /// Swift wrapper around `T3InProcessAutomation` (clean-room `XCTRunnerDaemonSession` -> `testmanagerd`).
 final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
     static let interactiveAuthTimeout: TimeInterval = 65.0
+    static let errorDomain = "T3InProcessAutomationDriver"
+    static let foregroundRequiredErrorCode = -75
+    static let sessionWedgedErrorCode = -76
+    static let foregroundRequiredMessage = "Open T3 Bridge in the foreground while unlocked and tap Authorize Control."
+    static let sessionWedgedMessage = "Automation session timed out. Force-quit and reopen T3 Bridge to reset."
 
     /// Every synthesized event and every look at the screen passes through here last, so a pause also
     /// stops a multi-step request that was already running when the person took over.
     private let gate: AgentGate
 
     private let authQueue = DispatchQueue(label: "dev.t3bridge.driver.auth", qos: .userInitiated)
+    private let wedgeLock = NSLock()
+    private var _sessionWedged = false
+    private var _consecutiveForegroundAutoModeTimeouts = 0
+
+    var isSessionWedged: Bool {
+        wedgeLock.withLock { _sessionWedged }
+    }
 
     init(gate: AgentGate) {
         self.gate = gate
@@ -64,47 +123,129 @@ final class T3InProcessAutomationDriver: InProcessAutomationDriverProtocol {
         T3InProcessAutomation.sessionIdentifier()
     }
 
+    private static func makeSessionWedgedError() -> NSError {
+        NSError(
+            domain: errorDomain,
+            code: sessionWedgedErrorCode,
+            userInfo: [NSLocalizedDescriptionKey: sessionWedgedMessage]
+        )
+    }
+
+    private static func makeForegroundRequiredError() -> NSError {
+        NSError(
+            domain: errorDomain,
+            code: foregroundRequiredErrorCode,
+            userInfo: [NSLocalizedDescriptionKey: foregroundRequiredMessage]
+        )
+    }
+
+    private func recordAutoModeSuccess() {
+        wedgeLock.withLock {
+            _sessionWedged = false
+            _consecutiveForegroundAutoModeTimeouts = 0
+        }
+    }
+
+    private func recordForegroundAutoModeTimeout(immediateLatch: Bool) -> Bool {
+        wedgeLock.withLock {
+            _consecutiveForegroundAutoModeTimeouts += 1
+            if immediateLatch || _consecutiveForegroundAutoModeTimeouts >= 2 {
+                _sessionWedged = true
+            }
+            return _sessionWedged
+        }
+    }
+
+    private func isCurrentlyForegroundUnlocked() async -> Bool {
+        if DriverLockStateDetector.isLocked() == true {
+            return false
+        }
+        return await MainActor.run {
+            UIApplication.shared.isProtectedDataAvailable
+                && UIApplication.shared.applicationState == .active
+        }
+    }
+
+    /// Guards interactive `enableAutomationMode` calls so we never enqueue onto `gAutoModeWorkQueue`
+    /// when the session is already wedged or when interactive auth is needed while locked/backgrounded.
+    /// Returns `true` if the device is currently unlocked and the app is `.active`.
+    private func checkCanAttemptEnableAutomationMode() async throws -> Bool {
+        if isSessionWedged {
+            throw Self.makeSessionWedgedError()
+        }
+        let requiresInteractiveAuth = automationModeRequiresAuth != false
+        let foregroundUnlocked = await isCurrentlyForegroundUnlocked()
+        if requiresInteractiveAuth && !foregroundUnlocked {
+            throw Self.makeForegroundRequiredError()
+        }
+        return foregroundUnlocked
+    }
+
     private func enableAutomationModeAsync(timeout: TimeInterval) async throws {
+        let attemptedForegroundUnlocked = try await checkCanAttemptEnableAutomationMode()
         let clampedTimeout = max(1.0, timeout)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let lock = NSLock()
-            var resumed = false
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let lock = NSLock()
+                var resumed = false
 
-            let finish: (Error?) -> Void = { error in
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                guard shouldResume else { return }
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+                let finish: (Error?) -> Void = { error in
+                    lock.lock()
+                    let shouldResume = !resumed
+                    resumed = true
+                    lock.unlock()
+                    guard shouldResume else { return }
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: ())
+                    }
+                }
+
+                // Offload blocking ObjC enableAutomationMode onto a dedicated background DispatchQueue
+                // so Swift's cooperative thread pool is never blocked during a 60s Face ID prompt.
+                authQueue.async { [weak self] in
+                    T3InProcessAutomation.enableAutomationModeAsync { error in
+                        if error == nil {
+                            self?.recordAutoModeSuccess()
+                        }
+                        finish(error)
+                    }
+                }
+
+                authQueue.asyncAfter(deadline: .now() + clampedTimeout) {
+                    let timeoutErr = NSError(
+                        domain: "dev.t3bridge.inprocess",
+                        code: -74,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Timed out waiting for enableAutomationMode after \(Int(clampedTimeout))s"
+                        ]
+                    )
+                    finish(timeoutErr)
                 }
             }
-
-            // Offload blocking ObjC enableAutomationMode onto a dedicated background DispatchQueue
-            // so Swift's cooperative thread pool is never blocked during a 60s Face ID prompt.
-            authQueue.async {
-                T3InProcessAutomation.enableAutomationModeAsync { error in
-                    finish(error)
+            recordAutoModeSuccess()
+        } catch {
+            let nsErr = error as NSError
+            let isXCTFutureTimeout = nsErr.domain == "com.apple.dt.XCTest.XCTFuture" && nsErr.code == 1000
+            let isDriverTimeout = nsErr.domain == "dev.t3bridge.inprocess" && nsErr.code == -74
+            if attemptedForegroundUnlocked && (isXCTFutureTimeout || isDriverTimeout) {
+                let stillForegroundUnlocked = await isCurrentlyForegroundUnlocked()
+                if stillForegroundUnlocked && recordForegroundAutoModeTimeout(immediateLatch: isXCTFutureTimeout) {
+                    throw Self.makeSessionWedgedError()
                 }
             }
-
-            authQueue.asyncAfter(deadline: .now() + clampedTimeout) {
-                let timeoutErr = NSError(
-                    domain: "dev.t3bridge.inprocess",
-                    code: -74,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Timed out waiting for enableAutomationMode after \(Int(clampedTimeout))s"
-                    ]
-                )
-                finish(timeoutErr)
-            }
+            throw error
         }
     }
 
     func authorizeAutomationMode(timeout: TimeInterval) async throws -> String {
+        if isSessionWedged {
+            throw Self.makeSessionWedgedError()
+        }
+        if automationModeRequiresAuth == true {
+            _ = try await checkCanAttemptEnableAutomationMode()
+        }
         try await ensureSession()
         try await enableAutomationModeAsync(timeout: timeout)
         return try await verifyAuthorization()

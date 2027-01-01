@@ -573,12 +573,13 @@ pub fn session_update_jwt(shared: Shared<Mutex<SessionShared>>, new_jwt: str) ->
         if s.jwt != new_jwt {
             s.jwt = new_jwt.clone()
             s.jwt_gen = s.jwt_gen + 1u64
-            s.net_gen = s.net_gen + 1u64
             let fds: Vec<i32> = []
             let i: u64 = 0u64
             while i < s.peers.len() {
+                if s.peers[i].connected || s.peers[i].auth_expired {
+                    fds.push(s.peers[i].ws_wake_wr)
+                }
                 s.peers[i].auth_expired = false
-                fds.push(s.peers[i].ws_wake_wr)
                 i = i + 1u64
             }
             (true, fds)

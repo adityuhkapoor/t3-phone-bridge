@@ -55,6 +55,7 @@ final class BridgeController: ObservableObject {
         }
     }
     @Published private(set) var isAuthorizing = false
+    @Published private(set) var automationSessionWedged = false
     @Published private(set) var bannerMessage: String?
     @Published private(set) var ddiPresent = false
     @Published private(set) var networkSummary = "Ready"
@@ -77,6 +78,7 @@ final class BridgeController: ObservableObject {
     private static let briefLock: TimeInterval = 60
     /// Low-frequency safety net; core pushes every state change immediately via `t3bridge_set_status_callback`.
     private static let coreSilenceLimit: TimeInterval = 30
+    private static let wedgedBannerMessage = "Automation session stuck — swipe-quit and reopen T3 Bridge."
     /// Follows a connection change closely, then leaves the rest to the core's own check-ins.
     private static let settleDelays: [TimeInterval] = [0.25, 0.5, 0.75, 1, 2]
 
@@ -122,6 +124,9 @@ final class BridgeController: ObservableObject {
     /// The gateway ended our sign-in, as opposed to never having signed in.
     private var authLapsed = false
     private var authPausedAt: Date?
+    private var pendingHealAuthSession: StoredAuthSession?
+    private var lastWdaAuthorized = false
+    private var wdaAuthLapsed = false
     private var lastControlAuthError: String?
     private var didAttemptAutoStart = false
     private var savedBrightness: CGFloat?
@@ -551,19 +556,22 @@ final class BridgeController: ObservableObject {
     }
 
     /// Runs before `POST /wda/heal` authorizes in-process WDA.
-    /// Deliberately does NOT call `core.notifyNetworkChange()` so the live WSS stays intact
-    /// until the HTTP response is delivered back to the gateway.
+    /// Deliberately does NOT call `resume(with:)` / `core.updateJWT()` or `core.notifyNetworkChange()`
+    /// so the live WSS stays intact until the HTTP response is built and delivered back to the gateway.
     func prepareForRemoteHeal() async {
         audioKeepAlive.ensureRunning()
         if isSessionActive, let current = authSession, current.isExpired() || current.needsRefresh() {
-            if let updated = try? await refreshAuth() {
-                resume(with: updated)
+            if let updated = try? await refreshAuth(), isSessionActive {
+                pendingHealAuthSession = updated
             }
         }
     }
 
     func finishRemoteHeal(authorized: Bool, errorMessage: String?) {
+        let pendingAuth = pendingHealAuthSession
+        pendingHealAuthSession = nil
         if authorized {
+            wdaAuthLapsed = false
             if bannerMessage == lastControlAuthError {
                 bannerMessage = nil
             }
@@ -572,11 +580,26 @@ final class BridgeController: ObservableObject {
             lastControlAuthError = errorMessage
             bannerMessage = errorMessage
         }
+        let wedged = inProcessDriver.isSessionWedged
+        if wedged != automationSessionWedged {
+            automationSessionWedged = wedged
+        }
+        if wedged {
+            lastControlAuthError = Self.wedgedBannerMessage
+            bannerMessage = Self.wedgedBannerMessage
+        }
         if isSessionActive {
             core.notifyHealthChange()
         }
         status = core.statusSnapshot()
         updatePresentation()
+        if let pendingAuth, isSessionActive {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, self.isSessionActive, self.authSession == pendingAuth else { return }
+                self.resume(with: pendingAuth)
+            }
+        }
     }
 
     func healSession() {
@@ -888,8 +911,23 @@ final class BridgeController: ObservableObject {
         guard isSessionActive else { return false }
         isPaused.toggle()
         syncGate()
+        syncAudioKeepAlive()
         refresh()
         return true
+    }
+
+    /// Pauses silent audio while locked and paused so battery drains near zero,
+    /// and resumes it cleanly whenever unlocked or unpaused during an active session.
+    private func syncAudioKeepAlive() {
+        if isSessionActive && !(isPaused && isDeviceLocked) {
+            if audioKeepAlive.isRunning {
+                audioKeepAlive.ensureRunning()
+            } else {
+                audioKeepAlive.start()
+            }
+        } else {
+            audioKeepAlive.stop()
+        }
     }
 
     /// The gate changes before any UI does, so the agent is stopped by the time anyone sees it.
@@ -950,6 +988,7 @@ final class BridgeController: ObservableObject {
         guard !isDeviceLocked else { return }
         isDeviceLocked = true
         syncGate()
+        syncAudioKeepAlive()
         setStealthMode(false)
         beginSleep()
         refresh()
@@ -987,6 +1026,7 @@ final class BridgeController: ObservableObject {
             if !autoResumeOnUnlock && (away < 0 || away >= Self.briefLock) { isPaused = true }
         }
         syncGate()
+        syncAudioKeepAlive()
         handleWakeOrForeground(reason: "unlock")
     }
 
@@ -1208,6 +1248,7 @@ final class BridgeController: ObservableObject {
 
             sessionStartedAt = Date()
             setLease(validAuth)
+            syncAudioKeepAlive()
             startPathMonitor()
             feedback.begin()
             if isDeviceLocked { beginSleep() }
@@ -1233,6 +1274,9 @@ final class BridgeController: ObservableObject {
         refreshFailures = 0
         lastRefreshAttempt = .distantPast
         lastWakeProbeAt = .distantPast
+        pendingHealAuthSession = nil
+        lastWdaAuthorized = false
+        wdaAuthLapsed = false
         lastControlAuthError = nil
         broadcastLive = false
         isPaused = false
@@ -1244,7 +1288,7 @@ final class BridgeController: ObservableObject {
         activePairingPath = nil
         inProcessWDA.stop()
         ingestServer.stop()
-        audioKeepAlive.stop()
+        syncAudioKeepAlive()
         pairingStore.wipeTempPairingFile()
         feedback.end()
         status = core.statusSnapshot()
@@ -1255,17 +1299,33 @@ final class BridgeController: ObservableObject {
     func authorizeControl() async {
         guard !isAuthorizing else { return }
         isAuthorizing = true
-        defer { isAuthorizing = false }
+        defer {
+            isAuthorizing = false
+            let wedged = inProcessDriver.isSessionWedged
+            if wedged != automationSessionWedged {
+                automationSessionWedged = wedged
+            }
+        }
         do {
             _ = try await inProcessDriver.authorizeAutomationMode(timeout: T3InProcessAutomationDriver.interactiveAuthTimeout)
+            wdaAuthLapsed = false
             if bannerMessage == lastControlAuthError {
                 bannerMessage = nil
             }
             lastControlAuthError = nil
         } catch {
-            let msg = Self.formatAuthError(error)
-            lastControlAuthError = msg
-            bannerMessage = msg
+            let nsErr = error as NSError
+            let isWedged = inProcessDriver.isSessionWedged
+                || (nsErr.domain == T3InProcessAutomationDriver.errorDomain && nsErr.code == T3InProcessAutomationDriver.sessionWedgedErrorCode)
+            if isWedged {
+                automationSessionWedged = true
+                lastControlAuthError = Self.wedgedBannerMessage
+                bannerMessage = Self.wedgedBannerMessage
+            } else {
+                let msg = Self.formatAuthError(error)
+                lastControlAuthError = msg
+                bannerMessage = msg
+            }
         }
         if isSessionActive {
             core.notifyHealthChange()
@@ -1294,7 +1354,7 @@ final class BridgeController: ObservableObject {
             if path.usesInterfaceType(.wiredEthernet) { activeTypes.append("wired") }
             if path.usesInterfaceType(.other) { activeTypes.append("other") }
             let ifaceSig = "\(activeTypes.joined(separator: ","))|\(ifaceList)"
-            let sig = "\(path.status)|\(ifaceSig)|\(path.isExpensive)|\(path.isConstrained)"
+            let sig = "\(path.status)|\(ifaceSig)"
             let label = Self.describePath(path)
 
             let hadPrevious = !lastPathSig.isEmpty
@@ -1465,6 +1525,19 @@ final class BridgeController: ObservableObject {
 
     private func updatePresentation() {
         updateIdleTimer()
+        var didNotifyHealth = false
+        let wedged = inProcessDriver.isSessionWedged
+        if wedged != automationSessionWedged { automationSessionWedged = wedged }
+        if lastWdaAuthorized && !status.wdaAuthorized && !inProcessDriver.isAuthorized {
+            wdaAuthLapsed = true
+            if isSessionActive {
+                core.notifyHealthChange()
+                didNotifyHealth = true
+            }
+        } else if status.wdaAuthorized || inProcessDriver.isAuthorized {
+            wdaAuthLapsed = false
+        }
+        lastWdaAuthorized = status.wdaAuthorized
         agentPhase = resolveAgentPhase()
         let agentSummary = Self.tidy(agentLine(for: agentPhase))
         let nextPhase = covered(agentPhase)
@@ -1478,7 +1551,7 @@ final class BridgeController: ObservableObject {
             }
             lastControlAuthError = nil
         } else if nextControl == .needsAuthorization {
-            if previousControl != .needsAuthorization && isSessionActive {
+            if previousControl != .needsAuthorization && isSessionActive && !didNotifyHealth {
                 core.notifyHealthChange()
             }
             if bannerMessage == nil {
@@ -1569,6 +1642,9 @@ final class BridgeController: ObservableObject {
 
     private func resolveControl() -> ControlAccess {
         guard isSessionActive, authPausedAt == nil else { return .off }
+        if wdaAuthLapsed {
+            return .needsAuthorization
+        }
         if inProcessDriver.automationModeEnabled == false && inProcessDriver.automationModeRequiresAuth == true {
             return .needsAuthorization
         }

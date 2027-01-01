@@ -194,6 +194,15 @@ struct ContentView: View {
                     PrimaryPill(title: "Use Passkey", symbol: "person.badge.key.fill", busy: controller.isBusy)
                 }
                 .disabled(controller.isBusy)
+            } else if controller.automationSessionWedged && controller.isSessionActive && !controller.isPaused {
+                Label("Swipe-quit and reopen T3 Bridge to reset control", systemImage: "arrow.counterclockwise.circle.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(T3Palette.amber)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(T3Palette.amber.opacity(0.14), in: Capsule())
             } else if needsControlAuthorization {
                 Button {
                     Task { await controller.authorizeControl() }
@@ -263,9 +272,28 @@ struct ContentView: View {
         .accessibilityHint("Turns the screen black while agents keep working")
     }
 
+    private var shadowedAuthHint: String? {
+        if controller.automationSessionWedged {
+            return "Swipe-quit and reopen T3 Bridge to reset control"
+        }
+        if controller.isSessionActive && controller.control == .needsAuthorization && controller.isPaused {
+            return "Resume, then tap Authorize Control"
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var message: some View {
-        if let text = controller.bannerMessage {
+        if controller.automationSessionWedged && controller.isSessionActive && !controller.isPaused && controller.phase != .authExpired {
+            EmptyView()
+        } else if let hint = shadowedAuthHint {
+            Text(hint)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(controller.automationSessionWedged ? T3Palette.amber : .secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+        } else if let text = controller.bannerMessage {
             Text(text)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
